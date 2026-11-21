@@ -50,18 +50,38 @@ SG V offsetPoint(V p,V ng,V out) {
     return p+ng*(dot3(out,ng)>=0.f?e:-e);
 }
 SG unsigned kind(unsigned material) { return material&255u; }
-SG bool dielectric(unsigned m) { unsigned k=kind(m); return k>=1 && k<=3; }
+// Kinds: 0 opaque, 1 glass, 2 stained glass, 3 water, 4 cutout, 5 emissive, 6 ice, 7 thin film.
+SG bool dielectric(unsigned m) { unsigned k=kind(m); return (k>=1 && k<=3) || k==6; }
+// Thin translucent films (slime, honey): Fresnel + colour filter, no refraction or medium.
+SG bool thinFilm(unsigned m) { return kind(m)==7; }
+SG bool transmissive(unsigned m) { return dielectric(m) || thinFilm(m); }
 
 // Three representative wavelengths (red, green, blue). The water and crown-glass
 // indices are close together deliberately: a parallel slab exits parallel.
 SG float indexOf(unsigned m,int band) {
     if(kind(m)==3) return band==0?1.3311f:band==2?1.3371f:1.3335f;
     if(kind(m)==1 || kind(m)==2) return band==0?1.51432f:band==2?1.52238f:1.51852f;
+    if(kind(m)==6) return band==0?1.3070f:band==2?1.3135f:1.3098f;
     return 1.f;
 }
+// Water carries its biome tint (sRGB, upper 24 bits). The vanilla plains tint maps to
+// the reference coefficients; other biomes scale absorption by their optical density.
+SG V waterAbsorption(unsigned m) {
+    V a=vec(.30f,.085f,.045f);  // per Minecraft block (~1 m)
+    unsigned tint=m>>8;
+    if(!tint) return a;
+    V c=linear(rgb24(tint));
+    const V plains=vec(3.010f,1.704f,.2549f); // -log(linear(0x3F76E4))
+    return vec(a.x*clampf(-logf(fmaxf(c.x,.002f))/plains.x,.35f,4.f),
+               a.y*clampf(-logf(fmaxf(c.y,.002f))/plains.y,.35f,4.f),
+               a.z*clampf(-logf(fmaxf(c.z,.002f))/plains.z,.35f,4.f));
+}
+// Clear pool/lake water: scattering is ~10x weaker than absorption in red.
+SG V waterScattering() { return vec(.010f,.014f,.020f); }
 SG V extinction(unsigned m) {
-    if(kind(m)==3) return vec(.155f,.040f,.021f);  // absorption per Minecraft block
+    if(kind(m)==3) return waterAbsorption(m)+waterScattering();
     if(kind(m)==1) return vec(.008f,.003f,.005f);
+    if(kind(m)==6) return vec(.060f,.025f,.010f);
     if(kind(m)==2) {
         V c=rgb24(m>>8);
         return vec(-logf(.15f+.845f*c.x),-logf(.15f+.845f*c.y),-logf(.15f+.845f*c.z));
@@ -78,8 +98,9 @@ struct Boundary { unsigned from,to; Media next; };
 SG Boundary boundary(Media m,unsigned material,bool geometricFront) {
     // Do not pop for a reflection. Recover an unmatched back face on camera rays
     // born inside a volume; an opaque attachment simply terminates the segment.
-    if(kind(material)==3 || kind(material)==1) material=kind(material);
-    if(m.current==material)
+    if(kind(material)==1 || kind(material)==6) material=kind(material);
+    // Adjacent water quads from different biomes are one medium.
+    if(m.current && kind(m.current)==kind(material) && (kind(material)!=2 || m.current==material))
         return {m.current,m.outer,{m.outer,0}};
     if(!geometricFront && !m.current && kind(material)!=3)
         return {material,0,{0,0}};
@@ -87,13 +108,18 @@ SG Boundary boundary(Media m,unsigned material,bool geometricFront) {
 }
 SG V waterNormal(V n,V p,float time) {
     if(fabsf(n.y)<.92f || time<0.f) return n;
-    float x=p.x,z=p.z;
-    float a=cosf(1.63f*x+.68f*z+1.26f*time);
-    float b=cosf(-1.28f*x+2.34f*z-1.51f*time+.76f*sinf(.52f*x+.37f*z));
-    float c=cosf(3.67f*x+2.04f*z+1.78f*time);
-    float k=.76f*cosf(.52f*x+.37f*z);
-    float dx=.048f*1.63f*a+.043f*(-1.28f+.52f*k)*b+.015f*3.67f*c;
-    float dz=.048f*.68f*a+.043f*(2.34f+.37f*k)*b+.015f*2.04f*c;
+    // Directional gravity waves with deep-water dispersion (omega^2 = g k, 1 block = 1 m),
+    // slowed for sheltered pools. Steepness is the slope amplitude A*k of each train.
+    const float dirX[5]={.96f,-.55f,.32f,-.89f,.71f}, dirZ[5]={.28f,.83f,-.95f,-.45f,.70f};
+    const float wavelength[5]={5.3f,3.1f,1.9f,1.17f,.73f};
+    const float steepness[5]={.030f,.026f,.019f,.013f,.008f};
+    float x=p.x+.35f*sinf(.21f*p.z+.13f*time), z=p.z+.35f*sinf(.19f*p.x-.11f*time);
+    float dx=0.f,dz=0.f;
+    for(int i=0;i<5;++i) {
+        float k=2.f*PI/wavelength[i], omega=.55f*sqrtf(9.8f*k);
+        float s=steepness[i]*cosf(k*(dirX[i]*x+dirZ[i]*z)-omega*time+1.7f*i);
+        dx+=s*dirX[i]; dz+=s*dirZ[i];
+    }
     V out=unit(vec(-dx,1.f,-dz));
     return n.y>0?out:-out;
 }

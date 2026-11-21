@@ -28,9 +28,10 @@
 
 namespace {
 using Key = std::array<int, 3>;
-constexpr unsigned photonCapacity = 1u << 18;
+constexpr unsigned photonCapacity = 1u << 20;
 constexpr std::size_t maxEmitters = 192;
-enum Program { Photons, Camera, Resolve, Display, Miss, Hit, ProgramCount };
+enum Program { Photons, Camera, Resolve, Display, EnvBake, EnvRows, EnvMarginal, Exposure, LightGrid, Miss, Hit, ProgramCount };
+using CameraBlock = std::array<float, CAMERA_FLOATS>;
 
 void checkCuda(CUresult result, const char* operation) {
     if (result == CUDA_SUCCESS) return;
@@ -194,7 +195,9 @@ struct Transfer {
 
 struct LocalEmitter {
     Emitter surface{};
+    float cx{}, cy{}, cz{};          // World-space face center.
     float minU{}, minV{}, maxU{}, maxV{};
+    unsigned material{};
 };
 struct Section {
     Buffer quads, gas;
@@ -241,7 +244,11 @@ public:
     void setSection(Key key, const Quad* quads, unsigned count);
     void remove(Key key);
     void reset();
-    double render(GLuint pbo, int w, int h, const std::array<float,24>& camera, int flags, int bounces, int photonGrid);
+    double render(GLuint pbo, int w, int h, const CameraBlock& camera, int flags, int bounces, int photonGrid);
+    void setHdri(int w, int h, const float* rgb);
+    void setPbr(int w, int h, const unsigned char* spec, const unsigned char* normal);
+    float exposure() const { return exposureHost ? exposureHost[0] : 0.f; }
+    float historyLength() const { return exposureHost ? exposureHost[2] : 0.f; }
     void readback(void* out, size_t capacity);
     void readLinear(void* out, size_t capacity);
     void releasePbo(GLuint pbo);
@@ -252,12 +259,20 @@ private:
     OptixModule module{};
     std::array<OptixProgramGroup, ProgramCount> groups{};
     OptixPipeline pipeline{};
-    std::array<OptixShaderBindingTable,4> tables{};
+    std::array<OptixShaderBindingTable,Miss> tables{};
     Buffer sbtHeaders, launchParams, indices, vertices, scratch, instances, sectionTable, ias, emitterTable, atlas;
     Buffer sample, guides[2], histories[2], photons, standalone;
+    Buffer env, envCdf, histogram, exposureState, hdri, lightCells, specAtlas, normalAtlas;
+    int hdriWidth{}, hdriHeight{}, pbrWidth{}, pbrHeight{};
+    float* exposureHost{};           // Pinned; written asynchronously after each frame.
+    int lightOrigin[3]{};
+    bool lightGridDirty{true};
+    int staticFrames{};
     OptixDenoiser denoiser{};
-    Buffer denoiseState, denoiseScratch, albedo;
-    int denoiseWidth{}, denoiseHeight{};
+    Buffer denoiseState, denoiseScratch, albedo, motion, flow, normalGuide, denoised[2], internalGuide[2];
+    int denoiseWidth{}, denoiseHeight{}, prevWidth{}, prevHeight{};
+    size_t guidePixelBytes{};
+    bool temporalDenoiser{}, denoiseValid{};
     std::array<Staging, 8> uploads{};
     unsigned uploadCursor{}, indexCapacity{};
     std::array<Timer, 3> timers{};
@@ -269,7 +284,7 @@ private:
     int atlasWidth{}, atlasHeight{}, emitterCount{}, width{}, height{}, lastFlags{-1}, lastBounces{}, lastGrid{};
     bool sceneDirty{true}, lightsDirty{true}, historyValid{}, lastStandalone{};
     Key nearLightCell{};
-    std::array<float,24> previous{};
+    CameraBlock previous{};
     OptixTraversableHandle scene{};
     Transfer transfer(size_t bytes) {
         Staging& s = uploads[uploadCursor++ % uploads.size()];
@@ -286,17 +301,24 @@ private:
     void ensureIndices(unsigned quads);
     OptixTraversableHandle build(OptixBuildInput& input, Buffer& output);
     void rebuildScene();
-    void selectLights(const std::array<float,24>& camera);
+    void selectLights(const CameraBlock& camera);
     void invalidate(Key key);
-    unsigned emitterColor(const LocalEmitter& e) const;
+    F4 emitterRadiance(const LocalEmitter& e) const;
+    void launch(Program program, unsigned w, unsigned h);
     void sizeFrame(int w, int h);
     void prepareDenoiser();
-    void denoise(const Buffer& color);
+    void denoise(const Buffer& color, unsigned next, bool temporal);
 };
 
 static void optixLog(unsigned level, const char* tag, const char* message, void*) {
     // Warnings/errors reach the normal launcher log, including driver-side failures.
     if (level <= 2) std::fprintf(stderr, "[SpectralGI/OptiX %s] %s\n", tag, message);
+}
+
+static int registerLimit() {
+    char value[16]{};
+    const DWORD n = GetEnvironmentVariableA("SPECTRALGI_REGISTERS", value, sizeof(value));
+    return n > 0 && n < sizeof(value) ? std::atoi(value) : OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
 }
 
 void Renderer::initialize(const char* ptx, std::size_t bytes) {
@@ -306,7 +328,7 @@ void Renderer::initialize(const char* ptx, std::size_t bytes) {
     options.logCallbackLevel = 2;
     OX(optixDeviceContextCreate(gpu.context, &options, &optix));
     OptixModuleCompileOptions compiler{};
-    compiler.maxRegisterCount = OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
+    compiler.maxRegisterCount = registerLimit();
     compiler.optLevel = OPTIX_COMPILE_OPTIMIZATION_LEVEL_3;
     compiler.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_NONE;
     OptixPipelineCompileOptions stages{};
@@ -321,7 +343,10 @@ void Renderer::initialize(const char* ptx, std::size_t bytes) {
     log[sizeof(log)-1] = 0;
     checkOptix(result, "optixModuleCreate", log);
     std::array<OptixProgramGroupDesc, ProgramCount> desc{};
-    const char* rays[] = {"__raygen__photons", "__raygen__camera", "__raygen__resolve","__raygen__display"};
+    const char* rays[] = {"__raygen__photons", "__raygen__camera", "__raygen__resolve", "__raygen__display",
+                          "__raygen__envBake", "__raygen__envRows", "__raygen__envMarginal", "__raygen__exposure",
+                          "__raygen__lightGrid"};
+    static_assert(sizeof(rays)/sizeof(rays[0]) == Miss, "one entry point per raygen program");
     for (int i=0; i<Miss; ++i) {
         desc[i].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
         desc[i].raygen.module = module;
@@ -369,6 +394,15 @@ void Renderer::initialize(const char* ptx, std::size_t bytes) {
         t.hitgroupRecordStrideInBytes = sizeof(SbtHeader);
     }
     for (Timer& timer : timers) timer.init();
+    env.reserve(gpu, sizeof(F4)*ENV_W*ENV_H);
+    envCdf.reserve(gpu, sizeof(float)*ENV_CDF);
+    histogram.reserve(gpu, sizeof(unsigned)*(EXPOSURE_BINS+2));
+    exposureState.reserve(gpu, sizeof(float)*4);
+    lightCells.reserve(gpu, sizeof(LightSlot)*LIGHT_SLOTS*LIGHT_GRID*LIGHT_GRID*LIGHT_GRID);
+    CU(cuMemsetD8Async(histogram.get(), 0, histogram.size(), gpu.stream));
+    CU(cuMemsetD8Async(exposureState.get(), 0, exposureState.size(), gpu.stream));
+    CU(cuMemHostAlloc(reinterpret_cast<void**>(&exposureHost), sizeof(float)*4, 0));
+    std::memset(exposureHost, 0, sizeof(float)*4);
     const unsigned char white[]{255,255,255,255};
     setAtlas(1,1,white);
     CU(cuStreamSynchronize(gpu.stream));
@@ -379,6 +413,7 @@ void Renderer::initialize(const char* ptx, std::size_t bytes) {
 
 Renderer::~Renderer() {
     if (gpu.stream) cuStreamSynchronize(gpu.stream);
+    if (exposureHost) cuMemFreeHost(exposureHost);
     for (auto& pbo : pbos) cuGraphicsUnregisterResource(pbo.second);
     if (denoiser) optixDenoiserDestroy(denoiser);
     if (pipeline) optixPipelineDestroy(pipeline);
@@ -443,7 +478,7 @@ static void gatherEmitter(Section& section, const Key& key, const Quad& q, unsig
     const float length=std::sqrt(nx*nx + ny*ny + nz*nz);
     if (length < 1e-6f) return;
     // Deterministic bounded reservoir for sections filled with emissive blocks.
-    const unsigned limit = 256;
+    const unsigned limit = 1024;
     const unsigned n = ++seen;
     unsigned slot = n-1;
     if (n > limit) {
@@ -454,14 +489,23 @@ static void gatherEmitter(Section& section, const Key& key, const Quad& q, unsig
     }
     LocalEmitter entry{};
     auto& e = entry.surface;
-    e.area = 0.5f*length;
-    e.nx = nx/length; e.ny = ny/length; e.nz = nz/length;
-    e.x=key[0]*16.0f; e.y=key[1]*16.0f; e.z=key[2]*16.0f;
-    e.rgb = q.material >> 8;
+    // Block faces are rectangles: corner v0 with edges toward v1 and v3 keeps the
+    // winding (front normal) of the vanilla quad.
+    const float ox=key[0]*16.0f, oy=key[1]*16.0f, oz=key[2]*16.0f;
+    e.corner={ox+q.v[0].x, oy+q.v[0].y, oz+q.v[0].z, 0.5f*length};
+    e.edgeU={q.v[1].x-q.v[0].x, q.v[1].y-q.v[0].y, q.v[1].z-q.v[0].z, q.v[0].u};
+    e.edgeV={q.v[3].x-q.v[0].x, q.v[3].y-q.v[0].y, q.v[3].z-q.v[0].z, q.v[0].v};
+    e.uv={q.v[1].u-q.v[0].u, q.v[1].v-q.v[0].v, q.v[3].u-q.v[0].u, q.v[3].v-q.v[0].v};
+    const unsigned scaleBits=(q.material>>8)&255u;
+    float tintBits;
+    std::memcpy(&tintBits, &q.v[0].rgba, sizeof(float));
+    e.info={scaleBits ? scaleBits*0.25f : 5.0f, ((q.material>>16)&1u) ? 1.0f : 0.0f, tintBits, 0};
+    entry.material = q.material;
+    entry.cx=ox; entry.cy=oy; entry.cz=oz;
     entry.minU=entry.maxU=q.v[0].u;
     entry.minV=entry.maxV=q.v[0].v;
     for (const auto& v : q.v) {
-        e.x+=0.25f*v.x; e.y+=0.25f*v.y; e.z+=0.25f*v.z;
+        entry.cx+=0.25f*v.x; entry.cy+=0.25f*v.y; entry.cz+=0.25f*v.z;
         entry.minU=std::min(entry.minU, v.u); entry.maxU=std::max(entry.maxU, v.u);
         entry.minV=std::min(entry.minV, v.v); entry.maxV=std::max(entry.maxV, v.v);
     }
@@ -489,7 +533,7 @@ void Renderer::setSection(Key key, const Quad* data, unsigned count) {
             const auto& quad = data[q];
             for (const auto& v : quad.v) *pos++ = {v.x,v.y,v.z};
             unsigned material = quad.material & 255u;
-            if (material == 4) flags = OPTIX_GEOMETRY_FLAG_NONE;
+            if (material == 4 || (material == 5 && ((quad.material >> 16) & 1u))) flags = OPTIX_GEOMETRY_FLAG_NONE;
             if (material == 5) gatherEmitter(next, key, quad, emitterFaces);
         }
         stage.to(next.quads.get(), 0, quadBytes);
@@ -562,23 +606,34 @@ void Renderer::rebuildScene() {
     sceneDirty=false;
 }
 
-unsigned Renderer::emitterColor(const LocalEmitter& e) const {
-    if (e.surface.rgb && e.surface.rgb != 0xffffff) return e.surface.rgb;
-    float r=0,g=0,b=0,total=0;
-    for (int j=0;j<4;++j) for (int i=0;i<4;++i) {
-        float u=e.minU+(i+0.5f)*0.25f*(e.maxU-e.minU);
-        float v=e.minV+(j+0.5f)*0.25f*(e.maxV-e.minV);
+// Average emitted radiance over the whole face, matching what camera paths see on
+// a hit: linear(texel) * scale * mask, with transparent cutout texels emitting nothing.
+F4 Renderer::emitterRadiance(const LocalEmitter& e) const {
+    // Used only for light-selection power; the device evaluates radiance per texel.
+    const auto linear=[](float x) { return x*(x*(x*.305306f+.682171f)+.0125229f); };
+    const unsigned m=e.material;
+    const float scale=((m>>8)&255u) ? ((m>>8)&255u)*0.25f : 5.0f;
+    const bool masked=(m>>16)&1u;
+    float r=0,g=0,b=0;
+    constexpr int n=6;
+    for (int j=0;j<n;++j) for (int i=0;i<n;++i) {
+        float u=e.minU+(i+0.5f)/n*(e.maxU-e.minU);
+        float v=e.minV+(j+0.5f)/n*(e.maxV-e.minV);
         int x=std::clamp(int(u*atlasWidth),0,atlasWidth-1);
         int y=std::clamp(int(v*atlasHeight),0,atlasHeight-1);
         const auto* p=cpuAtlas.data()+4*(size_t(y)*atlasWidth+x);
-        float w=float(p[3])/255.0f * std::max({p[0],p[1],p[2]});
-        w*=w;
-        r+=w*p[0]; g+=w*p[1]; b+=w*p[2]; total+=w;
+        float sr=p[0]/255.0f, sg=p[1]/255.0f, sb=p[2]/255.0f;
+        float w=p[3] >= 96 ? 1.0f : 0.0f;
+        if (masked) {
+            float t=std::clamp((std::max({sr,sg,sb})-.55f)/.3f,0.0f,1.0f);
+            w*=t*t*(3-2*t);
+        }
+        r+=w*linear(sr); g+=w*linear(sg); b+=w*linear(sb);
     }
-    if (!total || std::max({r,g,b}) < 12*total) return 0xffc17a;
-    return (unsigned(r/total)<<16) | (unsigned(g/total)<<8) | unsigned(b/total);
+    const float k=scale/(n*n);
+    return {r*k, g*k, b*k, 0};
 }
-void Renderer::selectLights(const std::array<float,24>& camera) {
+void Renderer::selectLights(const CameraBlock& camera) {
     Key cell{};
     for (int a=0;a<3;++a) cell[a]=int(std::floor(camera[a]/8));
     if (!lightsDirty && cell == nearLightCell) return;
@@ -587,15 +642,15 @@ void Renderer::selectLights(const std::array<float,24>& camera) {
     for (const auto& [key, section] : sections) {
         if (section.lights.empty()) continue;
         bool nearby = true;
-        for (int a=0;a<3;++a) nearby &= std::abs(key[a]*16.0f+8-camera[a]) < 56.0f;
+        for (int a=0;a<3;++a) nearby &= std::abs(key[a]*16.0f+8-camera[a]) < 64.0f;
         if (!nearby) continue;
         for (const auto& l : section.lights) {
-            const auto& e=l.surface;
-            float x=e.x-camera[0], y=e.y-camera[1], z=e.z-camera[2];
+            float x=l.cx-camera[0], y=l.cy-camera[1], z=l.cz-camera[2];
             float squared=x*x+y*y+z*z;
             if (squared <= 48.0f*48.0f) found.push_back({squared,&l});
         }
     }
+    // Emitters left out here are still found by BSDF sampling (MIS weight 1 there).
     if (found.size() > maxEmitters) {
         std::nth_element(found.begin(),found.begin()+maxEmitters,found.end(),
                          [](const Candidate& a, const Candidate& b) { return a.distance < b.distance; });
@@ -605,9 +660,12 @@ void Renderer::selectLights(const std::array<float,24>& camera) {
     list.reserve(found.size());
     for (const auto& c : found) {
         auto e=c.light->surface;
-        e.rgb=emitterColor(*c.light);
+        const F4 r=emitterRadiance(*c.light);
+        e.info.w=(.2126f*r.x+.7152f*r.y+.0722f*r.z)*e.corner.w;
         list.push_back(e);
     }
+    for (int a=0;a<3;++a) lightOrigin[a]=int(std::floor(camera[a]/LIGHT_CELL))-LIGHT_GRID/2;
+    lightGridDirty=true;
     upload(emitterTable,list.data(),list.size()*sizeof(Emitter));
     emitterCount=static_cast<int>(list.size());
     nearLightCell=cell;
@@ -615,49 +673,134 @@ void Renderer::selectLights(const std::array<float,24>& camera) {
 }
 
 void Renderer::sizeFrame(int w,int h) {
+    prevWidth=width; prevHeight=height;
     if (w==width && h==height) return;
     size_t bytes=size_t(w)*h*sizeof(F4);
+    // Guides and histories keep their contents across dynamic-resolution steps (the
+    // resolve reprojects with the previous frame's size); only a reallocation loses them.
+    for (int i=0;i<2;++i) if (bytes>guides[i].size() || bytes>histories[i].size()) historyValid=false;
     sample.reserve(gpu,bytes);
+    motion.reserve(gpu,bytes);
+    normalGuide.reserve(gpu,bytes);
+    flow.reserve(gpu,size_t(w)*h*2*sizeof(float));
     for (int i=0;i<2;++i) {
         guides[i].reserve(gpu,bytes);
         histories[i].reserve(gpu,bytes);
     }
     width=w; height=h;
-    historyValid=false;
 }
 void Renderer::prepareDenoiser() {
     if (denoiseWidth==width && denoiseHeight==height) return;
     if (!denoiser) {
+        // Temporal model with albedo + world normal + flow guides; HDR model only as a
+        // fallback for drivers without it.
+        // Default: HDR model with albedo guide (best in motion in QA). The temporal model
+        // (world normal + flow guides) is opt-in via SPECTRALGI_DENOISER=temporal.
         OptixDenoiserOptions options{};
         options.guideAlbedo=1;
         options.denoiseAlpha=OPTIX_DENOISER_ALPHA_MODE_COPY;
-        OX(optixDenoiserCreate(optix,OPTIX_DENOISER_MODEL_KIND_HDR,&options,&denoiser));
+        char mode[16]{};
+        const bool wantTemporal=GetEnvironmentVariableA("SPECTRALGI_DENOISER",mode,sizeof(mode))>0 && std::strcmp(mode,"temporal")==0;
+        options.guideNormal=wantTemporal ? 1u : 0u;
+        temporalDenoiser=wantTemporal &&
+            optixDenoiserCreate(optix,OPTIX_DENOISER_MODEL_KIND_TEMPORAL,&options,&denoiser)==OPTIX_SUCCESS;
+        if (!temporalDenoiser) {
+            options.guideNormal=0;
+            OX(optixDenoiserCreate(optix,OPTIX_DENOISER_MODEL_KIND_HDR,&options,&denoiser));
+        }
     }
     OptixDenoiserSizes sizes{};
     OX(optixDenoiserComputeMemoryResources(denoiser,width,height,&sizes));
     denoiseState.reserve(gpu,sizes.stateSizeInBytes);
     denoiseScratch.reserve(gpu,sizes.withoutOverlapScratchSizeInBytes);
     albedo.reserve(gpu,size_t(width)*height*sizeof(F4));
+    for (auto& d : denoised) d.reserve(gpu,size_t(width)*height*sizeof(F4));
+    guidePixelBytes=sizes.internalGuideLayerPixelSizeInBytes;
+    if (guidePixelBytes) for (auto& g : internalGuide) {
+        g.reserve(gpu,size_t(width)*height*guidePixelBytes);
+        CU(cuMemsetD8Async(g.get(),0,g.size(),gpu.stream));
+    }
+    denoiseValid=false;
     OX(optixDenoiserSetup(denoiser,gpu.stream,width,height,denoiseState.get(),denoiseState.size(),
                           denoiseScratch.get(),denoiseScratch.size()));
     denoiseWidth=width; denoiseHeight=height;
 }
-void Renderer::denoise(const Buffer& color) {
-    const auto image=[this](const Buffer& target) {
-        return OptixImage2D{target.get(),unsigned(width),unsigned(height),unsigned(width*sizeof(F4)),
-                            sizeof(F4),OPTIX_PIXEL_FORMAT_FLOAT4};
+void Renderer::denoise(const Buffer& color,unsigned next,bool temporal) {
+    const auto image=[this](const Buffer& target,unsigned pixel,OptixPixelFormat format) {
+        return OptixImage2D{target.get(),unsigned(width),unsigned(height),unsigned(width*pixel),pixel,format};
     };
+    const auto rgba=[&](const Buffer& target) { return image(target,sizeof(F4),OPTIX_PIXEL_FORMAT_FLOAT4); };
+    temporal=temporal && temporalDenoiser && denoiseValid;
     OptixDenoiserParams settings{};
-    settings.blendFactor=.035f;
+    settings.blendFactor=.02f;
+    settings.temporalModeUsePreviousLayers=temporal ? 1u : 0u;
     OptixDenoiserGuideLayer aux{};
-    aux.albedo=image(albedo);
+    aux.albedo=rgba(albedo);
+    if (temporalDenoiser) {
+        aux.normal=rgba(normalGuide);
+        aux.flow=image(flow,2*sizeof(float),OPTIX_PIXEL_FORMAT_FLOAT2);
+    }
+    if (guidePixelBytes) {
+        aux.previousOutputInternalGuideLayer=image(internalGuide[1-next],unsigned(guidePixelBytes),OPTIX_PIXEL_FORMAT_INTERNAL_GUIDE_LAYER);
+        aux.outputInternalGuideLayer=image(internalGuide[next],unsigned(guidePixelBytes),OPTIX_PIXEL_FORMAT_INTERNAL_GUIDE_LAYER);
+    }
     OptixDenoiserLayer layer{};
-    layer.input=image(color);
-    layer.output=image(sample); // Raw samples are no longer needed after the temporal resolve.
+    layer.input=rgba(color);
+    // First frame of a sequence: the noisy input stands in for the previous output.
+    layer.previousOutput=temporal ? rgba(denoised[1-next]) : rgba(color);
+    layer.output=rgba(denoised[next]);
     OX(optixDenoiserInvoke(denoiser,gpu.stream,&settings,denoiseState.get(),denoiseState.size(),
                            &aux,&layer,1,0,0,denoiseScratch.get(),denoiseScratch.size()));
+    denoiseValid=true;
 }
-double Renderer::render(GLuint pbo,int w,int h,const std::array<float,24>& camera,int flags,int bounces,int grid) {
+void Renderer::launch(Program program,unsigned w,unsigned h) {
+    OX(optixLaunch(pipeline,gpu.stream,launchParams.get(),sizeof(Params),&tables[program],w,h,1));
+}
+// Linear RGB, top row = zenith. Normalized so the clamped upper hemisphere averages
+// like the procedural noon sky; the HDRI's own sun is clamped because Minecraft's
+// time-of-day sun provides direct light and shadows.
+void Renderer::setHdri(int w,int h,const float* rgb) {
+    const int scale=std::max(1,(w+1023)/1024);
+    const int ow=std::max(1,w/scale), oh=std::max(1,h/scale);
+    std::vector<F4> image(size_t(ow)*oh);
+    for (int y=0;y<oh;++y) for (int x=0;x<ow;++x) {
+        double r=0,g=0,b=0;
+        for (int j=0;j<scale;++j) for (int i=0;i<scale;++i) {
+            const float* p=rgb+3*(size_t(std::min(h-1,y*scale+j))*w+std::min(w-1,x*scale+i));
+            r+=p[0]; g+=p[1]; b+=p[2];
+        }
+        const float k=1.0f/(scale*scale);
+        image[size_t(y)*ow+x]={float(r*k),float(g*k),float(b*k),0};
+    }
+    const auto lum=[](const F4& c) { return .2126f*c.x+.7152f*c.y+.0722f*c.z; };
+    std::vector<float> sky;
+    for (int y=0;y<oh/2;++y) for (int x=0;x<ow;++x) sky.push_back(lum(image[size_t(y)*ow+x]));
+    require(!sky.empty(),"HDRI is too small");
+    std::nth_element(sky.begin(),sky.begin()+sky.size()*995/1000,sky.end());
+    const float ceiling=std::max(1e-6f,sky[sky.size()*995/1000]);
+    double sum=0,weight=0;
+    for (int y=0;y<oh/2;++y) {
+        const double s=std::sin(3.14159265358979*(y+.5)/oh);
+        for (int x=0;x<ow;++x) { sum+=s*std::min(lum(image[size_t(y)*ow+x]),ceiling); weight+=s; }
+    }
+    const float normalize=float(.60/std::max(1e-9,sum/weight)), limit=7.2f;
+    for (auto& c : image) {
+        c.x*=normalize; c.y*=normalize; c.z*=normalize;
+        const float l=lum(c);
+        if (l>limit) { const float k=limit/l; c.x*=k; c.y*=k; c.z*=k; }
+    }
+    upload(hdri,image.data(),image.size()*sizeof(F4));
+    hdriWidth=ow; hdriHeight=oh;
+    historyValid=false;
+}
+void Renderer::setPbr(int w,int h,const unsigned char* spec,const unsigned char* normal) {
+    const size_t bytes=size_t(w)*h*4;
+    upload(specAtlas,spec,bytes);
+    upload(normalAtlas,normal,bytes);
+    pbrWidth=w; pbrHeight=h;
+    historyValid=false;
+}
+double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int flags,int bounces,int grid) {
     Timer& timer=timers[rendered%timers.size()];
     if (timer.submitted) {
         // Also bounds frames in flight. Never report an estimate derived from CPU submission time.
@@ -698,6 +841,20 @@ double Renderer::render(GLuint pbo,int w,int h,const std::array<float,24>& camer
         p.atlas=atlas.as<unsigned char>();
         p.atlasWidth=atlasWidth; p.atlasHeight=atlasHeight;
         p.emitters=emitterTable.as<Emitter>(); p.emitterCount=emitterCount;
+        p.lightCells=lightCells.as<LightSlot>();
+        std::copy(lightOrigin,lightOrigin+3,p.lightOrigin);
+        if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) {
+            p.specAtlas=specAtlas.as<unsigned>(); p.normalAtlas=normalAtlas.as<unsigned>();
+        }
+        // Progressive photon mapping in reference mode: r_k = r_0 k^(-1/6) while static.
+        bool still=historyValid;
+        for (int i=0;i<CAMERA_FLOATS && still;++i) if (i!=18 && camera[i]!=previous[i]) still=false;
+        staticFrames=still ? staticFrames+1 : 0;
+        p.staticFrames=staticFrames;
+        p.photonCell=(flags&32) ? std::max(.08f,.24f*std::pow(float(staticFrames+1),-1.0f/6.0f)) : .24f;
+        p.env=env.as<F4>(); p.envCdf=envCdf.as<float>();
+        if (hdriWidth>0) { p.hdri=hdri.as<F4>(); p.hdriWidth=hdriWidth; p.hdriHeight=hdriHeight; }
+        p.histogram=histogram.as<unsigned>(); p.exposure=exposureState.as<float>();
         p.width=w; p.height=h; p.frame=int(rendered&0x7fffffffULL);
         p.flags=flags; p.bounces=bounces; p.photonGrid=grid;
         p.photonMask=photonCapacity-1;
@@ -718,16 +875,30 @@ double Renderer::render(GLuint pbo,int w,int h,const std::array<float,24>& camer
             p.albedo=albedo.as<F4>();
         }
         p.guide=guides[next].as<F4>(); p.prevGuide=guides[prev].as<F4>();
+        p.motion=motion.as<F4>(); p.flow=flow.as<float>(); p.normalGuide=normalGuide.as<F4>();
+        p.prevWidth=prevWidth; p.prevHeight=prevHeight;
+        if (flags&8) p.denoised=denoised[next].as<F4>();
         p.history=histories[next].as<F4>(); p.prevHistory=histories[prev].as<F4>();
         p.output=reinterpret_cast<unsigned*>(out);
         upload(launchParams,&p,sizeof(p));
-        if (usePhotons) OX(optixLaunch(pipeline,gpu.stream,launchParams.get(),sizeof(p),&tables[Photons],grid,grid,1));
-        OX(optixLaunch(pipeline,gpu.stream,launchParams.get(),sizeof(p),&tables[Camera],w,h,1));
-        OX(optixLaunch(pipeline,gpu.stream,launchParams.get(),sizeof(p),&tables[Resolve],w,h,1));
-        if (flags&8) {
-            denoise(histories[next]);
-            OX(optixLaunch(pipeline,gpu.stream,launchParams.get(),sizeof(p),&tables[Display],w,h,1));
+        // The environment is rebaked every frame (8K texels): it always matches the
+        // current sun, weather and HDRI, and its sampling CDF follows on the same stream.
+        launch(EnvBake,ENV_W,ENV_H);
+        launch(EnvRows,ENV_H,1);
+        launch(EnvMarginal,1,1);
+        if (lightGridDirty) {
+            launch(LightGrid,LIGHT_GRID,LIGHT_GRID*LIGHT_GRID);
+            lightGridDirty=false;
         }
+        if (usePhotons) launch(Photons,grid,grid);
+        launch(Camera,w,h);
+        launch(Resolve,w,h);
+        if (flags&8) {
+            denoise(histories[next],next,historyValid);
+            launch(Display,w,h);
+        }
+        launch(Exposure,1,1);
+        CU(cuMemcpyDtoHAsync(exposureHost,exposureState.get(),sizeof(float)*3,gpu.stream));
         historyValid=true;
     } else {
         CU(cuMemsetD8Async(out,0,outputBytes,gpu.stream));
@@ -768,6 +939,58 @@ void Renderer::releasePbo(GLuint pbo) {
     CU(cuStreamSynchronize(gpu.stream));
     CU(cuGraphicsUnregisterResource(it->second));
     pbos.erase(it);
+}
+
+// Radiance RGBE (.hdr): flat and adaptive run-length scanlines, "-Y H +X W" layout.
+std::vector<float> readHdr(const std::wstring& path,int& width,int& height) {
+    FILE* file=_wfopen(path.c_str(),L"rb");
+    require(file!=nullptr,"cannot open HDRI file");
+    std::unique_ptr<FILE,int(*)(FILE*)> guard(file,&std::fclose);
+    char line[512];
+    require(std::fgets(line,sizeof(line),file) && std::strncmp(line,"#?",2)==0,"not a Radiance HDR file");
+    bool rgbe=true;
+    while (std::fgets(line,sizeof(line),file) && line[0]!='\n' && line[0]!='\r')
+        if (std::strncmp(line,"FORMAT=",7)==0) rgbe=std::strstr(line,"32-bit_rle_rgbe")!=nullptr;
+    require(rgbe,"only 32-bit_rle_rgbe HDR files are supported");
+    require(std::fgets(line,sizeof(line),file) && std::sscanf(line,"-Y %d +X %d",&height,&width)==2,
+            "unsupported HDR orientation (expected -Y H +X W)");
+    require(width>0 && height>0 && width<=16384 && height<=16384,"invalid HDR dimensions");
+    std::vector<float> out(size_t(width)*height*3);
+    std::vector<unsigned char> row(size_t(width)*4);
+    for (int y=0;y<height;++y) {
+        int c0=std::fgetc(file),c1=std::fgetc(file),c2=std::fgetc(file),c3=std::fgetc(file);
+        require(c3!=EOF,"truncated HDR file");
+        if (c0==2 && c1==2 && ((c2<<8)|c3)==width && width>=8 && width<32768) {
+            for (int ch=0;ch<4;++ch) for (int x=0;x<width;) {
+                int count=std::fgetc(file);
+                require(count!=EOF && count!=0,"corrupt HDR run");
+                if (count>128) {
+                    count-=128;
+                    int value=std::fgetc(file);
+                    require(value!=EOF && x+count<=width,"corrupt HDR run");
+                    while (count--) row[size_t(x++)*4+ch]=static_cast<unsigned char>(value);
+                } else {
+                    require(x+count<=width,"corrupt HDR run");
+                    while (count--) {
+                        int value=std::fgetc(file);
+                        require(value!=EOF,"truncated HDR file");
+                        row[size_t(x++)*4+ch]=static_cast<unsigned char>(value);
+                    }
+                }
+            }
+        } else {
+            row[0]=static_cast<unsigned char>(c0); row[1]=static_cast<unsigned char>(c1);
+            row[2]=static_cast<unsigned char>(c2); row[3]=static_cast<unsigned char>(c3);
+            require(std::fread(row.data()+4,1,row.size()-4,file)==row.size()-4,"truncated HDR file");
+        }
+        for (int x=0;x<width;++x) {
+            const unsigned char* p=row.data()+size_t(x)*4;
+            const float f=p[3] ? std::ldexp(1.0f,int(p[3])-136) : 0.0f;
+            float* o=out.data()+3*(size_t(y)*width+x);
+            o[0]=p[0]*f; o[1]=p[1]*f; o[2]=p[2]*f;
+        }
+    }
+    return out;
 }
 
 std::mutex apiMutex;
@@ -857,12 +1080,42 @@ JNIEXPORT jdouble JNICALL Java_dev_spectralgi_NativeBridge_render(JNIEnv* env,jc
         require(w>0 && h>0 && uint64_t(w)*h<=(1u<<25),"invalid frame dimensions");
         require(bounces>=1 && bounces<=32 && grid>=0 && grid<=2048,"invalid bounce count or photon grid");
         require(source!=nullptr && env->GetArrayLength(source)>=20,"camera needs at least 20 floats");
-        std::array<float,24> camera{};
+        CameraBlock camera{};
         const int n=std::min<int>(env->GetArrayLength(source),camera.size());
         env->GetFloatArrayRegion(source,0,n,camera.data());
         if (!env->ExceptionCheck()) ms=r.render(GLuint(pbo),w,h,camera,flags,bounces,grid);
     });
     return ms;
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_hdri(JNIEnv* env,jclass,jstring path) {
+    withRenderer(env,[&](Renderer& r) {
+        require(path!=nullptr,"HDRI path is null");
+        const jchar* chars=env->GetStringChars(path,nullptr);
+        require(chars!=nullptr,"HDRI path is unreadable");
+        std::wstring name(reinterpret_cast<const wchar_t*>(chars),size_t(env->GetStringLength(path)));
+        env->ReleaseStringChars(path,chars);
+        int w=0,h=0;
+        auto pixels=readHdr(name,w,h);
+        r.setHdri(w,h,pixels.data());
+    });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_pbrAtlas(JNIEnv* env,jclass,jint w,jint h,jobject spec,jobject normal) {
+    withRenderer(env,[&](Renderer& r) {
+        require(w>0 && h>0 && w<=32768 && h<=32768 && uint64_t(w)*h<=(1ull<<28),"invalid PBR atlas dimensions");
+        const size_t bytes=size_t(w)*h*4;
+        r.setPbr(w,h,static_cast<const unsigned char*>(direct(env,spec,bytes)),
+                 static_cast<const unsigned char*>(direct(env,normal,bytes)));
+    });
+}
+JNIEXPORT jfloat JNICALL Java_dev_spectralgi_NativeBridge_historyLength(JNIEnv* env,jclass) {
+    float value=0;
+    withRenderer(env,[&](Renderer& r) { value=r.historyLength(); });
+    return value;
+}
+JNIEXPORT jfloat JNICALL Java_dev_spectralgi_NativeBridge_exposure(JNIEnv* env,jclass) {
+    float value=0;
+    withRenderer(env,[&](Renderer& r) { value=r.exposure(); });
+    return value;
 }
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_readback(JNIEnv* env,jclass,jobject buffer) {
     withRenderer(env,[&](Renderer& r) {
