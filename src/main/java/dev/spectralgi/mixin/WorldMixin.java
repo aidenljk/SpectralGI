@@ -1,0 +1,42 @@
+package dev.spectralgi.mixin;
+
+import dev.spectralgi.Scene;
+import dev.spectralgi.SpectralClient;
+import net.minecraft.client.render.*;
+import net.minecraft.client.render.chunk.ChunkBuilder;
+import net.minecraft.client.world.ClientWorld;
+import org.joml.Matrix4f;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.gen.Invoker;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.Redirect;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+@Mixin(WorldRenderer.class)
+abstract class WorldMixin {
+    @Invoker(value="method_3251", remap=false)
+    protected abstract void spectralgi$drawLayer(RenderLayer layer,double x,double y,double z,
+                                                Matrix4f view,Matrix4f projection);
+    @Inject(method = "method_3244", at = @At("HEAD"), remap = false)
+    private void spectralgi$world(ClientWorld world, CallbackInfo ci) { Scene.clear(); }
+
+    @Inject(method = "method_3279", at = @At("HEAD"), remap = false)
+    private void spectralgi$reload(CallbackInfo ci) { Scene.clear(); }
+
+    @Inject(method = "method_22710", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/class_761;method_3251(Lnet/minecraft/class_1921;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V",
+            ordinal = 2, shift = At.Shift.AFTER), remap = false)
+    private void spectralgi$terrain(RenderTickCounter tick, boolean outline, Camera camera,
+            GameRenderer renderer, LightmapTextureManager lightmap, Matrix4f view, Matrix4f projection, CallbackInfo ci) {
+        var eye=camera.getPos();
+        SpectralClient.render(tick, camera, view, projection, () ->
+                spectralgi$drawLayer(RenderLayer.getTranslucent(),eye.x,eye.y,eye.z,view,projection));
+    }
+
+    @Redirect(method = "method_3251", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/class_846$class_849;method_3641(Lnet/minecraft/class_1921;)Z"), remap = false)
+    private boolean spectralgi$skipTracedTranslucency(ChunkBuilder.ChunkData data, RenderLayer layer) {
+        return data.isEmpty(layer) || (layer == RenderLayer.getTranslucent() && SpectralClient.traced(data));
+    }
+}

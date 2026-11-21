@@ -1,0 +1,8 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "dev.spectralgi.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["AtlasMixin", "SectionDataMixin", "RebuildMixin", "BuiltChunkMixin", "WorldMixin", "FrameMixin"],
+  "injectors": { "defaultRequire": 1 }
+}
