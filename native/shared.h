@@ -9,7 +9,8 @@ struct PhotonCell { unsigned int key; float r,g,b; };
 // Parallelogram area light. corner.w = area, edgeU.w/edgeV.w = atlas uv at the corner,
 // uv = (du,dv) along edgeU then edgeV, info = (radiance scale, texel mask flag,
 // vertex tint bits, sampling power). Radiance is evaluated per texel exactly like a hit.
-struct Emitter { F4 corner,edgeU,edgeV,uv,info; };
+// ident = (instance id bits, quad index bits): exact integer match for MIS on BSDF hits.
+struct Emitter { F4 corner,edgeU,edgeV,uv,info,ident; };
 // Per light-grid cell: up to LIGHT_SLOTS emitters with a normalized CDF (index ~0u = empty).
 struct LightSlot { unsigned int index; float cdf; };
 constexpr int LIGHT_GRID = 32, LIGHT_SLOTS = 16;
@@ -41,7 +42,29 @@ struct Params {
     F4* guide;                  // Primary world normal + ray distance, or w=0.
     const F4* prevGuide;
     const F4* prevHistory;
-    F4* history;                // Resolved linear radiance + effective sample count.
+    F4* history;                // Accumulated non-demodulated radiance + effective sample count.
+    F4* lighting;               // First surface's diffuse illumination (radiance / albedo), w: 1 valid, 2 caustic-lit.
+    F4* reflectance;            // The albedo it was divided by; the resolve multiplies it back in, unfiltered.
+    F4* lightingHistory;        // Accumulated illumination + sample count.
+    const F4* prevLightingHistory;
+    F4* resolved;               // Final linear radiance: denoiser input and readLinear.
+    float historyCap;           // Temporary history cap after nearby scene edits.
+    // DLSS Ray Reconstruction: raw render-size inputs written by the camera pass and the
+    // display-size result; all null when DLSS is not active.
+    F4* dlssColor;              // Noisy linear radiance.
+    F4* dlssDiffuse;            // Diffuse albedo.
+    F4* dlssSpecular;           // Pre-integrated specular albedo.
+    F4* dlssNormal;             // World normal, w = perceptual roughness.
+    float* dlssDepth;           // Linear view depth.
+    float* dlssMotion;          // Previous minus current position, render pixels, 2 floats per pixel.
+    const F4* dlssOutput;       // Display-size result.
+    int outWidth, outHeight;
+    float jitter[2];            // Sample position inside the pixel in [0,1) for jittered real-time frames.
+    // Neural radiance cache (experimental): parameters, training records and their counter.
+    const float* nrcParams;
+    void* nrcRecords;
+    unsigned* nrcCount;
+    int nrcReady;               // Inference only after the cache has trained for a while.
     F4* motion;                 // Previous-frame pixel position (x,y), glossiness, valid.
     float* flow;                // Denoiser flow (current - previous pixel), 2 floats per pixel.
     F4* normalGuide;            // World-space first-hit normal for the denoiser.
@@ -56,4 +79,4 @@ struct Params {
     float* exposure;            // [0] adapted exposure, [1] metered average luminance.
 };
 static_assert(sizeof(Quad)==100 && sizeof(Vertex)==24 && sizeof(F4)==16 &&
-              sizeof(PhotonCell)==16 && sizeof(Emitter)==80 && sizeof(LightSlot)==8,"Unexpected device ABI");
+              sizeof(PhotonCell)==16 && sizeof(Emitter)==96 && sizeof(LightSlot)==8,"Unexpected device ABI");

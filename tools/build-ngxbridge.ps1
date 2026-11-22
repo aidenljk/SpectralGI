@@ -1,0 +1,24 @@
+# Builds native/ngxbridge.dll (DLSS Ray Reconstruction bridge) with a portable MSVC toolchain and copies it,
+# together with NVIDIA's nvngx_dlssd.dll, into the mod's native resources.
+param(
+    [string]$Msvc = "$PSScriptRoot\..\..\..\work\msvc",
+    [string]$Dlss = "$PSScriptRoot\..\..\..\work\sdk\dlss",
+    [string]$CudaRoot = "$PSScriptRoot\..\..\..\work\sdk\cuda"
+)
+$ErrorActionPreference = 'Stop'
+$root = Resolve-Path "$PSScriptRoot\.."
+$out = Join-Path $root 'src\main\resources\native\windows-x86_64'
+$obj = Join-Path $root 'build\ngxbridge'
+New-Item -ItemType Directory -Force $obj | Out-Null
+$setup = Join-Path (Resolve-Path $Msvc) 'setup_x64.bat'
+if (-not (Test-Path $setup)) { throw "MSVC setup script not found: $setup" }
+$dlssRoot = Resolve-Path $Dlss
+$cuda = Resolve-Path $CudaRoot
+$cmd = "`"$setup`" && cl /nologo /O2 /MT /EHsc /LD /std:c++17 /W3 /I`"$dlssRoot\include`" /I`"$cuda\include`" " +
+       "/Fo`"$obj\\`" `"$root\native\ngxbridge.cpp`" /link /NOLOGO `"$dlssRoot\lib\nvsdk_ngx_s.lib`" `"$cuda\lib\x64\cuda.lib`" " +
+       "advapi32.lib user32.lib shell32.lib ole32.lib /IMPLIB:`"$obj\ngxbridge.lib`" /OUT:`"$obj\ngxbridge.dll`""
+cmd /c $cmd
+if ($LASTEXITCODE -ne 0) { throw "ngxbridge build failed ($LASTEXITCODE)" }
+Copy-Item "$obj\ngxbridge.dll" $out -Force
+Copy-Item "$dlssRoot\lib\nvngx_dlssd.dll" $out -Force
+Get-Item "$out\ngxbridge.dll", "$out\nvngx_dlssd.dll"

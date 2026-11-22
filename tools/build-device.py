@@ -86,31 +86,33 @@ def compile_ptx(sdk):
     with os.add_dll_directory(str(bin_dir)):
         builtins=ctypes.CDLL(str(bin_dir/"nvrtc-builtins64_129.dll"))
         api=ctypes.CDLL(str(bin_dir/"nvrtc64_120_0.dll"))
-        p=ctypes.c_void_p()
-        code=PROJECT/"native"/"pathtrace.cu"
         def checked(result):
             if result: raise RuntimeError(f"NVRTC error {result}")
-        checked(api.nvrtcCreateProgram(ctypes.byref(p),code.read_bytes(),b"pathtrace.cu",0,None,None))
-        try:
-            opts=["--std=c++17","--gpu-architecture=compute_86","--use_fast_math","--device-as-default-execution-space",
-                  "-I"+str(PROJECT/"native"),"-I"+str(sdk/"optix"/"include"),"-I"+str(sdk/"cuda"/"include")]
-            args=(ctypes.c_char_p * len(opts))(*[str.encode(s) for s in opts])
-            result=api.nvrtcCompileProgram(p,len(opts),args)
-            size=ctypes.c_size_t()
-            checked(api.nvrtcGetProgramLogSize(p,ctypes.byref(size)))
-            log=ctypes.create_string_buffer(size.value)
-            checked(api.nvrtcGetProgramLog(p,log))
-            if log.value: print(log.value.decode(errors="replace"),flush=True)
-            checked(result)
-            checked(api.nvrtcGetPTXSize(p,ctypes.byref(size)))
-            ptx=ctypes.create_string_buffer(size.value)
-            checked(api.nvrtcGetPTX(p,ptx))
-            output=PROJECT/"src/main/resources/native/windows-x86_64/pathtrace.ptx"
-            output.parent.mkdir(parents=True,exist_ok=True)
-            output.write_bytes(ptx.value)
-            print(f"Compiled {output} ({len(ptx.value):,} bytes)")
-        finally:
-            api.nvrtcDestroyProgram(ctypes.byref(p))
+        # pathtrace.cu: OptiX programs. nrc.cu: plain CUDA kernels (neural radiance cache training).
+        for source,extra in (("pathtrace.cu",["--device-as-default-execution-space"]),("nrc.cu",[])):
+            p=ctypes.c_void_p()
+            code=PROJECT/"native"/source
+            checked(api.nvrtcCreateProgram(ctypes.byref(p),code.read_bytes(),source.encode(),0,None,None))
+            try:
+                opts=["--std=c++17","--gpu-architecture=compute_86","--use_fast_math",*extra,
+                      "-I"+str(PROJECT/"native"),"-I"+str(sdk/"optix"/"include"),"-I"+str(sdk/"cuda"/"include")]
+                args=(ctypes.c_char_p * len(opts))(*[str.encode(s) for s in opts])
+                result=api.nvrtcCompileProgram(p,len(opts),args)
+                size=ctypes.c_size_t()
+                checked(api.nvrtcGetProgramLogSize(p,ctypes.byref(size)))
+                log=ctypes.create_string_buffer(size.value)
+                checked(api.nvrtcGetProgramLog(p,log))
+                if log.value: print(log.value.decode(errors="replace"),flush=True)
+                checked(result)
+                checked(api.nvrtcGetPTXSize(p,ctypes.byref(size)))
+                ptx=ctypes.create_string_buffer(size.value)
+                checked(api.nvrtcGetPTX(p,ptx))
+                output=PROJECT/"src/main/resources/native/windows-x86_64"/source.replace(".cu",".ptx")
+                output.parent.mkdir(parents=True,exist_ok=True)
+                output.write_bytes(ptx.value)
+                print(f"Compiled {output} ({len(ptx.value):,} bytes)")
+            finally:
+                api.nvrtcDestroyProgram(ctypes.byref(p))
 
 
 if __name__=="__main__":

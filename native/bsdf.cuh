@@ -1,8 +1,10 @@
 #pragma once
 #include "optics.cuh"
 
-// Opaque surface BSDF: Lambert diffuse (weighted by 1-F(n.v)) + GGX specular with
-// height-correlated Smith masking, plus an optional thin diffuse transmission lobe
+// Opaque surface BSDF: Ashikhmin-Shirley coupled diffuse (reciprocal: symmetric in the
+// incoming and outgoing directions, and its cosine-weighted average of the incoming
+// factor is exactly 1) + GGX specular with height-correlated Smith masking, plus an
+// optional thin diffuse transmission lobe
 // for foliage. Sampling picks one lobe; throughput always uses the full mixture pdf
 // (one-sample MIS over lobes), so every lobe combination stays unbiased.
 struct Bsdf {
@@ -39,6 +41,15 @@ SG V sampleVisibleNormal(V wo,float a,float u1,float u2) {
     return unit(vec(a*h.x,a*h.y,fmaxf(h.z,1e-6f)));
 }
 
+SG float coupling(float c) { return 1.f-pow5(1.f-.5f*sat(c)); }
+// Diffuse BRDF value (without the cosine): 28/(23 pi) Rd (1-F0) coupling(n.v) coupling(n.l).
+SG V diffuseBrdf(const Bsdf& m,float nv,float nl) {
+    return m.diffuse*(gray(1.f)-m.f0)*((28.f/(23.f*PI))*coupling(nv)*coupling(nl));
+}
+// Same lobe integrated over a uniform irradiance (photon map, ambient floor).
+SG V diffuseIrradianceBrdf(const Bsdf& m,float nv) {
+    return m.diffuse*(gray(1.f)-m.f0)*(coupling(nv)*(1.f-m.translucency)/PI);
+}
 SG float specularProbability(V diffuse,V f0,float nv) {
     float fs=luminance(schlick(f0,nv)), fd=luminance(diffuse)*(1.f-fs);
     if(fd<1e-4f) return 1.f;
@@ -50,7 +61,7 @@ SG BsdfEval evalBsdf(const Bsdf& m,V wo,V wi) {
     V value=gray(0.f), diffuse=gray(0.f);
     float pdf=0.f;
     float a2=m.alpha*m.alpha;
-    V diffuseWeight=m.diffuse*(gray(1.f)-schlick(m.f0,nv))*(1.f/PI);
+    V diffuseWeight=diffuseBrdf(m,nv,fabsf(nl));
     if(gl>0.f && nl>0.f) {
         V h=unit(wo+wi);
         float nh=sat(dot3(m.ns,h)), vh=sat(dot3(wo,h));
