@@ -82,6 +82,7 @@ public final class Scene {
         long start = System.nanoTime();
         int n = 0;
         for (long k : order) {
+            if (heldForQa(k)) continue;
             SectionMesh mesh = current.get(k);
             int bytes = Math.multiplyExact(mesh.quadCount, SectionMesh.QUAD_BYTES);
             if (staging == null || staging.capacity() < bytes) {
@@ -104,6 +105,14 @@ public final class Scene {
         if (old == null) return;
         old.resident = false;
         NativeBridge.remove(ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k));
+    }
+
+    // QA only (-Dspectralgi.qaHoldNear=N): sections within N-1 of the camera section are never handed to
+    // the tracer, as if their upload were still pending; vanilla keeps drawing them.
+    private static final int QA_HOLD = Integer.getInteger("spectralgi.qaHoldNear", 0);
+    private static boolean heldForQa(long k) {
+        return QA_HOLD > 0 && Math.abs(ChunkSectionPos.unpackX(k) - lastX) < QA_HOLD
+                && Math.abs(ChunkSectionPos.unpackZ(k) - lastZ) < QA_HOLD && Math.abs(ChunkSectionPos.unpackY(k) - lastY) < QA_HOLD;
     }
 
     private static boolean inRange(long k) {

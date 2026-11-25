@@ -1,14 +1,14 @@
 #include <optix.h>
 #include <optix_device.h>
 #include "bsdf.cuh"
+#include "nrc.cuh"
 
 extern "C" { __constant__ Params params; }
 // SUN_ONLY: analytic optics tests. REFERENCE: progressive unbiased accumulation.
 // NO_NEE: emitters and sky reached by BSDF sampling only (MIS consistency test).
-constexpr int GI=1, CAUSTICS=2, DISPERSION=4, DENOISE=8, SUN_ONLY=16, REFERENCE=32, NO_NEE=64;
+constexpr int GI=1, CAUSTICS=2, DISPERSION=4, DENOISE=8, SUN_ONLY=16, REFERENCE=32, NO_NEE=64, NRC=128;
 constexpr float FAR_RAY=320.f;
 constexpr float PHOTON_SPAN=36.f;
-constexpr float SHADOW_GAP=.025f;
 constexpr float ALBEDO_CAP=.90f;
 constexpr float SUN_COS=.99998895f, MOON_COS=.99998970f;   // 0.27 / 0.26 degree angular radius
 constexpr float FILM_IOR=1.45f;
@@ -22,9 +22,9 @@ struct Hit { float t; unsigned primitive,instance,uv; };
 // ng: geometric normal by winding. ns: shading normal on the same side. albedo is the
 // diffuse colour for opaque surfaces and the transmission filter for thin films.
 struct Surface {
-    V point,ng,ns,albedo,f0,emission,center;
+    V point,ng,ns,albedo,f0,emission;
     float alpha,translucency,coverage,area;
-    unsigned material;
+    unsigned material,instance,quad;
 };
 SG Hit trace(V o,V d,float limit=FAR_RAY,unsigned flags=OPTIX_RAY_FLAG_NONE) {
     unsigned t=__float_as_uint(-1.f),prim=0,inst=0,uv=0;
@@ -91,8 +91,8 @@ SG Surface unpack(Hit h,V origin,V dir) {
     V e1=position(b)-position(a), e2=position(c)-position(a);
     V n=unit(cross3(e1,e2));
     Surface s{};
-    s.point=origin+dir*h.t; s.ng=n; s.ns=n; s.material=m;
-    s.albedo=gray(1.f); s.f0=gray(.04f); s.alpha=.25f; s.center=s.point;
+    s.point=origin+dir*h.t; s.ng=n; s.ns=n; s.material=m; s.instance=h.instance; s.quad=h.primitive>>1;
+    s.albedo=gray(1.f); s.f0=gray(.04f); s.alpha=.25f;
     if(k==3 || k==6) return s;
     float u,t;
     quadUv(q,tri,v,w,u,t);
@@ -114,9 +114,6 @@ SG Surface unpack(Hit h,V origin,V dir) {
     }
     if(k==5) {
         s.emission=albedo*(emissionScale(m)*emissionMask(srgb,maskedEmitter(m)));
-        V local=position(a)+e1*v+e2*w;
-        V mid=(position(q.v[0])+position(q.v[1])+position(q.v[2])+position(q.v[3]))*.25f;
-        s.center=s.point+mid-local;
         V area=cross3(position(q.v[1])-position(q.v[0]),position(q.v[3])-position(q.v[0]));
         s.area=sqrtf(dot3(area,area));
     }
@@ -253,7 +250,9 @@ SG int envIndex(V d) {
     return min(ENV_H-1,int(v*ENV_H))*ENV_W+min(ENV_W-1,int(u*ENV_W));
 }
 SG float envTotal() { return params.envCdf?params.envCdf[ENV_W*ENV_H+2*ENV_H]:0.f; }
-SG V envRadiance(V d) { return params.env?color3(params.env[envIndex(d)]):skyRadiance(d); }
+// The baked table only decides where to sample (and its pdf); the light that arrives is always
+// the actual sky in that direction, so features smaller than a table cell keep their energy.
+SG V envRadiance(V d) { return skyRadiance(d); }
 SG float envPdf(V d) {
     float total=envTotal(), s=sqrtf(fmaxf(0.f,1.f-d.y*d.y));
     if(total<=0.f || s<1e-4f) return 0.f;
@@ -275,7 +274,7 @@ SG bool sampleEnv(unsigned& seed,V& dir,V& radiance,float& pdf) {
     F4 e=params.env[y*ENV_W+x];
     float s=sinf(PI*v);
     if(e.w<=0.f || s<1e-4f) return false;
-    radiance=color3(e);
+    radiance=skyRadiance(dir);
     pdf=e.w/total*(ENV_W*ENV_H/(2.f*PI*PI))/s;
     return true;
 }
@@ -301,10 +300,21 @@ extern "C" __global__ void __raygen__envMarginal() {
 }
 
 // ------------------------------------------------------------------- Area lights
-SG V emitterCenter(const Emitter& e) { return color3(e.corner)+(color3(e.edgeU)+color3(e.edgeV))*.5f; }
-// Emitted radiance at parametric (a,b) on the face, identical to what a camera hit sees.
-SG V emitterRadiance(const Emitter& e,float a,float b) {
-    unsigned t=texel(e.edgeU.w+e.uv.x*a+e.uv.z*b,e.edgeV.w+e.uv.y*a+e.uv.w*b);
+SG V emitterCenter(const Emitter& e) { return color3(e.corner)+(color3(e.edgeU)+color3(e.diag)+color3(e.edgeV))*.25f; }
+// Uniform point on the face's two triangles (r0 picks the triangle by area), with its atlas
+// coordinates and the triangle's unit normal: the same geometry the BVH traces.
+SG void emitterPoint(const Emitter& e,float r0,float r1,float r2,V& point,float& u,float& v,V& normal) {
+    const bool first=r0<e.diag.w;
+    const V ea=first?color3(e.edgeU):color3(e.diag), eb=first?color3(e.diag):color3(e.edgeV);
+    const float s=sqrtf(r1), a=s*(1.f-r2), b=s*r2;
+    point=color3(e.corner)+ea*a+eb*b;
+    u=e.edgeU.w+(first?e.uv.x:e.uv2.x)*a+(first?e.uv2.x:e.uv.z)*b;
+    v=e.edgeV.w+(first?e.uv.y:e.uv2.y)*a+(first?e.uv2.y:e.uv.w)*b;
+    normal=unit(cross3(ea,eb));
+}
+// Emitted radiance at atlas coordinates (u,v) on the face, identical to what a camera hit sees.
+SG V emitterRadiance(const Emitter& e,float u,float v) {
+    unsigned t=texel(u,v);
     if((t>>24)<96) return gray(0.f);
     V srgb=rgbaVertex(t)*rgbaVertex(__float_as_uint(e.info.z));
     return linear(srgb)*(e.info.x*emissionMask(srgb,e.info.y>.5f));
@@ -347,21 +357,36 @@ extern "C" __global__ void __raygen__lightGrid() {
     }
 }
 SG float slotProbability(const LightSlot* slots,int k) { return slots[k].cdf-(k?slots[k-1].cdf:0.f); }
-// Light-sampling pdf (solid angle at p) of the emitter face hit at `hit`; 0 if the cell
-// around p cannot select it.
-SG float emitterPdf(int cell,V p,const Surface& hit,V dir) {
-    if(cell<0 || hit.area<=0.f) return 0.f;
+// Light-sampling pdf (solid angle at p) of direction w for the emitter face that a BSDF
+// path hit, 0 if the light-grid cell around p cannot select that face. Faces are matched
+// by integer (instance, quad) identity, exact at any world coordinate. Light sampling
+// connects p to the face along a straight line, so the density is evaluated where the
+// straight extension of w meets the face: a path shifted sideways by a glass slab keeps
+// MIS weights that sum to one.
+SG float emitterPdf(int cell,V p,V w,const Surface& hit) {
+    if(cell<0) return 0.f;
     const LightSlot* slots=params.lightCells+cell*LIGHT_SLOTS;
     for(int k=0;k<LIGHT_SLOTS && slots[k].index!=0xffffffffu;++k) {
-        V d=emitterCenter(params.emitters[slots[k].index])-hit.center;
-        if(dot3(d,d)>1e-6f) continue;
-        V delta=hit.point-p;
-        float cosB=fabsf(dot3(hit.ng,dir));
-        return cosB>0.f?slotProbability(slots,k)*dot3(delta,delta)/(hit.area*cosB):0.f;
+        const Emitter& e=params.emitters[slots[k].index];
+        if(__float_as_uint(e.ident.x)!=hit.instance || __float_as_uint(e.ident.y)!=hit.quad) continue;
+        for(int tri=0;tri<2;++tri) {
+            const V ea=tri?color3(e.diag):color3(e.edgeU), eb=tri?color3(e.edgeV):color3(e.diag), n=cross3(ea,eb);
+            const float n2=dot3(n,n), facing=dot3(n,w);
+            if(facing>=0.f || n2<=0.f) continue;
+            const float t=dot3(n,color3(e.corner)-p)/facing;
+            if(t<=0.f) continue;
+            const V q=p+w*t-color3(e.corner);
+            const float a=dot3(cross3(q,eb),n)/n2, b=dot3(cross3(ea,q),n)/n2;
+            if(a<0.f || b<0.f || a+b>1.f) continue;
+            // Uniform area sampling over both triangles: p = p_sel t^2 / (A cos), cos = -n.w/|n|.
+            return slotProbability(slots,k)*t*t*sqrtf(n2)/(-facing*e.corner.w);
+        }
+        return 0.f;
     }
     return 0.f;
 }
-SG bool sampleEmitter(V p,unsigned& seed,V& dir,float& distance,V& radiance,float& pdf) {
+// target/targetNg: the sampled point on the emitter and its unit normal (for the shadow-ray endpoint).
+SG bool sampleEmitter(V p,unsigned& seed,V& dir,float& distance,V& radiance,float& pdf,V& target,V& targetNg) {
     int cell=lightCellOf(p);
     if(cell<0) return false;
     const LightSlot* slots=params.lightCells+cell*LIGHT_SLOTS;
@@ -370,26 +395,27 @@ SG bool sampleEmitter(V p,unsigned& seed,V& dir,float& distance,V& radiance,floa
     while(k<LIGHT_SLOTS-1 && slots[k].cdf<=u) ++k;
     if(slots[k].index==0xffffffffu) return false;
     const Emitter& e=params.emitters[slots[k].index];
-    float a=random01(seed),b=random01(seed);
-    V eu=color3(e.edgeU),ev=color3(e.edgeV),n=cross3(eu,ev);
-    float area=sqrtf(dot3(n,n));
-    V delta=color3(e.corner)+eu*a+ev*b-p;
+    const float r0=random01(seed),r1=random01(seed),r2=random01(seed), area=e.corner.w;
+    float tu,tv;
+    emitterPoint(e,r0,r1,r2,target,tu,tv,targetNg);
+    V delta=target-p;
     float d2=dot3(delta,delta);
     if(d2<1e-6f || area<=0.f) return false;
     distance=sqrtf(d2);
     dir=delta*(1.f/distance);
-    float cosB=-dot3(n,dir)/area;
+    float cosB=-dot3(targetNg,dir);
     if(cosB<=0.f) return false;
-    radiance=emitterRadiance(e,a,b);
+    radiance=emitterRadiance(e,tu,tv);
     if(maximum(radiance)<=0.f) return false;
     pdf=slotProbability(slots,k)*d2/(area*cosB);
     return true;
 }
 
-SG V rayDirection(const float* cam,float px,float py) {
-    float x=(2.f*px/params.width-1.f)*cam[12]*cam[13],y=(2.f*py/params.height-1.f)*cam[12];
+SG V rayDirectionSized(const float* cam,float px,float py,int width,int height) {
+    float x=(2.f*px/width-1.f)*cam[12]*cam[13],y=(2.f*py/height-1.f)*cam[12];
     return unit(read3(cam+3)+read3(cam+6)*x+read3(cam+9)*y);
 }
+SG V rayDirection(const float* cam,float px,float py) { return rayDirectionSized(cam,px,py,params.width,params.height); }
 
 // ---------------------------------------------------------------- Photon caustics
 // Photons are sampled uniformly across a HORIZONTAL square. Each one carries
@@ -399,7 +425,8 @@ SG V footprintCenter() {
     return vec(floorf(eye.x+f.x*9.f),eye.y,floorf(eye.z+f.z*9.f));
 }
 SG float photonCoverage(V p) {
-    if(!(params.flags&CAUSTICS) || params.photonGrid<=0 || sun().y<=.025f) return 0.f;
+    // The photon map is a consistent (biased) estimator: never used in reference mode.
+    if(!(params.flags&CAUSTICS) || (params.flags&REFERENCE) || params.photonGrid<=0 || sun().y<=.025f) return 0.f;
     V s=sun(), c=footprintCenter(), onPlane=p+s*((c.y-p.y)/s.y)-c;
     return sat((.5f*PHOTON_SPAN-fmaxf(fabsf(onPlane.x),fabsf(onPlane.z))-1.f)*.5f);
 }
@@ -492,53 +519,108 @@ extern "C" __global__ void __raygen__photons() {
 }
 
 // ------------------------------------------------------------------ Shadow rays
-// Straight shadow segment through glass, water, ice and thin films: Fresnel at each
-// interface, Beer-Lambert inside, coverage of opaque frame texels. Any opaque surface
-// blocks. `glass` scales the result once the ray meets a transmissive surface (the
-// photon map owns that light inside its footprint); `crossed` reports such a crossing.
-// `bend` redirects the ray once it leaves water (refracted key light, Fresnel already in E).
-SG V shadowRay(V o,V dir,float limit,Media medium,float glass,V bend,bool& crossed) {
+SG V hazeSigma() { return vec(.60f,.80f,1.f)*params.camera[C_HAZE]; }
+// Extinction along a segment of the medium it travels in, including optional air haze.
+SG V mediumTransmittance(unsigned m,float d) {
+    V a=m?extinction(m):(params.flags&SUN_ONLY)?gray(0.f):hazeSigma();
+    return vec(expf(-a.x*d),expf(-a.y*d),expf(-a.z*d));
+}
+// Rays that leave the traced geometry inside a medium: water and glass continue for 16
+// blocks, the air haze layer for 96. Camera paths and shadow rays use the same depth.
+SG float openDepth(unsigned m) { return m?16.f:96.f; }
+SG float currentExposure() {
+    if(params.camera[C_MANUAL]>0.f) return params.camera[C_MANUAL];
+    float e=params.exposure?params.exposure[0]:0.f;
+    return e>0.f?e:.83f;
+}
+// Straight shadow segment through glass, ice, water and thin films. Fresnel is evaluated
+// with the refracted direction carried along the (straight) segment, so a parallel slab
+// transmits (1-R1)(1-R2) instead of hitting false total internal reflection; Beer-Lambert
+// uses the refracted path length; opaque frame texels count by coverage. A straight line
+// is a valid light path only if every volume it enters is left through a parallel face.
+// Other crossings (into or out of water, non-parallel glass) are occluded, and the BSDF
+// strategy owns that light with MIS weight 1. Reference mode occludes every dielectric.
+// `bend` is the flat-water key light: where the ray leaves water it continues along the
+// air-side direction (Fresnel is already in E). `extra` is the contact gap cut off finite
+// light connections; it still counts as optical path length.
+SG V shadowRay(V o,V dir,float limit,float extra,Media medium,V bend,bool& crossed,unsigned& seed) {
     crossed=false;
-    if(!medium.current) {
-        Hit probe=trace(o,dir,limit,OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT);
-        if(probe.t<0.f) return gray(1.f);
-        if(glass<=1e-4f || !transmissive(materialOf(probe))) return gray(0.f);
-    }
-    V transmission=gray(1.f);
-    for(int i=0;i<10;++i) {
-        Hit h=trace(o,dir,limit);
-        if(h.t<0.f) return transmission*beer(medium.current,limit<FAR_RAY?limit:(medium.current?16.f:0.f));
+    // A finite connection keeps its endpoint while the origin steps past interfaces (each step
+    // adds a small surface offset), so it neither overshoots onto the lamp nor stops short.
+    const bool finite=limit<FAR_RAY;
+    const V end=o+dir*limit;
+    const bool strict=params.flags&REFERENCE;
+    bool probing=!medium.current, entered=false;
+    V transmission=gray(1.f), optical=dir, entry=gray(0.f);
+    for(int i=probing?-1:0;i<64;++i) {
+        // Probe and transmissive walk share this single optixTrace call site.
+        Hit h=trace(o,dir,limit,probing?OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT:OPTIX_RAY_FLAG_NONE);
+        if(probing) {
+            // A miss of an unbounded ray (sun, sky) ends in the open haze layer, exactly as an escaping
+            // camera/BSDF ray does; only finite connections use their remaining distance.
+            if(h.t<0.f) return mediumTransmittance(0,finite?limit+extra:openDepth(0));
+            unsigned m=materialOf(h);
+            if(!transmissive(m) || (strict && dielectric(m))) return gray(0.f);
+            probing=false;
+            continue;
+        }
+        if(h.t<0.f) {
+            if(entered) return gray(0.f);   // ends inside a volume it refracted into
+            return transmission*mediumTransmittance(medium.current,finite?limit+extra:openDepth(medium.current));
+        }
         Surface s=unpack(h,o,dir);
-        if(!transmissive(s.material)) return gray(0.f);
-        if(!crossed) transmission=gray(glass);
+        if(!transmissive(s.material) || (strict && dielectric(s.material))) return gray(0.f);
         crossed=true;
-        transmission=transmission*(1.f-s.coverage)*beer(medium.current,h.t);
-        if(thinFilm(s.material)) transmission=transmission*s.albedo*(1.f-filmInterface(dir,s.ng).fresnel);
+        float path=entered?h.t*fabsf(dot3(dir,entry))/fmaxf(fabsf(dot3(optical,entry)),1e-3f):h.t;
+        transmission=transmission*mediumTransmittance(medium.current,path)*(1.f-s.coverage);
+        if(thinFilm(s.material)) transmission=transmission*s.albedo*(1.f-filmInterface(optical,s.ng).fresnel);
         else {
-            Boundary b=boundary(medium,s.material,dot3(dir,s.ng)<0.f);
-            if(maximum(bend)>0.f && kind(b.from)==3 && !b.next.current) { dir=bend; bend=gray(0.f); limit=FAR_RAY; }
-            else transmission=transmission*(1.f-interfaceAt(dir,s.ng,s.point,s.material,b,1,params.camera[C_TIME]).fresnel);
+            bool front=dot3(dir,s.ng)<0.f;
+            Boundary b=boundary(medium,s.material,front);
+            V face=front?s.ng:-s.ng;
+            bool entering=!medium.current && b.next.current, leaving=medium.current && !b.next.current;
+            if(leaving && !entered && maximum(bend)>0.f && kind(b.from)==3) {
+                dir=bend; optical=bend; bend=gray(0.f); limit=FAR_RAY;
+            } else {
+                if(entering && !entered) { entered=true; entry=face; }
+                else if(leaving && entered && fabsf(dot3(face,entry))>.9999f) entered=false;
+                else return gray(0.f);
+                Interface f=interfaceAt(optical,s.ng,s.point,s.material,b,1,params.camera[C_TIME]);
+                if(f.fresnel>=1.f) return gray(0.f);
+                transmission=transmission*(1.f-f.fresnel);
+                optical=f.refracted;
+            }
             medium=b.next;
         }
-        if(maximum(transmission)<1e-4f) return gray(0.f);
+        // Weak or long chains end by roulette with compensation, not by a hard cut-off.
+        float strength=maximum(transmission);
+        float survive=fminf(1.f,strength*1e3f)*(i>=12?.85f:1.f);
+        if(survive<1.f) {
+            if(random01(seed)>=survive) return gray(0.f);
+            transmission=transmission*(1.f/survive);
+        }
         o=offsetPoint(s.point,s.ng,dir);
-        limit-=h.t;
-        if(limit<=0.f) return transmission;
+        limit=finite?dot3(end-o,dir):limit-h.t;
+        if(limit<=0.f) return entered?gray(0.f):transmission;
     }
     return gray(0.f);
 }
-// Deferred light estimate: contribution = (crossed ? glassy : clear) * visibility.
-// Every estimate at a vertex is queued and resolved by ONE shadowRay call site.
-struct Shadow { V origin,dir,clear,glassy,bend; float limit,glass; };
+// Deferred light estimate: contribution (crossed ? glassy : clear) * visibility, and its
+// part carried by the first surface's diffuse lobe (crossed ? glassyD : clearD) * visibility.
+struct Shadow { V origin,dir,clear,glassy,clearD,glassyD,bend; float limit,extra; };
 SG float powerHeuristic(float a,float b) { a*=a; b*=b; return a/fmaxf(a+b,1e-30f); }
+SG V ratio3(V a,V b) {
+    return vec(b.x>1e-20f?sat(a.x/b.x):0.f,b.y>1e-20f?sat(a.y/b.y):0.f,b.z>1e-20f?sat(a.z/b.z):0.f);
+}
+SG float finite1(float x) { return (__float_as_uint(x)&0x7f800000u)!=0x7f800000u?x:0.f; }
+SG V finite3(V v) { return vec(finite1(v.x),finite1(v.y),finite1(v.z)); }
 
 // --------------------------------------------------------- Participating media
 // Homogeneous media with scattering: water (biome-tinted absorption) and optional air haze.
 SG bool scatteringMedium(unsigned m,V& sigmaS,V& sigmaT,float& g) {
     if(params.flags&SUN_ONLY) return false;
     if(kind(m)==3) { sigmaS=waterScattering(); sigmaT=extinction(m); g=.6f; return true; }
-    float haze=params.camera[C_HAZE];
-    if(!m && haze>0.f) { sigmaS=vec(.60f,.80f,1.f)*haze; sigmaT=sigmaS; g=.7f; return true; }
+    if(!m && params.camera[C_HAZE]>0.f) { sigmaS=hazeSigma(); sigmaT=sigmaS; g=.7f; return true; }
     return false;
 }
 SG float henyeyGreenstein(float mu,float g) {
@@ -570,17 +652,61 @@ SG Bsdf makeBsdf(const Surface& s,V wo) {
     m.pSpec=specularProbability(m.diffuse,m.f0,dot3(m.ns,wo));
     return m;
 }
+// What the first, camera-visible surface contributes through its diffuse lobe (albedo
+// still included), its albedo, and whether the photon map lit it.
+struct Demod { V diffuse,albedo; bool valid,caustic; };
+
+// Karis' analytic fit of the split-sum specular albedo (DLSS guide input, NRC factorization).
+SG V specularAlbedo(V f0,float roughness,float nv) {
+    float r0=1.f-roughness, r1=.0425f-.0275f*roughness, r2=1.04f-.572f*roughness, r3=.022f*roughness-.04f;
+    float a004=fminf(r0*r0,exp2f(-9.28f*nv))*r0+r1;
+    return f0*(r2-1.04f*a004)+gray(fmaxf(0.f,1.04f*a004+r3));
+}
+// First diffuse-like surface along a camera path, for denoiser guides (primary surface
+// replacement: through clear glass or water the guides describe what is seen behind it).
+struct GuideSurface { V point,normal,albedo,f0; float alpha,distance; bool valid; };
 
 // Iterative camera path. The only recursive transport is represented explicitly
 // in this loop, keeping OptiX trace depth equal to one for every path length.
-SG V walk(V o,V dir,Hit h,Media media,int band,unsigned seed,int steps,V* guideAlbedo,bool skyNee) {
-    V radiance=gray(0.f),throughput=gray(1.f);
-    int scatterCount=0;
-    float prevPdf=0.f;
-    V prevPos=o;
+// maxScatter counts scattering vertices only; interface events do not use up bounces.
+// nrc: 0 off; 1 training path (records its first vertices); 2 end at the second vertex into the
+// neural radiance cache (a query for the batched inference pass, added to `pixel` afterwards);
+// 3 training path whose image contribution still ends into the cache like its neighbours (the
+// full path continues only to produce training targets).
+SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int maxScatter,
+          V* guideAlbedo,bool skyNee,Demod* demod,int nrc,GuideSurface* surface=nullptr,unsigned pixel=0,
+          bool sunDisc=true) {
+    float travelled=0.f;
+    unsigned records[4];
+    int recorded=0;
+    bool frozen=false;
+    V imageRadiance=gray(0.f), imageDiffuse=gray(0.f);
+    const bool strict=params.flags&REFERENCE;
+    V radiance=gray(0.f),throughput=gray(1.f),share=gray(0.f),diffuseRadiance=gray(0.f),entry=gray(0.f);
+    int scatterCount=0, chain=0;
+    float prevPdf=0.f, eta2=1.f;
+    V prevPos=o, prevDir=dir;
     int prevCell=-1;
-    bool envSampled=false, keyVisible=true;
-    for(int i=0;i<steps;++i) {
+    // keyVisible: in real time the sun seen through a dielectric belongs to the photon map
+    // and the transmissive shadow rays. bent/entered: since the last scattering vertex the
+    // path changed direction at an interface, or is inside a volume it refracted into, so
+    // no light-sampling strategy can produce it and light reached now takes MIS weight 1.
+    bool envSampled=false, keyVisible=true, bent=false, entered=false, direct=true, nee=false;
+    // Share of a sun hit the BSDF strategy still owns after a dielectric crossing that no straight
+    // shadow ray could follow: all of it, except the diffuse lobe where the photon map covers it.
+    V sunShare=gray(1.f);
+    // Under water, light sampling already covers the sun through the flat surface (refracted cone,
+    // keyLightIn). exitOnly: the BSDF path from a water vertex has so far only left through the
+    // surface (plus parallel slabs), i.e. the same light path; then the sun hit is not counted again.
+    bool fromWater=false;
+    int exitState=0;            // 0 nothing crossed yet, 1 left the water only, 2 anything else
+    // last: the path reached its scattering cap; this segment only collects what it hits (emitters,
+    // sky, sun) so every light keeps a sampling strategy at the final vertex.
+    bool last=false;
+    for(int events=0;events<(strict?4096:96);++events) {
+        if(!traced) h=trace(o,dir);     // the walk's only closest-hit call site
+        traced=false;
+        if(!scatterCount && h.t>0.f) travelled+=h.t;
         Surface s;
         bool hit=h.t>=0.f, front=true;
         unsigned incident=media.current;
@@ -589,87 +715,131 @@ SG V walk(V o,V dir,Hit h,Media media,int band,unsigned seed,int steps,V* guideA
             front=dot3(dir,s.ng)<0.f;
             if(dielectric(s.material) && kind(s.material)!=3 && !front && !incident) incident=s.material;
         }
-        // Free flight. Distance sampling picks one colour channel; the pdf is the
-        // average over channels (spectral one-sample MIS), so chromatic media stay unbiased.
+        // Free flight. Distance sampling picks one colour channel in proportion to the
+        // current throughput, and the pdf is the matching mixture over channels (spectral
+        // tracking): unbiased, and per-channel weights stay bounded when absorption differs
+        // strongly by colour (a uniform pick lets the blue weight grow 3x per water segment).
         V sigmaS,sigmaT; float g;
         Scatter vertex;
-        bool inMedium=false;
+        bool inMedium=false, scatters=scatteringMedium(incident,sigmaS,sigmaT,g);
         V p;
-        if(scatteringMedium(incident,sigmaS,sigmaT,g) && (hit || kind(incident)==3)) {
-            float tmax=hit?h.t:FAR_RAY;
-            int c=min(2,int(random01(seed)*3.f));
+        if(scatters) {
+            float tmax=hit?h.t:openDepth(incident);
+            V pick=vec(fmaxf(throughput.x,0.f),fmaxf(throughput.y,0.f),fmaxf(throughput.z,0.f));
+            float mass=pick.x+pick.y+pick.z;
+            pick=mass>0.f?pick*(1.f/mass):gray(1.f/3.f);
+            float u=random01(seed);
+            int c=u<pick.x?0:u<pick.x+pick.y?1:2;
             float tau=-logf(1.f-random01(seed))/fmaxf(component(sigmaT,c),1e-7f);
             if(tau<tmax) {
                 V T=vec(expf(-sigmaT.x*tau),expf(-sigmaT.y*tau),expf(-sigmaT.z*tau));
-                throughput=throughput*sigmaS*T*(3.f/fmaxf(dot3(sigmaT,T),1e-30f));
+                throughput=throughput*sigmaS*T*(1.f/fmaxf(dot3(pick,sigmaT*T),1e-30f));
                 p=o+dir*tau;
                 vertex.medium=true; vertex.g=g; vertex.wo=-dir;
                 inMedium=true;
             } else {
                 V T=vec(expf(-sigmaT.x*tmax),expf(-sigmaT.y*tmax),expf(-sigmaT.z*tmax));
-                throughput=throughput*T*(3.f/fmaxf(T.x+T.y+T.z,1e-30f));
+                throughput=throughput*T*(1.f/fmaxf(dot3(pick,T),1e-30f));
             }
         } else if(hit) throughput=throughput*beer(incident,h.t);
         if(!inMedium) {
             if(!hit) {
                 V L;
-                if(!scatterCount) L=skyRadiance(dir)+keyRadiance(keyLight(),dir);
+                if(!scatterCount) L=skyRadiance(dir)+(sunDisc?keyRadiance(keyLight(),dir):gray(0.f));
                 else {
-                    L=envRadiance(dir);
-                    if(envSampled) L=L*powerHeuristic(prevPdf,envPdf(dir));
-                    KeyLight k=keyLight();
-                    if(keyVisible && !media.current)
-                        L=L+keyRadiance(k,dir)*powerHeuristic(prevPdf,1.f/k.solid);
+                    bool unmatched=bent||entered;
+                    L=(params.flags&SUN_ONLY)?gray(0.f):envRadiance(dir)*(envSampled && !unmatched?powerHeuristic(prevPdf,envPdf(dir)):1.f);
+                    if(!media.current && (strict || keyVisible)) {
+                        KeyLight k=keyLight();
+                        L=L+keyRadiance(k,dir)*(unmatched?1.f:powerHeuristic(prevPdf,1.f/k.solid));
+                    } else if(!media.current && unmatched && !(fromWater && exitState==1))
+                        L=L+keyRadiance(keyLight(),dir)*sunShare;
                 }
-                radiance=radiance+throughput*L*beer(media.current,media.current?16.f:0.f);
+                V c=throughput*L*(scatters?gray(1.f):beer(media.current,openDepth(media.current)));
+                radiance=radiance+c; diffuseRadiance=diffuseRadiance+c*share;
                 break;
             }
+
             bool opaque=!transmissive(s.material) || (s.coverage>0.f && random01(seed)<s.coverage);
             if(!opaque) {
                 if(thinFilm(s.material)) {
-                    if(random01(seed)<filmInterface(dir,s.ng).fresnel) dir=dir-s.ng*(2.f*dot3(dir,s.ng));
+                    if(random01(seed)<filmInterface(dir,s.ng).fresnel) { dir=dir-s.ng*(2.f*dot3(dir,s.ng)); bent=true; exitState=2; }
                     else throughput=throughput*s.albedo;
                 } else {
+                    // The first dielectric event fixes the wavelength band of the path: at
+                    // random in reference mode (one-sample spectral estimate), green in real time.
+                    if(band<0) {
+                        if(strict && (params.flags&DISPERSION)) {
+                            band=min(2,int(random01(seed)*3.f));
+                            throughput=throughput*vec(band==0?3.f:0.f,band==1?3.f:0.f,band==2?3.f:0.f);
+                        } else band=1;
+                    }
                     Boundary b=boundary(media,s.material,front);
                     Interface f=interfaceAt(dir,s.ng,s.point,s.material,b,band,params.camera[C_TIME]);
-                    if(random01(seed)<f.fresnel) dir=f.reflected;
+                    if(random01(seed)<f.fresnel) { dir=f.reflected; bent=true; exitState=2; }
                     else {
+                        V face=front?s.ng:-s.ng;
+                        bool entering=!media.current && b.next.current, leaving=media.current && !b.next.current;
+                        if(entering && !entered) { entered=true; entry=face; }
+                        else if(leaving && entered && fabsf(dot3(face,entry))>.9999f) entered=false;
+                        else {
+                            bent=true;
+                            exitState=exitState==0 && fromWater && leaving && kind(media.current)==3?1:2;
+                        }
                         dir=f.refracted; media=b.next;
                         throughput=throughput*(f.eta*f.eta);  // camera paths transport radiance
+                        eta2*=f.eta*f.eta;
                     }
+                    if(strict) bent=true;    // reference shadow rays stop at every dielectric
                 }
-                // Light seen through a dielectric after a scattering vertex belongs to the
-                // photon map / transmissive shadow rays, never to the sun cone.
+                direct=false;
                 if(scatterCount) keyVisible=false;
+                // Long specular chains (light trapped by total internal reflection).
+                if(++chain>32) { if(random01(seed)>.8f) break; throughput=throughput*1.25f; }
                 o=offsetPoint(s.point,s.ng,dir);
-                h=trace(o,dir);
                 continue;
             }
             if(kind(s.material)==5 && front) {
-                float w=scatterCount?powerHeuristic(prevPdf,emitterPdf(prevCell,prevPos,s,dir)):1.f;
-                radiance=radiance+throughput*s.emission*w;
+                float w=scatterCount && !(bent||entered)?powerHeuristic(prevPdf,emitterPdf(prevCell,prevPos,prevDir,s)):1.f;
+                V c=throughput*s.emission*w;
+                radiance=radiance+c; diffuseRadiance=diffuseRadiance+c*share;
             }
             p=s.point;
             vertex.medium=false;
             vertex.wo=-dir;
             vertex.bsdf=makeBsdf(s,vertex.wo);
             if(guideAlbedo && !scatterCount) *guideAlbedo=vec(sat(s.albedo.x+s.f0.x),sat(s.albedo.y+s.f0.y),sat(s.albedo.z+s.f0.z));
+            if(surface && !scatterCount && !surface->valid)
+                *surface={s.point,vertex.bsdf.ns,vertex.bsdf.diffuse,s.f0,s.alpha,travelled,true};
         }
+        // The terminal segment ends at the next scattering event (its emission is already counted).
+        if(last) break;
         // ---- next-event estimation at the scattering vertex
+        bool split=demod && !scatterCount && direct && !inMedium;
+        // continues: further scattering vertices follow. Either way one BSDF sample leaves this
+        // vertex (at the cap it only collects emission), so light samples always use MIS weights.
+        bool continues=(params.flags&GI) && scatterCount+1<maxScatter;
         Shadow jobs[3];
         int count=0;
         V ng=inMedium?gray(0.f):vertex.bsdf.ng;
         V origin=p;
         float mapped=0.f;
-        KeyLight k=keyLightIn(media);
+        KeyLight k=strict?keyLight():keyLightIn(media);
         if(!inMedium) {
             const Bsdf& m=vertex.bsdf;
-            V diffuseOverPi=m.diffuse*(gray(1.f)-schlick(m.f0,dot3(m.ns,vertex.wo)))*((1.f-m.translucency)/PI);
-            mapped=k.sun?photonCoverage(p):0.f;
-            if(mapped>0.f) radiance=radiance+throughput*diffuseOverPi*photonFilter(p,m.ng,gray(0.f),false)*mapped;
-            // Optional artistic floor (0 in reference mode) so sealed caves are not pure black.
-            if(!scatterCount && !(params.flags&REFERENCE))
-                radiance=radiance+throughput*diffuseOverPi*(PI*params.camera[C_AMBIENT])*vec(.80f,.90f,1.10f);
+            if(split) { demod->valid=true; demod->albedo=m.diffuse; }
+            float nv=dot3(m.ns,vertex.wo);
+            V c=gray(0.f);
+            mapped=k.sun && !strict?photonCoverage(p):0.f;
+            if(mapped>0.f) {
+                // Caustic photons arrive along the (refracted) key-light direction they replace.
+                c=diffuseBrdf(m,nv,fabsf(dot3(m.ns,k.dir)))*photonFilter(p,m.ng,gray(0.f),false)*(mapped*(1.f-m.translucency));
+                if(split) demod->caustic=true;
+            }
+            // Optional artistic floor (off in reference mode) so sealed caves are not pure black.
+            if(!scatterCount && !strict) c=c+diffuseIrradianceBrdf(m,nv)*vec(.80f,.90f,1.10f)*(PI*params.camera[C_AMBIENT]);
+            c=throughput*c;
+            radiance=radiance+c; diffuseRadiance=diffuseRadiance+c*(split?gray(1.f):share);
         }
         if(maximum(k.E)>1e-7f && !((params.flags&SUN_ONLY) && !k.sun)) {
             V wi=sampleCone(k.dir,k.cosMax,seed);
@@ -677,65 +847,168 @@ SG V walk(V o,V dir,Hit h,Media media,int band,unsigned seed,int steps,V* guideA
             if(maximum(e.value)>0.f) {
                 // L/pdf = (E/solid)/(1/solid). Through a dielectric inside the photon footprint
                 // the photon map owns the diffuse lobe; the glossy lobe keeps this ray.
-                V full=throughput*e.value*k.E, glassy=throughput*(e.value-e.diffuse*mapped)*k.E;
-                jobs[count++]={inMedium?origin:offsetPoint(origin,ng,wi),wi,full*powerHeuristic(1.f/k.solid,e.pdf),glassy,
-                               k.bend,FAR_RAY,1.f};
+                float w=powerHeuristic(1.f/k.solid,e.pdf);
+                V full=throughput*e.value*k.E*w, fullD=throughput*e.diffuse*k.E*w;
+                V glassy=strict?full:throughput*(e.value-e.diffuse*mapped)*k.E;
+                V glassyD=strict?fullD:throughput*e.diffuse*k.E*(1.f-mapped);
+                if(!split) { fullD=full*share; glassyD=glassy*share; }
+                jobs[count++]={inMedium?origin:offsetPoint(origin,ng,wi),wi,full,glassy,fullD,glassyD,k.bend,FAR_RAY,0.f};
             }
         }
-        {
-            V wi,L; float distance,pdf;
-            if(!(params.flags&(SUN_ONLY|NO_NEE)) && sampleEmitter(p,seed,wi,distance,L,pdf)) {
-                BsdfEval e=evalScatter(vertex,wi);
-                if(maximum(e.value)>0.f) {
-                    V w=throughput*e.value*L*(powerHeuristic(pdf,e.pdf)/pdf);
+        if(!(params.flags&(SUN_ONLY|NO_NEE))) {
+            // Resampled importance sampling over four light candidates: one is chosen in proportion
+            // to its unshadowed contribution (BSDF x radiance x geometry) and gets the single shadow
+            // ray. Unbiased: W = mean(candidate weights) / target(chosen). The MIS weight against BSDF
+            // sampling uses the candidate pdf on both sides, so the strategies still sum to one.
+            V wi=gray(0.f),L=gray(0.f),target=gray(0.f),targetNg=gray(0.f);
+            float distance=0.f,pdf=0.f,wsum=0.f,chosen=0.f;
+            BsdfEval e{};
+            #pragma unroll 1
+            for(int r=0,candidates=scatterCount?1:4;r<candidates;++r) {
+                V cwi,cL,ct,cn; float cd,cp;
+                if(!sampleEmitter(p,seed,cwi,cd,cL,cp,ct,cn)) continue;
+                BsdfEval ce=evalScatter(vertex,cwi);
+                float goal=luminance(ce.value*cL);
+                if(!(goal>0.f)) continue;
+                float weight=goal/cp;
+                wsum+=weight;
+                if(random01(seed)*wsum<weight) { wi=cwi; L=cL; target=ct; targetNg=cn; distance=cd; pdf=cp; e=ce; chosen=goal; }
+            }
+            if(chosen>0.f) {
+                {
+                    float w=powerHeuristic(pdf,e.pdf)*wsum/((scatterCount?1.f:4.f)*chosen);
+                    V c=throughput*e.value*L*w, d=split?throughput*e.diffuse*L*w:c*share;
+                    // Visibility runs between the offset receiver and the sampled emitter point lifted
+                    // off its surface, so an occluder right in front of the lamp is still found; the
+                    // remainder of the true distance still counts for extinction.
                     V start=inMedium?origin:offsetPoint(origin,ng,wi);
-                    jobs[count++]={start,wi,w,w,gray(0.f),distance-SHADOW_GAP,1.f};
+                    V segment=offsetPoint(target,targetNg,-wi)-start;
+                    float length=sqrtf(dot3(segment,segment));
+                    if(length>1e-5f)
+                        jobs[count++]={start,segment*(1.f/length),c,c,d,d,gray(0.f),length,fmaxf(0.f,distance-length)};
                 }
             }
         }
-        bool nee=skyNee && !scatterCount && !(params.flags&(SUN_ONLY|NO_NEE));
+        nee=skyNee && !scatterCount && !(params.flags&(SUN_ONLY|NO_NEE));
         if(nee) {
             V wi,L; float pdf;
             if(sampleEnv(seed,wi,L,pdf)) {
                 BsdfEval e=evalScatter(vertex,wi);
                 if(maximum(e.value)>0.f) {
-                    V w=throughput*e.value*L*(powerHeuristic(pdf,e.pdf)/pdf);
-                    jobs[count++]={inMedium?origin:offsetPoint(origin,ng,wi),wi,w,w,gray(0.f),FAR_RAY,1.f};
+                    float w=powerHeuristic(pdf,e.pdf)/pdf;
+                    V c=throughput*e.value*L*w, d=split?throughput*e.diffuse*L*w:c*share;
+                    jobs[count++]={inMedium?origin:offsetPoint(origin,ng,wi),wi,c,c,d,d,gray(0.f),FAR_RAY,0.f};
                 }
             }
         }
+        // From the second vertex on, trace only one queued estimate, chosen in proportion to
+        // its unshadowed contribution. Every traced estimate then survives Russian roulette
+        // with probability min(1, unshadowed contribution on screen / 0.04). Both steps divide
+        // by their probability, so the estimator stays unbiased.
+        int firstJob=0,lastJob=count;
+        float jobScale=1.f;
+        if(count>1 && scatterCount>0) {
+            float w[3],total=0.f;
+            for(int j=0;j<count;++j) { w[j]=luminance(jobs[j].clear)+luminance(jobs[j].glassy)+1e-20f; total+=w[j]; }
+            float u=random01(seed)*total;
+            int pick=0;
+            while(pick<count-1 && u>=w[pick]) { u-=w[pick]; ++pick; }
+            firstJob=pick; lastJob=pick+1; jobScale=total/w[pick];
+        }
+        float onScreen=currentExposure()*25.f;
         #pragma unroll 1
-        for(int j=0;j<count;++j) {
+        for(int j=firstJob;j<lastJob;++j) {
+            float keep=fminf(1.f,fmaxf(luminance(jobs[j].clear),luminance(jobs[j].glassy))*jobScale*onScreen);
+            if(!(keep>0.f) || random01(seed)>=keep) continue;
             bool crossed;
-            V T=shadowRay(jobs[j].origin,jobs[j].dir,jobs[j].limit,media,jobs[j].glass,jobs[j].bend,crossed);
+            V T=shadowRay(jobs[j].origin,jobs[j].dir,jobs[j].limit,jobs[j].extra,media,jobs[j].bend,crossed,seed)*(jobScale/keep);
             radiance=radiance+(crossed?jobs[j].glassy:jobs[j].clear)*T;
+            diffuseRadiance=diffuseRadiance+(crossed?jobs[j].glassyD:jobs[j].clearD)*T;
+        }
+        // Neural radiance cache, after this vertex's next-event estimation.
+        if(nrc && !inMedium) {
+            NrcRecord* store=static_cast<NrcRecord*>(params.nrcRecords);
+            const V n=vertex.bsdf.ns, w=vertex.wo;
+            // Reflectance factorization: the cache stores outgoing radiance / reflectance, and the
+            // texture detail comes back from the actual material here.
+            V reflect=vertex.bsdf.diffuse+specularAlbedo(vertex.bsdf.f0,sqrtf(vertex.bsdf.alpha),fabsf(dot3(n,w)));
+            reflect=vec(fmaxf(reflect.x,.02f),fmaxf(reflect.y,.02f),fmaxf(reflect.z,.02f));
+            const V weight=throughput*reflect;
+            if((nrc==2 || nrc==3) && scatterCount==1 && continues) {
+                // Direct light here was just estimated exactly (NEE, MIS weights as if the path went
+                // on); the cache supplies the indirect remainder.
+                unsigned slot=atomicAdd(params.nrcQueryCount,1u);
+                if(slot<NRC_QUERY_CAPACITY && nrc==3) {
+                    NrcQuery q;
+                    q.p[0]=p.x; q.p[1]=p.y; q.p[2]=p.z; q.n[0]=n.x; q.n[1]=n.y; q.n[2]=n.z;
+                    q.w[0]=w.x; q.w[1]=w.y; q.w[2]=w.z;
+                    q.weight[0]=weight.x; q.weight[1]=weight.y; q.weight[2]=weight.z;
+                    q.pixel=pixel;
+                    static_cast<NrcQuery*>(params.nrcQueries)[slot]=q;
+                    frozen=true; imageRadiance=radiance; imageDiffuse=diffuseRadiance;
+                } else if(slot<NRC_QUERY_CAPACITY) {
+                    NrcQuery q;
+                    q.p[0]=p.x; q.p[1]=p.y; q.p[2]=p.z; q.n[0]=n.x; q.n[1]=n.y; q.n[2]=n.z;
+                    q.w[0]=w.x; q.w[1]=w.y; q.w[2]=w.z;
+                    q.weight[0]=weight.x; q.weight[1]=weight.y; q.weight[2]=weight.z;
+                    q.pixel=pixel;
+                    static_cast<NrcQuery*>(params.nrcQueries)[slot]=q;
+                    break;
+                }
+            }
+            if((nrc==1 || nrc==3) && scatterCount==1 && continues && recorded<4) {
+                unsigned slot=atomicAdd(params.nrcCount,1u);
+                if(slot<NRC_CAPACITY) {
+                    NrcRecord r;
+                    r.p[0]=p.x; r.p[1]=p.y; r.p[2]=p.z; r.n[0]=n.x; r.n[1]=n.y; r.n[2]=n.z;
+                    r.w[0]=w.x; r.w[1]=w.y; r.w[2]=w.z;
+                    r.throughput[0]=weight.x; r.throughput[1]=weight.y; r.throughput[2]=weight.z;
+                    r.target[0]=radiance.x; r.target[1]=radiance.y; r.target[2]=radiance.z;
+                    store[slot]=r;
+                    records[recorded++]=slot;
+                }
+            }
         }
         // ---- continue the path
         ++scatterCount;
-        if(!(params.flags&GI) || i+1>=steps) break;
+        last=!continues;
+        fromWater=!strict && kind(media.current)==3; exitState=0;
         V wi;
         if(inMedium) {
             wi=sampleHenyeyGreenstein(dir,vertex.g,seed);
             prevPdf=henyeyGreenstein(dot3(dir,wi),vertex.g);
+            sunShare=gray(1.f);
         } else {
             if(!sampleBsdf(vertex.bsdf,vertex.wo,seed,wi)) break;
             BsdfEval e=evalBsdf(vertex.bsdf,vertex.wo,wi);
             if(!(e.pdf>0.f) || maximum(e.value)<=0.f) break;
             throughput=throughput*e.value*(1.f/e.pdf);
             prevPdf=e.pdf;
+            if(split) share=ratio3(e.diffuse,e.value);
+            sunShare=gray(1.f)-ratio3(e.diffuse,e.value)*mapped;
         }
         if(scatterCount>=2) {
-            float survive=clampf(maximum(throughput),.20f,.86f);
+            // Roulette on the radiometric throughput, without the eta^2 radiance scaling.
+            float survive=clampf(maximum(throughput)/eta2,.20f,.86f);
             if(random01(seed)>survive) break;
             throughput=throughput/survive;
         }
-        prevPos=p; prevCell=params.flags&NO_NEE?-1:lightCellOf(p);
-        envSampled=nee; keyVisible=true;
+        prevPos=p; prevDir=wi; prevCell=params.flags&NO_NEE?-1:lightCellOf(p);
+        envSampled=nee; keyVisible=true; bent=false; entered=false; chain=0; direct=false;
         dir=wi;
         o=inMedium?p:offsetPoint(p,ng,dir);
-        h=trace(o,dir);
     }
-    return radiance;
+    if(demod) demod->diffuse=frozen?imageDiffuse:diffuseRadiance;
+    // Training targets: radiance that arrived after each recorded vertex, divided by the
+    // throughput there = a one-sample estimate of the radiance leaving that vertex.
+    NrcRecord* store=static_cast<NrcRecord*>(params.nrcRecords);
+    for(int k=0;k<recorded;++k) {
+        NrcRecord& r=store[records[k]];
+        float end[3]={radiance.x,radiance.y,radiance.z};
+        for(int c=0;c<3;++c) r.target[c]=r.throughput[c]>1e-6f?(end[c]-r.target[c])/r.throughput[c]:0.f;
+        if(!(r.throughput[0]>1e-6f && r.throughput[1]>1e-6f && r.throughput[2]>1e-6f)) r.throughput[0]=r.throughput[1]=r.throughput[2]=0.f;
+    }
+    return frozen?imageRadiance:radiance;
 }
 // Where a world point (or a direction, for the sky) was in the previous frame, in
 // continuous pixel coordinates of the previous image.
@@ -749,6 +1022,7 @@ SG bool previousPixel(V world,bool direction,float& px,float& py) {
     return true;
 }
 SG void writeMotion(uint3 id,int at,V world,bool direction,float gloss,V normal) {
+    if(params.dlssOn) return;   // DLSS gets its own motion vectors (writeDlss)
     float px=0.f,py=0.f;
     bool ok=previousPixel(world,direction,px,py);
     if(params.motion) params.motion[at]=four(vec(px,py,gloss),ok?1.f:0.f);
@@ -758,39 +1032,69 @@ SG void writeMotion(uint3 id,int at,V world,bool direction,float gloss,V normal)
     }
     if(params.normalGuide) params.normalGuide[at]=four(normal,0.f);
 }
+// DLSS Ray Reconstruction inputs: raw radiance, guides, and motion from the jittered sample to
+// its unjittered position in the previous frame (render pixels).
+SG void writeDlss(uint3 id,int at,float jx,float jy,V world,bool direction,V color,V diffuse,V specular,V normal,
+                  float roughness,float depth,float alpha) {
+    if(!params.dlssOn) return;
+    float px=0.f,py=0.f;
+    bool ok=previousPixel(world,direction,px,py);
+    const int x=int(id.x), y=int(id.y);
+    surf2Dwrite(make_float4(color.x,color.y,color.z,alpha),params.dlssSurface[0],x*16,y);
+    surf2Dwrite(make_float4(diffuse.x,diffuse.y,diffuse.z,1.f),params.dlssSurface[1],x*16,y);
+    surf2Dwrite(make_float4(specular.x,specular.y,specular.z,1.f),params.dlssSurface[2],x*16,y);
+    surf2Dwrite(make_float4(normal.x,normal.y,normal.z,roughness),params.dlssSurface[3],x*16,y);
+    surf2Dwrite(depth,params.dlssSurface[4],x*4,y);
+    surf2Dwrite(make_float2(ok?px-(id.x+jx):0.f,ok?py-(id.y+jy):0.f),params.dlssSurface[5],x*8,y);
+}
 // Camera path starts after the primary hit. All of them run through one walk() site.
-struct Start { V origin,dir,weight; Media media; int band,steps; bool guide,skyNee,traced; };
+struct Start { V origin,dir,weight; Media media; int band; bool guide,skyNee,traced,demod,noSun; };
 extern "C" __global__ void __raygen__camera() {
     uint3 id=optixGetLaunchIndex();
     int at=id.y*params.width+id.x;
     unsigned seed=hash32(at^hash32(unsigned(params.frame)+0x548de12u));
-    bool reference=params.flags&REFERENCE;
-    float jx=reference?random01(seed):.5f, jy=reference?random01(seed):.5f;
+    const bool reference=params.flags&REFERENCE;
+    float jx=reference?random01(seed):params.dlssOn?params.jitter[0]:.5f;
+    float jy=reference?random01(seed):params.dlssOn?params.jitter[1]:.5f;
     V eye=cameraOrigin(),dir=rayDirection(params.camera,id.x+jx,id.y+jy);
     float radius=params.camera[C_RADIUS]>0.f?params.camera[C_RADIUS]:FAR_RAY;
-    float farClip=radius*1.75f;
-    Hit h=trace(eye,dir,farClip);
-    if(h.t<0.f) {
+    Hit h=trace(eye,dir,radius*1.75f);
+    Media medium={params.camera[C_UNDERWATER]>.5f?3u:0u,0u};
+    V sigmaS,sigmaT; float g;
+    bool cameraScatters=scatteringMedium(medium.current,sigmaS,sigmaT,g);
+    if(h.t<0.f && !cameraScatters) {
         // Vanilla keeps drawing its own sky (clouds, celestial sprites) unless an HDRI replaces it.
-        params.sample[at]=four(skyRadiance(dir)+keyRadiance(keyLight(),dir),params.hdri?1.f:0.f);
-        params.guide[at]={0,0,0,0};
+        const V sky=skyRadiance(dir)+keyRadiance(keyLight(),dir);
+        const float skyAlpha=params.hdri?1.f:0.f;
+        if(!params.dlssOn) {
+            params.sample[at]=four(sky,skyAlpha);
+            params.guide[at]={0,0,0,0};
+            params.lighting[at]={0,0,0,0};
+            params.reflectance[at]={0,0,0,0};
+        }
         writeMotion(id,at,dir,true,0.f,-dir);
+        if(params.compositeDepth) params.compositeDepth[at]=1e4f;
         if(params.albedo) params.albedo[at]=four(gray(1.f),params.hdri?1.f:0.f);
+        writeDlss(id,at,jx,jy,dir,true,sky,gray(0.f),gray(0.f),-dir,1.f,1e4f,skyAlpha);
         return;
     }
-    Surface first=unpack(h,eye,dir);
-    Media medium={params.camera[C_UNDERWATER]>.5f?3u:0u,0u};
+    bool hitSomething=h.t>=0.f;
+    Surface first;
+    if(hitSomething) first=unpack(h,eye,dir);
     V result=gray(0.f);
-    V guideAlbedo=first.albedo;
-    int steps=max(2,min(12,params.bounces));
+    V guideAlbedo=hitSomething?first.albedo:gray(1.f);
+    int maxScatter=reference?(1<<20):max(1,min(12,params.bounces));
     Start starts[4];
     int count=0;
-    V sigmaS,sigmaT; float g;
     // The deterministic interface split needs a clear first segment and a pure dielectric
     // hit; scattering camera media and glass frame texels take the stochastic path.
-    bool glassy=dielectric(first.material) && first.coverage<=0.f && !scatteringMedium(medium.current,sigmaS,sigmaT,g);
+    // Reference mode takes the stochastic interface instead: its band is fixed at this first
+    // dielectric event and kept for the whole path (no green-only first refraction).
+    bool glassy=hitSomething && dielectric(first.material) && first.coverage<=0.f && !cameraScatters && !reference;
     Boundary b{};
-    if(!glassy) starts[count++]={eye,dir,gray(1.f),medium,1,steps,false,true,true};
+    Demod demod{gray(0.f),gray(0.f),false,false};
+    GuideSurface behind{};
+    if(!glassy) starts[count++]={eye,dir,gray(1.f),medium,-1,false,true,true,true};
     else {
         bool front=dot3(dir,first.ng)<0.f;
         b=boundary(medium,first.material,front);
@@ -806,47 +1110,140 @@ extern "C" __global__ void __raygen__camera() {
         // Deterministically split this first interface. Tiny Fresnel probabilities
         // no longer produce rare, very bright reflections while the camera moves.
         V fresnel=gray(green.fresnel);
-        if(split) {
-            for(int k=0;k<3;k+=2) {
-                Interface f=interfaceAt(dir,first.ng,first.point,first.material,b,k,params.camera[C_TIME]);
-                if(k==0) fresnel.x=f.fresnel; else fresnel.z=f.fresnel;
-                if(f.fresnel<1.f)
-                    starts[count++]={offsetPoint(first.point,first.ng,f.refracted),f.refracted,
-                                     vec(k==0,0,k==2)*((1.f-f.fresnel)*f.eta*f.eta),b.next,k,steps-1,false,false,false};
+        Interface bands[3];
+        bands[1]=green;
+        if(split) for(int k=0;k<3;k+=2) {
+            bands[k]=interfaceAt(dir,first.ng,first.point,first.material,b,k,params.camera[C_TIME]);
+            if(k==0) fresnel.x=bands[k].fresnel; else fresnel.z=bands[k].fresnel;
+        }
+        // Sun glitter (real time): water's capillary roughness spreads the sun's mirror image into
+        // a glossy highlight, evaluated here by next-event estimation, instead of one reflected ray
+        // per pixel hitting or missing the 0.27 degree disc (single-pixel sparkles while waves move).
+        bool glitter=!reference && kind(first.material)==3 && front && !medium.current;
+        if(glitter) {
+            KeyLight k=keyLight();
+            V n=unit(green.reflected-dir), v=-dir, l=k.dir, hh=unit(l+v);
+            float nl=dot3(n,l), nv=dot3(n,v);
+            if(k.sun && maximum(k.E)>0.f && nl>0.f && nv>0.f) {
+                const float a2=.05f*.05f*.05f*.05f;
+                V spec=schlick(gray(.02f),sat(dot3(v,hh)))*(ggxD(sat(dot3(n,hh)),a2)*smithVis(nl,nv,a2)*nl);
+                // Same unbiased roulette as other shadow rays: away from the highlight the ray is rare.
+                float keep=fminf(1.f,luminance(spec*k.E)*currentExposure()*25.f);
+                if(keep>0.f && random01(seed)<keep) {
+                    bool crossed;
+                    V T=shadowRay(offsetPoint(first.point,first.ng,l),l,FAR_RAY,0.f,medium,gray(0.f),crossed,seed);
+                    result=result+spec*k.E*T*(1.f/keep);
+                }
             }
         }
         starts[count++]={offsetPoint(first.point,first.ng,green.reflected),green.reflected,fresnel,
-                         {b.from,medium.outer},1,steps-1,green.fresnel>.999f,true,false};
-        if(green.fresnel<1.f)
-            starts[count++]={offsetPoint(first.point,first.ng,green.refracted),green.refracted,
-                             (split?vec(0,1,0):gray(1.f))*((1.f-green.fresnel)*green.eta*green.eta),
-                             b.next,1,steps-1,true,true,false};
+                         {b.from,medium.outer},reference?-1:1,green.fresnel>.999f,true,false,false,glitter};
+        // A prism refracts each band differently: one band per frame, chosen at random (weight 3 on
+        // its channel), keeps two walks per glass pixel instead of four; frames and the denoiser
+        // average the colour noise.
+        int k=split?min(2,int(random01(seed)*3.f)):1;
+        if(bands[k].fresnel<1.f)
+            starts[count++]={offsetPoint(first.point,first.ng,bands[k].refracted),bands[k].refracted,
+                             (split?vec(k==0?3.f:0.f,k==1?3.f:0.f,k==2?3.f:0.f):gray(1.f))*((1.f-bands[k].fresnel)*bands[k].eta*bands[k].eta),
+                             b.next,split?k:(reference?-1:1),true,true,false,false};
     }
+    // Neural radiance cache: ~1/24 of the pixels trace full training paths each frame (a different
+    // subset every frame); the rest stop at their second vertex once the cache is warm.
+    int nrc=0;
+    const bool nrcWarm=params.nrcReady && params.nrcValid && *params.nrcValid>=200000u;
+    if((params.flags&NRC) && !reference && params.nrcParams && maxScatter>=3)
+        nrc=hash32(unsigned(at)*9781u^unsigned(params.frame)*6271u)%24u==0u?1:nrcWarm?2:0;
     #pragma unroll 1
     for(int j=0;j<count;++j) {
         const Start& s=starts[j];
-        Hit start=s.traced?h:trace(s.origin,s.dir);
-        result=result+s.weight*walk(s.origin,s.dir,start,s.media,s.band,seed,s.steps,
-                                    s.guide && params.albedo?&guideAlbedo:nullptr,s.skyNee);
+        // Cache queries only from the main path of a pixel (weight 1, one query per pixel).
+        result=result+s.weight*walk(s.origin,s.dir,h,s.traced,s.media,s.band,seed,maxScatter,
+                                    s.guide && params.albedo?&guideAlbedo:nullptr,s.skyNee,s.demod?&demod:nullptr,
+                                    s.demod?(nrc==1?(nrcWarm?3:1):nrc):(nrc==1?1:0),s.guide && s.skyNee && params.dlssOn?&behind:nullptr,unsigned(at),
+                                    !s.noSun);
     }
     if(glassy) result=result*beer(b.from,h.t);
-    V travel=dir*h.t;
-    float edge=fmaxf(fabsf(travel.x),fmaxf(fabsf(travel.z),fabsf(travel.y)));
-    float fade=sat((radius-edge)/fmaxf(4.f,radius*.42f));
-    float coverage=fade*fade*(3.f-2.f*fade);
+    float coverage=1.f, distance=0.f, guideClass=1.f, gloss=1.f;
+    V normal=-dir, point=dir;
+    if(hitSomething) {
+        V travel=dir*h.t;
+        float edge=fmaxf(fabsf(travel.x),fmaxf(fabsf(travel.z),fabsf(travel.y)));
+        float fade=sat((radius-edge)/fmaxf(4.f,radius*.42f));
+        coverage=fade*fade*(3.f-2.f*fade);
+        normal=dot3(dir,first.ng)<0.f?first.ng:-first.ng;
+        guideClass=kind(first.material)==3?2.f:dielectric(first.material)?1.5f:1.f;
+        distance=h.t;
+        point=first.point;
+        gloss=dielectric(first.material)?1.f:1.f-sqrtf(first.alpha);
+    }
     if(params.albedo) params.albedo[at]=four(guideAlbedo,coverage);
-    V normal=dot3(dir,first.ng)<0.f?first.ng:-first.ng;
-    float guideClass=kind(first.material)==3?2.f:dielectric(first.material)?1.5f:1.f;
-    params.sample[at]=four(result,coverage);
-    params.guide[at]=four(normal*guideClass,h.t);
-    writeMotion(id,at,first.point,false,dielectric(first.material)?1.f:1.f-sqrtf(first.alpha),normal);
+    // Demodulation: the first surface's diffuse illumination is stored divided by its albedo
+    // (channels with almost no diffuse albedo stay in the remainder, as do emission,
+    // reflections and everything seen through glass or water).
+    V other=finite3(result), lighting=gray(0.f), albedo=gray(0.f);
+    if(demod.valid) {
+        V a=demod.albedo, d=finite3(demod.diffuse);
+        V mask=vec(a.x>=.02f?1.f:0.f,a.y>=.02f?1.f:0.f,a.z>=.02f?1.f:0.f);
+        albedo=a*mask;
+        other=other-d*mask;
+        lighting=vec(mask.x>0.f?d.x/a.x:0.f,mask.y>0.f?d.y/a.y:0.f,mask.z>0.f?d.z/a.z:0.f);
+    }
+    if(!params.dlssOn) {
+        // Classic temporal resolve inputs (with DLSS only its own surfaces are consumed).
+        params.sample[at]=four(other,coverage);
+        params.lighting[at]=four(lighting,demod.valid?(demod.caustic?2.f:1.f):0.f);
+        params.reflectance[at]=four(albedo,0.f);
+        params.guide[at]=four(normal*guideClass,distance);
+    }
+    writeMotion(id,at,point,!hitSomething,gloss,normal);
+    // The composite is depth-tested against vanilla's depth buffer with the FIRST surface (glass and
+    // water surfaces included), so geometry the tracer has not received yet is not painted over.
+    if(params.compositeDepth) params.compositeDepth[at]=hitSomething?h.t*dot3(dir,read3(params.camera+3)):1e4f;
+    if(params.dlssOn) {
+        // Guides come from the first surface itself (deterministic per pixel, even when the camera
+        // ray scattered in water first). Through clear glass or water they describe the surface seen
+        // behind it, placed at its virtual position along the camera ray.
+        // Mostly opaque texels of glass (frames of stained glass) are shaded as opaque surfaces.
+        bool glass=hitSomething && dielectric(first.material) && first.coverage<.5f;
+        V gNormal=normal, gPoint=point, diffuse=gray(0.f), f0=gray(0.f);
+        float rough=1.f, distance=hitSomething?h.t:0.f;
+        // Through moving water the refracted view changes every frame in ways motion vectors cannot
+        // describe; the surface itself (glossy, tinted) is the stable thing to reconstruct there.
+        if(glass && behind.valid && kind(first.material)!=3) {
+            gNormal=dot3(behind.normal,dir)<0.f?behind.normal:-behind.normal;
+            diffuse=behind.albedo; f0=behind.f0; rough=sqrtf(behind.alpha);
+            distance=h.t+behind.distance;
+            gPoint=eye+dir*distance;
+        } else if(glass) {
+            f0=gray(kind(first.material)==3?.02f:.04f); rough=sqrtf(first.alpha);
+        } else if(hitSomething) {
+            // Ray Reconstruction wants the normal the BRDF was shaded with (normal maps included).
+            Bsdf m=makeBsdf(first,-dir);
+            diffuse=m.diffuse; f0=first.f0; rough=sqrtf(first.alpha); gNormal=m.ns;
+        }
+        float nv=fabsf(dot3(dir,gNormal));
+        float depth=hitSomething?distance*dot3(dir,read3(params.camera+3)):1e4f;
+        float limit=64.f/currentExposure();
+        V shown=finite3(result);
+        shown=vec(fminf(shown.x,limit),fminf(shown.y,limit),fminf(shown.z,limit));
+        writeDlss(id,at,jx,jy,gPoint,!hitSomething,shown,diffuse,hitSomething?specularAlbedo(f0,rough,nv):gray(0.f),
+                  gNormal,rough,depth,coverage);
+    }
 }
 
 // ------------------------------------------------------------- Exposure and output
-SG float exposureValue() {
-    if(params.camera[C_MANUAL]>0.f) return params.camera[C_MANUAL];
-    float e=params.exposure?params.exposure[0]:0.f;
-    return e>0.f?e:.83f;
+SG float exposureValue() { return currentExposure(); }
+// Display pixel (x,y) of an ow x oh output: the nearest first-hit depth around the render pixel it
+// shows (3x3), so jittered and upscaled silhouettes never fall behind vanilla's copy of the same edge.
+SG void writeOutputDepth(int at,unsigned x,unsigned y,int ow,int oh) {
+    if(!params.outputDepth || !params.compositeDepth) return;
+    int rx=min(params.width-1,int((x+.5f)*params.width/float(ow))), ry=min(params.height-1,int((y+.5f)*params.height/float(oh)));
+    float z=1e4f;
+    for(int dy=-1;dy<=1;++dy) for(int dx=-1;dx<=1;++dx) {
+        int sx=min(params.width-1,max(0,rx+dx)), sy=min(params.height-1,max(0,ry+dy));
+        z=fminf(z,params.compositeDepth[sy*params.width+sx]);
+    }
+    params.outputDepth[at]=z;
 }
 SG unsigned displayColor(V c,float alpha) {
     // Continuous filmic shoulder with a neutral white point followed by sRGB.
@@ -860,75 +1257,117 @@ SG unsigned displayColor(V c,float alpha) {
     }
     return out;
 }
-// Center-weighted log-luminance histogram over a sparse 1/16 pixel subset.
-SG void meter(uint3 id,V c) {
+// Center-weighted log-luminance histogram over a sparse 1/16 pixel subset of a width x height image.
+SG void meter(uint3 id,V c,int width,int height) {
     if(!params.histogram || (id.x&3u) || (id.y&3u)) return;
     float ev=log2f(fmaxf(luminance(c),1e-7f));
     int bin=min(EXPOSURE_BINS-1,max(0,int((ev+16.f)*(EXPOSURE_BINS/20.f))));
-    float cx=(id.x+.5f)/params.width-.5f, cy=(id.y+.5f)/params.height-.5f;
+    float cx=(id.x+.5f)/width-.5f, cy=(id.y+.5f)/height-.5f;
     atomicAdd(params.histogram+bin,cx*cx+cy*cy<.09f?3u:1u);
 }
 extern "C" __global__ void __raygen__resolve() {
     uint3 id=optixGetLaunchIndex();
     int at=id.y*params.width+id.x;
-    F4 current=params.sample[at], guide=params.guide[at];
-    V c=color3(current);
-    if(params.flags&REFERENCE) {
-        // Progressive reference: plain running mean of independent jittered frames while
-        // the camera is static. No spatial filter, no cap, no denoiser: unbiased pixels.
-        F4 hist=params.prevHistory[at];
-        float count=params.staticFrames>0 && params.historyValid && hist.w>0.f?hist.w+1.f:1.f;
-        V mean=count>1.f?mix3(color3(hist),c,1.f/count):c;
-        meter(id,mean);
-        params.history[at]=four(mean,count);
-        params.output[at]=displayColor(mean,current.w);
+    F4 current=params.sample[at], guide=params.guide[at], lit=params.lighting[at];
+    V c=finite3(color3(current)), albedo=color3(params.reflectance[at]), lc=finite3(color3(lit));
+    bool demodulated=lit.w>0.f;
+    if(params.meterOnly) {
+        // DLSS does the temporal work (and exposure is metered on its output): readLinear sees
+        // this frame's raw radiance.
+        params.resolved[at]=four(c+albedo*lc,1.f);
         return;
     }
-    // Temporal accumulation along motion vectors: bilinear history fetch where every
-    // tap is checked against the previous depth/normal guide (no spatial pre-filter;
-    // the temporal denoiser does spatial work with flow, albedo and normal guides).
-    V filtered=c;
-    float count=1.f;
+    if(params.flags&REFERENCE) {
+        // Progressive reference: running mean of independent jittered frames while camera,
+        // scene and resolution stay unchanged. No spatial filter, no cap, no denoiser.
+        V total=c+albedo*lc;
+        F4 hist=params.prevHistory[at];
+        bool keep=params.staticFrames>0 && params.historyValid && hist.w>0.f &&
+                  params.prevWidth==params.width && params.prevHeight==params.height;
+        float count=keep?hist.w+1.f:1.f;
+        V mean=keep?mix3(color3(hist),total,1.f/count):total;
+        meter(id,mean,params.width,params.height);
+        params.history[at]=four(mean,count);
+        params.lightingHistory[at]={0,0,0,0};
+        params.resolved[at]=four(mean,count);
+        params.output[at]=displayColor(mean,current.w);
+        writeOutputDepth(at,id.x,id.y,params.width,params.height);
+        return;
+    }
+    // Real time: radiance that carries texture detail (albedo, emission, reflections, views
+    // through glass) keeps only a short history. The first surface's diffuse illumination,
+    // which is smooth, gets a long motion-compensated history and is multiplied by THIS
+    // frame's albedo, so moving textures are never blurred by repeated resampling.
+    V other=c, light=lc;
+    float countO=1.f, countL=1.f;
     F4 mv=params.motion[at];
     if(params.historyValid && mv.w>0.f) {
         bool sky=guide.w<=0.f;
         V n=color3(guide);
         float n2=dot3(n,n);
+        V nUnit=n*rsqrtf(fmaxf(n2,1e-12f));
+        V prevEye=read3(params.previous);
         V world=cameraOrigin()+rayDirection(params.camera,id.x+.5f,id.y+.5f)*guide.w;
-        V rel=world-read3(params.previous);
-        float predicted=sqrtf(dot3(rel,rel)), tolerance=.04f+.012f*predicted;
+        V rel=world-prevEye;
+        float predicted=sqrtf(dot3(rel,rel));
         float fx=mv.x-.5f, fy=mv.y-.5f;
         int x0=__float2int_rd(fx), y0=__float2int_rd(fy);
-        float ax=fx-x0, ay=fy-y0, wsum=0.f, nsum=0.f;
-        V sum=gray(0.f);
+        float ax=fx-x0, ay=fy-y0, wO=0.f, nO=0.f, wL=0.f, nL=0.f;
+        V sumO=gray(0.f), sumL=gray(0.f);
         for(int k=0;k<4;++k) {
             int x=x0+(k&1), y=y0+(k>>1);
             float w=((k&1)?ax:1.f-ax)*((k>>1)?ay:1.f-ay);
             if(w<=1e-4f || unsigned(x)>=unsigned(params.prevWidth) || unsigned(y)>=unsigned(params.prevHeight)) continue;
             int prev=y*params.prevWidth+x;
-            F4 g=params.prevGuide[prev], hist=params.prevHistory[prev];
-            bool ok=sky?g.w<=0.f:(g.w>0.f && fabsf(g.w-predicted)<tolerance && fabsf(dot3(n,color3(g))-n2)<.07f);
-            if(!ok || !(hist.w>0.f)) continue;
-            sum=sum+color3(hist)*w; wsum+=w; nsum+=hist.w*w;
+            F4 g=params.prevGuide[prev];
+            bool ok;
+            if(sky) ok=g.w<=0.f;
+            else {
+                // Same surface: the previous sample lies on this pixel's tangent plane (robust
+                // at grazing angles) and has the same normal and material class.
+                V previousPoint=prevEye+rayDirectionSized(params.previous,x+.5f,y+.5f,params.prevWidth,params.prevHeight)*g.w;
+                ok=g.w>0.f && fabsf(dot3(previousPoint-world,nUnit))<.02f+.003f*predicted &&
+                   fabsf(dot3(n,color3(g))-n2)<.07f;
+            }
+            if(!ok) continue;
+            F4 ho=params.prevHistory[prev];
+            if(ho.w>0.f) { sumO=sumO+color3(ho)*w; wO+=w; nO+=ho.w*w; }
+            if(demodulated) {
+                F4 hl=params.prevLightingHistory[prev];
+                if(hl.w>0.f) { sumL=sumL+color3(hl)*w; wL+=w; nL+=hl.w*w; }
+            }
         }
-        if(wsum>.05f) {
-            // Long history while still; glossy and refractive surfaces change with the
-            // view, and animated water with time, so they keep a short history.
-            bool still=params.staticFrames>0;
-            bool movingWater=params.camera[C_TIME]!=params.previous[C_TIME] && n2>3.f;
-            float gloss=mv.z, cap=movingWater?5.f:still?64.f:24.f+(6.f-24.f)*gloss*gloss;
-            count=fminf(nsum/wsum+1.f,cap);
-            filtered=mix3(sum*(1.f/wsum),c,1.f/count);
-        }
+        bool still=params.staticFrames>0;
+        bool animated=params.camera[C_TIME]!=params.previous[C_TIME];
+        bool movingWater=animated && n2>3.f;
+        float gloss=mv.z;
+        float capO=movingWater?5.f:still?64.f:n2>3.f?8.f:n2>1.8f?6.f:6.f-2.f*gloss*gloss;
+        float capL=still?64.f:32.f;
+        if(animated && lit.w>1.5f) capL=fminf(capL,8.f);   // moving caustics on this surface
+        capO=fminf(capO,params.historyCap);
+        capL=fminf(capL,params.historyCap);
+        if(wO>.05f) { countO=fminf(nO/wO+1.f,capO); other=mix3(sumO*(1.f/wO),c,1.f/countO); }
+        if(wL>.05f) { countL=fminf(nL/wL+1.f,capL); light=mix3(sumL*(1.f/wL),lc,1.f/countL); }
     }
-    meter(id,filtered);
+    V combined=other+albedo*light;
+    meter(id,combined,params.width,params.height);
     // Diagnostics: mean temporal history length over the metered pixels.
     if(params.histogram && !(id.x&3u) && !(id.y&3u)) {
-        atomicAdd(params.histogram+EXPOSURE_BINS,unsigned(count));
+        atomicAdd(params.histogram+EXPOSURE_BINS,unsigned(demodulated?countL:countO));
         atomicAdd(params.histogram+EXPOSURE_BINS+1,1u);
     }
-    params.history[at]=four(filtered,count);
-    if(!(params.flags&DENOISE)) params.output[at]=displayColor(filtered,current.w);
+    params.history[at]=four(other,countO);
+    params.lightingHistory[at]=four(light,demodulated?countL:0.f);
+    // The OptiX denoiser works in half precision: radiance far above display white (the
+    // sun disc is ~6.6e4, its glints and refractions too) overflows it into flat blocks.
+    // Clamp only its input, at 64x the current white point; history stays unclamped.
+    V shown=combined;
+    if(params.flags&DENOISE) {
+        float limit=64.f/currentExposure();
+        shown=vec(fminf(shown.x,limit),fminf(shown.y,limit),fminf(shown.z,limit));
+    }
+    params.resolved[at]=four(shown,countO);
+    if(!(params.flags&DENOISE)) { params.output[at]=displayColor(combined,current.w); writeOutputDepth(at,id.x,id.y,params.width,params.height); }
 }
 // Runs once after the frame: robust mean of the 45..97th percentile in log2 space,
 // partial adaptation (dark scenes end ~1 stop darker than daylight), asymmetric speed.
@@ -960,6 +1399,18 @@ extern "C" __global__ void __raygen__exposure() {
 
 extern "C" __global__ void __raygen__display() {
     uint3 id=optixGetLaunchIndex();
+    if(params.dlssOutput) {
+        // Display-size DLSS result; DLSS upscales the vanilla-blend alpha together with the colour.
+        int at=id.y*params.outWidth+id.x;
+        float4 c=tex2D<float4>(params.dlssOutput,id.x+.5f,id.y+.5f);
+        // Exposure follows the reconstructed image: the log-average of noisy input samples drops
+        // with their noise, so metering the input would change exposure with the noise level.
+        meter(id,vec(c.x,c.y,c.z),params.outWidth,params.outHeight);
+        params.output[at]=displayColor(vec(c.x,c.y,c.z),sat(c.w));
+        writeOutputDepth(at,id.x,id.y,params.outWidth,params.outHeight);
+        return;
+    }
     int at=id.y*params.width+id.x;
     params.output[at]=displayColor(color3(params.denoised[at]),params.albedo[at].w);
+    writeOutputDepth(at,id.x,id.y,params.width,params.height);
 }

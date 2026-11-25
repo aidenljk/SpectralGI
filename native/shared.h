@@ -10,7 +10,9 @@ struct PhotonCell { unsigned int key; float r,g,b; };
 // uv = (du,dv) along edgeU then edgeV, info = (radiance scale, texel mask flag,
 // vertex tint bits, sampling power). Radiance is evaluated per texel exactly like a hit.
 // ident = (instance id bits, quad index bits): exact integer match for MIS on BSDF hits.
-struct Emitter { F4 corner,edgeU,edgeV,uv,info,ident; };
+// The face is sampled as its two real triangles (v0,v1,v2) and (v0,v2,v3), exactly as traced:
+// diag = (v2 - v0, area share of the first triangle), uv2 = (uv(v2) - uv(v0), 0, 0); corner.w = total area.
+struct Emitter { F4 corner,edgeU,edgeV,uv,info,ident,diag,uv2; };
 // Per light-grid cell: up to LIGHT_SLOTS emitters with a normalized CDF (index ~0u = empty).
 struct LightSlot { unsigned int index; float cdf; };
 constexpr int LIGHT_GRID = 32, LIGHT_SLOTS = 16;
@@ -49,28 +51,34 @@ struct Params {
     const F4* prevLightingHistory;
     F4* resolved;               // Final linear radiance: denoiser input and readLinear.
     float historyCap;           // Temporary history cap after nearby scene edits.
-    // DLSS Ray Reconstruction: raw render-size inputs written by the camera pass and the
-    // display-size result; all null when DLSS is not active.
-    F4* dlssColor;              // Noisy linear radiance.
-    F4* dlssDiffuse;            // Diffuse albedo.
-    F4* dlssSpecular;           // Pre-integrated specular albedo.
-    F4* dlssNormal;             // World normal, w = perceptual roughness.
-    float* dlssDepth;           // Linear view depth.
-    float* dlssMotion;          // Previous minus current position, render pixels, 2 floats per pixel.
-    const F4* dlssOutput;       // Display-size result.
+    // DLSS Ray Reconstruction (dlssOn): the camera pass writes the render-size inputs straight into
+    // CUDA surfaces (noisy radiance + alpha, diffuse albedo, specular albedo, normal + roughness,
+    // linear view depth, motion = previous minus current position in render pixels); the display
+    // pass reads the display-size result through a texture object.
+    unsigned long long dlssSurface[6];
+    unsigned long long dlssOutput;
+    int dlssOn;
+    int meterOnly;              // Resolve only meters exposure (DLSS does the temporal work).
     int outWidth, outHeight;
     float jitter[2];            // Sample position inside the pixel in [0,1) for jittered real-time frames.
     // Neural radiance cache (experimental): parameters, training records and their counter.
     const float* nrcParams;
     void* nrcRecords;
     unsigned* nrcCount;
-    int nrcReady;               // Inference only after the cache has trained for a while.
+    int nrcReady;               // Host side: enough Adam steps taken.
+    const unsigned* nrcValid;   // Device side: training records that passed validation (saturating).
+    void* nrcQueries;           // Paths that ended into the cache (evaluated in one batched pass).
+    unsigned* nrcQueryCount;
     F4* motion;                 // Previous-frame pixel position (x,y), glossiness, valid.
     float* flow;                // Denoiser flow (current - previous pixel), 2 floats per pixel.
     F4* normalGuide;            // World-space first-hit normal for the denoiser.
     const F4* denoised;         // Temporal denoiser output for this frame (display input).
     int prevWidth, prevHeight;  // Size of the previous frame's guide/history images.
     unsigned int* output;       // Packed RGBA8, bottom-up.
+    // Depth-tested composite: first-hit view depth (distance along the camera axis, 1e4 = sky) per
+    // render pixel, and its display-size copy stored right after the RGBA8 image in the same PBO.
+    float* compositeDepth;
+    float* outputDepth;
     F4* env;                    // ENV_W x ENV_H radiance, w = luminance * sin(theta) sampling weight.
     float* envCdf;              // Row CDFs, row sums, marginal CDF, total (ENV_CDF floats).
     const F4* hdri;             // Optional equirectangular HDRI (top row = up), normalized on load.
@@ -79,4 +87,4 @@ struct Params {
     float* exposure;            // [0] adapted exposure, [1] metered average luminance.
 };
 static_assert(sizeof(Quad)==100 && sizeof(Vertex)==24 && sizeof(F4)==16 &&
-              sizeof(PhotonCell)==16 && sizeof(Emitter)==96 && sizeof(LightSlot)==8,"Unexpected device ABI");
+              sizeof(PhotonCell)==16 && sizeof(Emitter)==128 && sizeof(LightSlot)==8,"Unexpected device ABI");

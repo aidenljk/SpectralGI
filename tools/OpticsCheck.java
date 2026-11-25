@@ -118,17 +118,18 @@ public final class OpticsCheck {
         int start=q.position()-100;
         for(int i=0;i<4;i++) q.putInt(start+24*i+20,rgba);
     }
-    static double greenFraction(double degrees) {
+    // Green (lamp above the water) and red (floor below) linear radiance along one underwater view.
+    static double[] greenAndRed(double degrees) {
         float[] c=camera(0,1.5f,.001f,true,-1);
         double angle=Math.toRadians(degrees);
         c[3]=(float)Math.sin(angle); c[4]=(float)Math.cos(angle);
         c[6]=0; c[8]=1; c[9]=-c[4]; c[10]=c[3]; c[11]=0; c[17]=0;
         float[] image=render(c,0);
         int at=4*(H/2*W+W/2);
-        return image[at+1]/(image[at]+image[at+1]);
+        return new double[]{image[at+1],image[at]};
     }
     static void check(boolean valid,String label) { if(!valid) throw new AssertionError(label); }
-    public static void main(String[] args) {
+    public static void main(String[] args) throws java.io.IOException {
         Locale.setDefault(Locale.ROOT);
         NativeBridge.load();
         try {
@@ -170,10 +171,14 @@ public final class OpticsCheck {
             sheet(q,-40,40,2,2,-40,40,3,true);
             sheet(q,-40,40,6,6,-40,40,5,false); tintLast(q,0xff00ff00);
             q.flip(); NativeBridge.section(0,0,0,q,3);
-            double below=greenFraction(47),above=greenFraction(50);
-            System.out.printf("Water/air critical angle %.4f deg: green share at 47 deg %.6f, at 50 deg %.6f%n",
-                              Math.toDegrees(Math.asin(1/n)),below,above);
-            check(below>.2 && above<.005,"Total internal reflection must block above-water green light");
+            // Beyond the critical angle the view reflects totally: the lamp above is no longer seen
+            // directly. A little green remains legitimately: the floor's white specular lobe reflects
+            // the lamp through the surface (the last vertex now samples every light).
+            double[] below=greenAndRed(47),above=greenAndRed(50);
+            double greenShare=below[0]/(below[0]+below[1]), blocked=above[0]/below[0];
+            System.out.printf("Water/air critical angle %.4f deg: green share at 47 deg %.6f; green at 50 deg / 47 deg %.6f%n",
+                              Math.toDegrees(Math.asin(1/n)),greenShare,blocked);
+            check(greenShare>.2 && blocked<.1,"Total internal reflection must block above-water green light");
             // MIS consistency: a glossy floor under an area light and the sky. Light sampling
             // (emitter grid + environment, MIS) and pure GGX/Lambert BSDF sampling are both
             // unbiased, so their converged means must agree.
@@ -192,13 +197,12 @@ public final class OpticsCheck {
             double mis=total(withNee,bsdfOnly,1);
             System.out.printf("Glossy floor, light+BSDF MIS / BSDF-only %.4f%n",mis);
             check(Math.abs(mis-1)<.02,"MIS must not change the converged mean");
-            // Last bounce: with no BSDF continuation the light samples are the only strategy
-            // and must take full weight. Direct light only (GI off) against BSDF sampling that
-            // stops at the second vertex (the lamp or the sky). Night: no sun.
+            // Last vertex: light samples (MIS) plus the terminal BSDF sample that only collects what it
+            // hits. Direct light only (GI off) against BSDF sampling capped at one scattering vertex.
             float[] night=camera(.6f,1.6f,.5f,false,-1);
             night[17]=0;
             // Real-time estimator: reference mode deliberately ignores the bounce cap.
-            float[] direct=frames(night,0,5,1500), bsdfDirect=frames(night,1|64,2,1500);
+            float[] direct=frames(night,0,5,1500), bsdfDirect=frames(night,1|64,1,1500);
             double last=total(direct,bsdfDirect,1);
             System.out.printf("Glossy floor, direct light only: light sampling / BSDF sampling %.4f%n",last);
             check(Math.abs(last-1)<.02,"Light samples at the last vertex need full weight");
@@ -271,7 +275,170 @@ public final class OpticsCheck {
             double moving=contrast(moved);
             System.out.printf("Stripes, half-pixel motion per frame: contrast still %.4f, moving %.4f%n",still,moving);
             check(moving>.85*still,"Moving textures must stay sharp");
-            System.out.println("PASS: production OptiX path, photon energy, water caustics, prism dispersion, total internal reflection, MIS, last-bounce weights, slab and water connections, haze, motion sharpness.");
+            // A shutter 1/64 block below the lamp must block all of its direct light (oracle 0):
+            // shadow rays have to reach the lamp surface, not stop a fixed gap before it.
+            float[] under=camera(.3f,.8f,.4f,false,-1);
+            under[17]=0;
+            // Configurations: lamp | lamp + shutter | shutter only | neither (sky baselines).
+            double[] share=new double[4];
+            for(int config=0;config<4;++config) {
+                NativeBridge.reset();
+                NativeBridge.atlas(2,1,white);
+                q=buffer(300);
+                sheet(q,-40,40,0,0,-40,40,0,true);
+                if(config<2) sheet(q,-1.5f,1.5f,3,3,-1.5f,1.5f,5|(40<<8),false);
+                if(config==1 || config==2) sheet(q,-3,3,3-1/64f,3-1/64f,-3,3,0,false);
+                int quads=q.position()/100;
+                q.flip(); NativeBridge.section(0,0,0,q,quads);
+                float[] img=reference(under,0,5,600);
+                for(int y=H/5;y<H-H/5;y++) for(int x=W/5;x<W-W/5;x++) share[config]+=img[4*(y*W+x)+1];
+            }
+            double leak=(share[1]-share[2])/(share[0]-share[3]);
+            System.out.printf("Lamp behind a shutter 1/64 block below it: direct share %.4f of the bare lamp (oracle 0)%n",leak);
+            check(Math.abs(leak)<.01,"Occluders right in front of a lamp must block it");
+            // Rotating a striped environment about the floor normal cannot change the floor's
+            // irradiance; the baked table may steer samples but must not set the radiance.
+            java.nio.file.Path comb=java.nio.file.Files.createTempFile("spectralgi-comb",".hdr");
+            try (java.io.OutputStream out=java.nio.file.Files.newOutputStream(comb)) {
+                out.write("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 128 +X 1024\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII));
+                byte[] row=new byte[1024*4];
+                for(int x=0;x<1024;x++) {
+                    boolean bright=(x&3)>=2;
+                    row[4*x]=row[4*x+1]=row[4*x+2]=(byte)(bright?192:128); row[4*x+3]=(byte)(bright?130:129);
+                }
+                for(int y=0;y<128;y++) out.write(row);
+            }
+            NativeBridge.hdri(comb.toString());
+            NativeBridge.reset();
+            q=buffer(100);
+            sheet(q,-40,40,0,0,-40,40,0,true);
+            q.flip(); NativeBridge.section(0,0,0,q,1);
+            double[] yaw=new double[2];
+            for(int k=0;k<2;k++) {
+                float[] down=wide(camera(0,2,.0001f,false,-1));
+                down[15]=-1; down[14]=0; down[17]=1; down[29]=1; down[30]=(float)(k*2*Math.PI*2/1024);
+                float[] img=reference(down,0,5,900);
+                for(int y=H/5;y<H-H/5;y++) for(int x=W/5;x<W-W/5;x++) yaw[k]+=img[4*(y*W+x)+1];
+            }
+            java.nio.file.Files.deleteIfExists(comb);
+            System.out.printf("Striped HDRI rotated by 0.703 deg about the floor normal: floor ratio %.4f (oracle 1)%n",yaw[1]/yaw[0]);
+            check(Math.abs(yaw[1]/yaw[0]-1)<.02,"Environment radiance must not come from the baked sampling table");
+            // Reference accumulation averages one frozen scene: changing the wave phase restarts it.
+            NativeBridge.reset();
+            q=buffer(200);
+            sheet(q,-40,40,0,0,-40,40,0,true);
+            sheet(q,-30,30,4,4,-30,30,3,true);
+            q.flip(); NativeBridge.section(0,0,0,q,2);
+            float[] pool=camera(0,6,.6f,false,0);
+            reference(pool,1,5,96);
+            pool[18]=9;
+            float[] restarted=reference(pool,1,5,1);
+            double count=restarted[4*(H/2*W+W/2)+3];
+            System.out.printf("Reference history after a wave-phase change: %.0f frame(s) (must restart at 1)%n",count);
+            check(count==1,"Reference accumulation must restart when the scene changes");
+            // Reference + dispersion through a parallel slab: every band keeps one IOR for the whole path,
+            // so each RGB channel is transmitted alike (no (n_c/n_green)^2 residue, exit stays parallel).
+            double[][] band=new double[2][3];
+            for(int withSlab=0;withSlab<2;withSlab++) {
+                NativeBridge.reset();
+                NativeBridge.atlas(2,1,white);
+                q=buffer(400);
+                // The lamp lights the floor below the slab; only the camera's view crosses the slab.
+                sheet(q,-40,40,0,0,-40,40,0,true);
+                sheet(q,1.5f,4.5f,1,1,-1.5f,1.5f,5|(24<<8),false);
+                if(withSlab==1) { sheet(q,-40,40,2,2,-40,40,1,true); sheet(q,-40,40,1.5f,1.5f,-40,40,1,false); }
+                int quads=q.position()/100; q.flip(); NativeBridge.section(0,0,0,q,quads);
+                float[] look=camera(0,3,.3f,false,-1);
+                look[17]=0;
+                float[] img=reference(look,1|4,5,700);
+                for(int y=H/5;y<H-H/5;y++) for(int x=W/5;x<W-W/5;x++) for(int ch=0;ch<3;ch++) band[withSlab][ch]+=img[4*(y*W+x)+ch];
+            }
+            double tr=band[1][0]/band[0][0], tg=band[1][1]/band[0][1], tb=band[1][2]/band[0][2];
+            System.out.printf("Parallel slab, reference + dispersion: transmission R %.4f G %.4f B %.4f%n",tr,tg,tb);
+            check(Math.abs(tr/tg-1)<.03 && Math.abs(tb/tg-1)<.03,"A parallel slab must transmit every band alike");
+            // A lamp quad that is neither a parallelogram nor planar (like flowing lava): light sampling
+            // must sample the two triangles the BVH traces, so both strategies agree.
+            NativeBridge.reset();
+            NativeBridge.atlas(2,1,white);
+            q=buffer(200);
+            sheet(q,-40,40,0,0,-40,40,0,true);
+            u=.75f;
+            vertex(q,-1.5f,3,-1.5f); vertex(q,1.5f,3,-1.5f); vertex(q,.5f,2.7f,1.5f); vertex(q,-.5f,3,1.5f);
+            q.putInt(5|(24<<8));
+            q.flip(); NativeBridge.section(0,0,0,q,2);
+            float[] skew=camera(.6f,1.6f,.5f,false,-1);
+            skew[17]=0;
+            double trapezoid=total(reference(skew,1,5,1500),reference(skew,1|64,5,1500),1);
+            System.out.printf("Non-parallelogram, non-planar lamp: NEE+MIS / BSDF-only %.4f%n",trapezoid);
+            check(Math.abs(trapezoid-1)<.02,"Light sampling must use the emitter's real triangles");
+            // Far from the world origin (x = 1,000,000) the same scene must render the same: the floating
+            // origin keeps device coordinates small (ray offsets, float spacing, light matching).
+            double[] place=new double[2], directOnly=new double[2];
+            int[] lamps=new int[2];
+            for(int far=0;far<2;far++) {
+                NativeBridge.reset();
+                NativeBridge.origin(far*1_000_000.0,0);
+                NativeBridge.atlas(2,1,white);
+                q=buffer(300);
+                sheet(q,-7,7,0,0,-7,7,0,true);
+                sheet(q,-1.5f,1.5f,3,3,-1.5f,1.5f,5|(24<<8),false);
+                sheet(q,-.5f,.5f,1.2f,1.2f,-.5f,.5f,0,true);
+                q.flip(); NativeBridge.section(far*62500,0,0,q,3);
+                float[] img=reference(night,1,5,900);
+                lamps[far]=NativeBridge.lightCount();
+                for(int y=H/5;y<H-H/5;y++) for(int x=W/5;x<W-W/5;x++) place[far]+=img[4*(y*W+x)+1];
+                // Direct light only (GI off): this is where a lamp missing from the light table shows.
+                float[] directImage=frames(night,0,5,600);
+                for(int y=H/5;y<H-H/5;y++) for(int x=W/5;x<W-W/5;x++) directOnly[far]+=directImage[4*(y*W+x)+1];
+            }
+            NativeBridge.origin(0,0);
+            System.out.printf("Same scene at x = 1e6 (floating origin) / at the origin: %.4f, direct only %.4f, lamps in the light table %d / %d%n",
+                              place[1]/place[0],directOnly[1]/directOnly[0],lamps[1],lamps[0]);
+            check(lamps[0]==1 && lamps[1]==1,"The lamp must be in the light table at any world position");
+            check(Math.abs(place[1]/place[0]-1)<.02 && Math.abs(directOnly[1]/directOnly[0]-1)<.02,"Rendering must not depend on the world position");
+            // Sun on a floor under flat water: light sampling (refracted cone) and the BSDF path leaving
+            // through the surface describe the same light; real time must count it once. Reference mode
+            // counts it only through BSDF hits. Direct light, sun only.
+            NativeBridge.reset();
+            NativeBridge.atlas(2,1,white);
+            scene(true,false);
+            float[] diverEye=camera(0,3.5f,1.75f,true,-1);
+            double once=total(snapshots(diverEye,16,5,24),reference(diverEye,16,5,3000),1);
+            System.out.printf("Sun under flat water, real time / reference (BSDF hits only): %.4f%n",once);
+            check(Math.abs(once-1)<.15,"Sunlight through the water surface must be counted once");
+            // Sky light through a thin film 8 blocks up, in haze: light samples that pass the film must
+            // see the same open haze layer as escaping BSDF rays (not the remaining 312-block range).
+            NativeBridge.reset();
+            NativeBridge.atlas(2,1,white);
+            q=buffer(200);
+            sheet(q,-60,60,0,0,-60,60,0,true);
+            sheet(q,-60,60,8,8,-60,60,7,false);
+            q.flip(); NativeBridge.section(0,0,0,q,2);
+            float[] filmEye=wide(camera(0,3,.5f,false,-1));
+            filmEye[17]=0; filmEye[31]=.02f;
+            double film=total(reference(filmEye,1,5,1500),reference(filmEye,1|64,5,1500),1);
+            System.out.printf("Sky through a film in haze: NEE+MIS / BSDF-only %.4f%n",film);
+            check(Math.abs(film-1)<.03,"Shadow rays and escaping rays must use the same haze depth");
+            // A lamp farther than the light table reaches (48 blocks from the camera), GI off: the
+            // terminal BSDF sample must still find it, matching the same floor seen from nearby.
+            NativeBridge.reset();
+            NativeBridge.atlas(2,1,white);
+            q=buffer(200);
+            sheet(q,-40,100,0,0,-40,40,0,true);
+            sheet(q,63,66,3,3,-1.5f,1.5f,5|(24<<8),false);
+            q.flip(); NativeBridge.section(0,0,0,q,2);
+            float[] farEye=camera(60,60,.04f,false,-1), nearEye=camera(60,20,.04f*3,false,-1);   // same floor footprint (distance 60 vs 20)
+            farEye[17]=0; nearEye[17]=0;
+            double seenFar=0, seenNear=0;
+            float[] farImage=snapshots(farEye,0,5,24);
+            int farLamps=NativeBridge.lightCount();
+            float[] nearImage=snapshots(nearEye,0,5,24);
+            int nearLamps=NativeBridge.lightCount();
+            for(int y=H/5;y<H-H/5;y++) for(int x=W/5;x<W-W/5;x++) { seenFar+=farImage[4*(y*W+x)+1]; seenNear+=nearImage[4*(y*W+x)+1]; }
+            System.out.printf("Lamp outside the light table, GI off: far / near %.4f (lamps in table %d / %d)%n",seenFar/seenNear,farLamps,nearLamps);
+            check(farLamps==0 && nearLamps==1,"Test setup: the lamp must be outside the table only from far away");
+            check(Math.abs(seenFar/seenNear-1)<.05,"Every light needs a sampling strategy at the last vertex");
+            System.out.println("PASS: production OptiX path, photon energy, water caustics, prism dispersion, total internal reflection, MIS, last-bounce weights, slab and water connections, haze, motion sharpness, lamp occlusion, environment rotation, reference restart, band consistency, triangle emitters, far coordinates, underwater sun, shadow haze, terminal coverage.");
         } finally { NativeBridge.close(); }
     }
 }

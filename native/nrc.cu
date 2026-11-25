@@ -9,7 +9,9 @@ __device__ __forceinline__ float warpSum(float v) {
     return v;
 }
 
-extern "C" __global__ void nrcTrain(const float* P, float* G, const NrcRecord* records, const unsigned* count) {
+extern "C" __global__ void nrcTrain(const float* P, float* G, const NrcRecord* records, const unsigned* count, unsigned* valid) {
+    // The grid covers the record capacity; blocks past this frame's records leave at once.
+    if (blockIdx.x * blockDim.x >= min(*count, NRC_CAPACITY)) return;
     __shared__ float g[NRC_MLP];
     for (int i = threadIdx.x; i < NRC_MLP; i += blockDim.x) g[i] = 0.f;
     __syncthreads();
@@ -22,8 +24,12 @@ extern "C" __global__ void nrcTrain(const float* P, float* G, const NrcRecord* r
     if (active) {
         rec = records[r];
         active = rec.throughput[0] + rec.throughput[1] + rec.throughput[2] > 0.f;
-        for (int k = 0; k < 3; ++k) active = active && isfinite(rec.target[k]) && rec.target[k] >= 0.f && rec.target[k] < 1e4f;
+        // Only non-finite or negative targets are rejected: dropping bright samples would bias the cache low.
+        for (int k = 0; k < 3; ++k) active = active && isfinite(rec.target[k]) && rec.target[k] >= 0.f;
     }
+    // Readiness counts only records that pass these checks (saturating, read by the camera pass).
+    const int accepted = __syncthreads_count(active);
+    if (threadIdx.x == 0 && accepted > 0 && *valid < (1u << 30)) atomicAdd(valid, unsigned(accepted));
     if (active) {
         nrcEncode(P, rec.p, rec.n, rec.w, in);
         nrcForward(P, in, h1, h2, out);
@@ -86,6 +92,33 @@ extern "C" __global__ void nrcTrain(const float* P, float* G, const NrcRecord* r
     }
     __syncthreads();
     for (int i = threadIdx.x; i < NRC_MLP; i += blockDim.x) if (g[i] != 0.f) atomicAdd(G + NRC_HASH_PARAMS + i, g[i]);
+}
+
+// Batched cache inference for paths that ended into the cache: MLP weights in shared memory, one
+// thread per query, result added to the pixel's raw radiance and (with DLSS) its colour surface.
+// The camera pass queues at most one query per pixel, so no two threads touch the same pixel.
+struct Rgba { float x, y, z, w; };
+extern "C" __global__ void nrcInfer(const float* P, const NrcQuery* queries, const unsigned* count, Rgba* sample,
+                                    unsigned long long color, int width, float limit) {
+    const unsigned total = min(*count, NRC_QUERY_CAPACITY);
+    if (blockIdx.x * blockDim.x >= total) return;
+    __shared__ float m[NRC_MLP];
+    for (int i = threadIdx.x; i < NRC_MLP; i += blockDim.x) m[i] = P[NRC_HASH_PARAMS + i];
+    __syncthreads();
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const NrcQuery q = queries[i];
+    float in[NRC_INPUTS], h1[NRC_HIDDEN], h2[NRC_HIDDEN], out[3], c[3];
+    nrcEncode(P, q.p, q.n, q.w, in);
+    nrcForwardMlp(m, in, h1, h2, out);
+    for (int k = 0; k < 3; ++k) { float v = q.weight[k] * fmaxf(out[k], 0.f); c[k] = isfinite(v) ? v : 0.f; }
+    if (sample) { Rgba& s = sample[q.pixel]; s.x += c[0]; s.y += c[1]; s.z += c[2]; }
+    if (color) {
+        const int x = int(q.pixel % unsigned(width)), y = int(q.pixel / unsigned(width));
+        float4 v = surf2Dread<float4>(color, x * 16, y);
+        v.x = fminf(v.x + c[0], limit); v.y = fminf(v.y + c[1], limit); v.z = fminf(v.z + c[2], limit);
+        surf2Dwrite(v, color, x * 16, y);
+    }
 }
 
 // Adam (beta1 .9, beta2 .99); sparse for hash entries that received no gradient this frame.

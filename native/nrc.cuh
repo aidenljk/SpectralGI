@@ -15,10 +15,16 @@ constexpr int NRC_W2 = NRC_B1 + NRC_HIDDEN, NRC_B2 = NRC_W2 + NRC_HIDDEN * NRC_H
 constexpr int NRC_W3 = NRC_B2 + NRC_HIDDEN, NRC_B3 = NRC_W3 + NRC_HIDDEN * NRC_OUTPUTS;
 constexpr int NRC_PARAMS = NRC_B3 + NRC_OUTPUTS, NRC_MLP = NRC_PARAMS - NRC_HASH_PARAMS;
 constexpr unsigned NRC_CAPACITY = 1u << 16;   // training records per frame
+constexpr unsigned NRC_QUERY_CAPACITY = 1u << 20;   // deferred cache queries per frame
 
-// One training sample: where, which way, and (after the path ends) the radiance that left it.
-// target holds the radiance accumulated before the vertex until the path finishes.
+// One training sample: where, which way, and (after the path ends) the indirect radiance that left
+// it (direct light at the vertex is always computed exactly by next-event estimation), divided by
+// the vertex's reflectance (diffuse + specular albedo) so the network learns a smooth,
+// texture-free quantity (reflectance factorization, as in the NRC paper). target holds the radiance
+// accumulated before the vertex until the path finishes; throughput already includes the factor.
 struct NrcRecord { float p[3], n[3], w[3], throughput[3], target[3]; };
+// A path that ended into the cache: the batched inference pass adds weight * prediction to `pixel`.
+struct NrcQuery { float p[3], n[3], w[3], weight[3]; unsigned pixel; };
 
 #if defined(__CUDACC__) || defined(__CUDACC_RTC__)
 // Cell size of level l: 4 blocks down to ~0.13 blocks.
@@ -51,24 +57,30 @@ SG void nrcEncode(const float* P, const float* p, const float* n, const float* w
     }
     for (int i = 0; i < 3; ++i) { in[16 + i] = n[i]; in[19 + i] = w[i]; }
 }
-// Forward pass; keeps hidden activations for training.
-SG void nrcForward(const float* P, const float* in, float* h1, float* h2, float* out) {
+// Forward pass over the MLP parameters M (= P + NRC_HASH_PARAMS, possibly a shared-memory copy);
+// keeps hidden activations for training.
+SG void nrcForwardMlp(const float* M, const float* in, float* h1, float* h2, float* out) {
+    constexpr int W1 = NRC_W1 - NRC_HASH_PARAMS, B1 = NRC_B1 - NRC_HASH_PARAMS, W2 = NRC_W2 - NRC_HASH_PARAMS;
+    constexpr int B2 = NRC_B2 - NRC_HASH_PARAMS, W3 = NRC_W3 - NRC_HASH_PARAMS, B3 = NRC_B3 - NRC_HASH_PARAMS;
 #pragma unroll 1
     for (int j = 0; j < NRC_HIDDEN; ++j) {
-        float s = P[NRC_B1 + j];
-        for (int i = 0; i < NRC_INPUTS; ++i) s += P[NRC_W1 + i * NRC_HIDDEN + j] * in[i];
+        float s = M[B1 + j];
+        for (int i = 0; i < NRC_INPUTS; ++i) s += M[W1 + i * NRC_HIDDEN + j] * in[i];
         h1[j] = fmaxf(s, 0.f);
     }
 #pragma unroll 1
     for (int j = 0; j < NRC_HIDDEN; ++j) {
-        float s = P[NRC_B2 + j];
-        for (int i = 0; i < NRC_HIDDEN; ++i) s += P[NRC_W2 + i * NRC_HIDDEN + j] * h1[i];
+        float s = M[B2 + j];
+        for (int i = 0; i < NRC_HIDDEN; ++i) s += M[W2 + i * NRC_HIDDEN + j] * h1[i];
         h2[j] = fmaxf(s, 0.f);
     }
     for (int k = 0; k < NRC_OUTPUTS; ++k) {
-        float s = P[NRC_B3 + k];
-        for (int i = 0; i < NRC_HIDDEN; ++i) s += P[NRC_W3 + i * NRC_OUTPUTS + k] * h2[i];
+        float s = M[B3 + k];
+        for (int i = 0; i < NRC_HIDDEN; ++i) s += M[W3 + i * NRC_OUTPUTS + k] * h2[i];
         out[k] = s;
     }
+}
+SG void nrcForward(const float* P, const float* in, float* h1, float* h2, float* out) {
+    nrcForwardMlp(P + NRC_HASH_PARAMS, in, h1, h2, out);
 }
 #endif

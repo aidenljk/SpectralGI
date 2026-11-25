@@ -52,8 +52,9 @@ SG V diffuseIrradianceBrdf(const Bsdf& m,float nv) {
 }
 SG float specularProbability(V diffuse,V f0,float nv) {
     float fs=luminance(schlick(f0,nv)), fd=luminance(diffuse)*(1.f-fs);
-    if(fd<1e-4f) return 1.f;
-    if(fs<1e-4f) return 0.f;
+    // A lobe loses its proposal only when it is exactly zero (dark leaves still transmit).
+    if(fd<=0.f) return 1.f;
+    if(fs<=0.f) return 0.f;
     return clampf(fs/(fs+fd),.05f,.95f);
 }
 SG BsdfEval evalBsdf(const Bsdf& m,V wo,V wi) {

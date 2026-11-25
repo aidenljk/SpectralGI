@@ -1,4 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
+#include <chrono>
+#include <random>
 #include <windows.h>
 #include <GL/gl.h>
 #include <cuda.h>
@@ -195,14 +197,17 @@ struct Transfer {
 
 struct LocalEmitter {
     Emitter surface{};
-    float cx{}, cy{}, cz{};          // World-space face center.
+    double cx{}, cy{}, cz{};         // World-space face center (absolute).
+    Key key{};                       // Section; surface.corner is local to it until the table is built.
     float minU{}, minV{}, maxU{}, maxV{};
-    unsigned material{};
+    unsigned material{}, quad{};     // quad = index within its section
 };
 struct Section {
     Buffer quads, gas;
     OptixTraversableHandle handle{};
     std::vector<LocalEmitter> lights;
+    unsigned instance{};             // OptixInstance::instanceId of the current IAS
+    uint64_t hash{};                 // FNV-1a of the quad data (detects real edits)
 };
 struct Position { float x, y, z; };
 struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) SbtHeader { char bytes[OPTIX_SBT_RECORD_HEADER_SIZE]; };
@@ -211,12 +216,12 @@ struct MappedPbo {
     CUgraphicsResource resource{};
     CUstream stream{};
     bool mapped{};
+    size_t capacity{};
     CUdeviceptr map(CUgraphicsResource candidate, CUstream queue, size_t minimum) {
         resource = candidate;
         stream = queue;
         CU(cuGraphicsMapResources(1, &resource, stream));
         mapped = true;
-        size_t capacity = 0;
         CUdeviceptr out{};
         CU(cuGraphicsResourceGetMappedPointer(&out, &capacity, resource));
         require(capacity >= minimum, "OpenGL PBO has insufficient storage for this resolution");
@@ -236,6 +241,120 @@ struct Timer {
     ~Timer() { if (start) cuEventDestroy(start); if (end) cuEventDestroy(end); }
 };
 
+#include "nrc.cuh"
+static_assert(sizeof(NrcRecord)==15*sizeof(float));
+
+// ------------------------------------------------------------ DLSS Ray Reconstruction
+// ngxbridge.dll is built with MSVC (it links NVIDIA's NGX loader, which MinGW cannot) and sits
+// next to this DLL together with nvngx_dlssd.dll. NGX takes CUDA texture objects over arrays.
+struct NgxbInputs {
+    unsigned long long color, output, depth, motion, diffuseAlbedo, specularAlbedo, normals, roughness;
+    float jitterX, jitterY, frameMs, preExposure;
+    int reset;
+    unsigned renderWidth, renderHeight;
+    float worldToView[16], viewToClip[16];
+};
+struct TexArray {
+    CUarray array{};
+    CUtexObject tex{};
+    CUsurfObject surf{};     // Writable view for outputs (NGX requires read/write access there).
+    int w{}, h{};
+    size_t pixel{};
+    void create(int width, int height, unsigned channels, bool surface) {
+        destroy();
+        CUDA_ARRAY3D_DESCRIPTOR d{};
+        d.Width=width; d.Height=height; d.Format=CU_AD_FORMAT_FLOAT; d.NumChannels=channels;
+        d.Flags=surface ? CUDA_ARRAY3D_SURFACE_LDST : 0;
+        CU(cuArray3DCreate(&array,&d));
+        CUDA_RESOURCE_DESC r{};
+        r.resType=CU_RESOURCE_TYPE_ARRAY; r.res.array.hArray=array;
+        CUDA_TEXTURE_DESC td{};
+        td.addressMode[0]=td.addressMode[1]=CU_TR_ADDRESS_MODE_CLAMP;
+        td.filterMode=CU_TR_FILTER_MODE_POINT;
+        CU(cuTexObjectCreate(&tex,&r,&td,nullptr));
+        if (surface) CU(cuSurfObjectCreate(&surf,&r));
+        w=width; h=height; pixel=channels*sizeof(float);
+    }
+    // Copies the top-left width x height region between a tightly packed buffer and the array.
+    void copy(CUdeviceptr linear, CUstream stream, bool toArray, int width, int height) const {
+        CUDA_MEMCPY2D c{};
+        if (toArray) {
+            c.srcMemoryType=CU_MEMORYTYPE_DEVICE; c.srcDevice=linear; c.srcPitch=width*pixel;
+            c.dstMemoryType=CU_MEMORYTYPE_ARRAY; c.dstArray=array;
+        } else {
+            c.srcMemoryType=CU_MEMORYTYPE_ARRAY; c.srcArray=array;
+            c.dstMemoryType=CU_MEMORYTYPE_DEVICE; c.dstDevice=linear; c.dstPitch=width*pixel;
+        }
+        c.WidthInBytes=width*pixel; c.Height=height;
+        CU(cuMemcpy2DAsync(&c,stream));
+    }
+    void destroy() {
+        if (surf) cuSurfObjectDestroy(surf);
+        if (tex) cuTexObjectDestroy(tex);
+        if (array) cuArrayDestroy(array);
+        surf=0; tex=0; array=nullptr;
+    }
+};
+struct Dlss {
+    HMODULE dll{};
+    int (*init)(void*,void*,const wchar_t*,const wchar_t*){};
+    int (*optimal)(unsigned,unsigned,int,unsigned*,unsigned*,unsigned*,unsigned*,unsigned*,unsigned*){};
+    int (*create)(unsigned,unsigned,unsigned,unsigned,int){};
+    int (*evaluate)(const NgxbInputs*){};
+    void (*release)(){};
+    void (*shutdown)(){};
+    const char* (*message)(){};
+    bool tried{}, ready{}, active{}, reset{true};
+    int quality{-1}, outW{}, outH{}, renderW{}, renderH{}, minW{}, minH{}, maxW{}, maxH{};
+    std::string status{"DLSS not requested"};
+    TexArray color, diffuse, specular, normals, depth, motion, output;
+};
+// Row-major, row-vector (D3D style) matrices from the camera block.
+static void cameraMatrices(const CameraBlock& c, float* view, float* clip) {
+    const float f[3]={c[3],c[4],c[5]}, r[3]={c[6],c[7],c[8]}, u[3]={c[9],c[10],c[11]};
+    const auto d=[&](const float* a) { return a[0]*c[0]+a[1]*c[1]+a[2]*c[2]; };
+    const float m[16]={r[0],u[0],f[0],0, r[1],u[1],f[1],0, r[2],u[2],f[2],0, -d(r),-d(u),-d(f),1};
+    const float t=c[12], a=c[13], zn=.05f, zf=1000.f;
+    const float q[16]={1/(a*t),0,0,0, 0,1/t,0,0, 0,0,zf/(zf-zn),1, 0,0,-zn*zf/(zf-zn),0};
+    std::copy(m,m+16,view);
+    std::copy(q,q+16,clip);
+}
+static float halton(unsigned i, unsigned base) {
+    float f=1, r=0;
+    for (; i; i/=base) { f/=base; r+=f*(i%base); }
+    return r;
+}
+static void optixLog(unsigned level, const char* tag, const char* message, void*);
+
+// SPECTRALGI_PROFILE=1: per-stage GPU times (events on the render stream), averaged over 120
+// frames and printed to stderr. Synchronizes every frame, so only for measurements.
+struct StageProfiler {
+    bool on=GetEnvironmentVariableA("SPECTRALGI_PROFILE",nullptr,0)>0;
+    std::array<CUevent,16> events{};
+    std::array<const char*,16> names{};
+    std::array<double,16> sum{};
+    int count{}, frames{};
+    void mark(CUstream stream,const char* name) {
+        if (!on || count>=int(events.size())) return;
+        if (!events[count]) CU(cuEventCreate(&events[count],CU_EVENT_DEFAULT));
+        names[count]=name;
+        CU(cuEventRecord(events[count++],stream));
+    }
+    void finish() {
+        if (!on || count<2) { count=0; return; }
+        CU(cuEventSynchronize(events[count-1]));
+        for (int i=1;i<count;++i) { float ms=0; cuEventElapsedTime(&ms,events[i-1],events[i]); sum[i]+=ms; }
+        if (++frames==120) {
+            std::fprintf(stderr,"[SpectralGI] stage ms:");
+            for (int i=1;i<count;++i) std::fprintf(stderr," %s %.3f",names[i],sum[i]/frames);
+            std::fprintf(stderr,"\n");
+            sum.fill(0); frames=0;
+        }
+        count=0;
+    }
+    ~StageProfiler() { for (auto e : events) if (e) cuEventDestroy(e); }
+};
+
 class Renderer {
 public:
     Device gpu; // Must outlive every allocation and timer.
@@ -247,11 +366,21 @@ public:
     double render(GLuint pbo, int w, int h, const CameraBlock& camera, int flags, int bounces, int photonGrid);
     void setHdri(int w, int h, const float* rgb);
     void setPbr(int w, int h, const unsigned char* spec, const unsigned char* normal);
-    float exposure() const { return exposureHost ? exposureHost[0] : 0.f; }
-    float historyLength() const { return exposureHost ? exposureHost[2] : 0.f; }
+    float exposure() { collectReadbacks(); return exposureCache[0]; }
+    float historyLength() { collectReadbacks(); return exposureCache[2]; }
+    int lightCount() const { return emitterCount; }
     void readback(void* out, size_t capacity);
     void readLinear(void* out, size_t capacity);
     void releasePbo(GLuint pbo);
+    // Java keeps the camera within ~1.5k blocks of a 1024-aligned origin and sends positions relative to it.
+    void setOrigin(double x, double z);
+    // Configures DLSS Ray Reconstruction for an output size (outW=0 disables it). Returns the
+    // render size to use, or false (OptiX denoiser fallback) with a reason in dlssStatus().
+    bool configureDlss(int outW, int outH, int quality, int* sizes);   // sizes: optimal w,h, min w,h, max w,h
+    const std::string& dlssStatus() const { return dlss.status; }
+    bool dlssActive() const { return dlss.active; }
+    // Neural radiance cache training kernels (nrc.ptx, plain CUDA).
+    void loadNrc(const char* ptx);
     ~Renderer();
 private:
     void* optixLibrary{};
@@ -261,10 +390,31 @@ private:
     OptixPipeline pipeline{};
     std::array<OptixShaderBindingTable,Miss> tables{};
     Buffer sbtHeaders, launchParams, indices, vertices, scratch, instances, sectionTable, ias, emitterTable, atlas;
-    Buffer sample, guides[2], histories[2], photons, standalone;
+    Buffer sample, guides[2], histories[2], photons, standalone, compositeDepth;
     Buffer env, envCdf, histogram, exposureState, hdri, lightCells, specAtlas, normalAtlas;
+    Buffer lighting, reflectance, lightingHistories[2], resolved;
+    Dlss dlss;
+    StageProfiler profile;
+    CUmodule nrcModule{};
+    CUfunction nrcTrain{}, nrcAdam{}, nrcInfer{};
+    Buffer nrcParams, nrcGrads, nrcMoment, nrcVariance, nrcRecords, nrcCount, nrcQueries, nrcQueryCount, nrcValid;
+    int nrcSteps{};
+    bool nrcResetPending{};
+    void initNrc();
+    bool lastDlss{};
+    std::chrono::steady_clock::time_point lastFrameClock{};
+    std::array<float,12> envKey{};
+    bool envBaked{}, sceneChanged{};
+    int recentChange{};
     int hdriWidth{}, hdriHeight{}, pbrWidth{}, pbrHeight{};
-    float* exposureHost{};           // Pinned; written asynchronously after each frame.
+    // Asynchronous GPU->CPU copies: a slot is read only after its event completed, and never
+    // overwritten while its copy may still be in flight.
+    struct Readback { float* host{}; CUevent done{}; uint64_t frame{}; bool pending{}; };
+    Readback exposureSlots[2];
+    float exposureCache[3]{};
+    uint64_t exposureCacheFrame{};
+    uint64_t linearFrame=~0ull;      // Frame whose linear image is in `resolved` (classic path only).
+    void collectReadbacks();
     int lightOrigin[3]{};
     bool lightGridDirty{true};
     int staticFrames{};
@@ -283,8 +433,10 @@ private:
     std::vector<unsigned char> cpuAtlas;
     int atlasWidth{}, atlasHeight{}, emitterCount{}, width{}, height{}, lastFlags{-1}, lastBounces{}, lastGrid{};
     bool sceneDirty{true}, lightsDirty{true}, historyValid{}, lastStandalone{};
+    int outputWidth{}, outputHeight{};   // Size of the last frame's 8-bit output (display size with DLSS).
     Key nearLightCell{};
-    CameraBlock previous{};
+    CameraBlock previous{};          // Camera relative to the floating origin (as sent by Java).
+    double originX{}, originZ{};     // Floating origin (blocks): device coordinates are world - origin.
     OptixTraversableHandle scene{};
     Transfer transfer(size_t bytes) {
         Staging& s = uploads[uploadCursor++ % uploads.size()];
@@ -305,7 +457,7 @@ private:
     void invalidate(Key key);
     F4 emitterRadiance(const LocalEmitter& e) const;
     void launch(Program program, unsigned w, unsigned h);
-    void sizeFrame(int w, int h);
+    void sizeFrame(int w, int h, bool classic);
     void prepareDenoiser();
     void denoise(const Buffer& color, unsigned next, bool temporal);
 };
@@ -401,8 +553,11 @@ void Renderer::initialize(const char* ptx, std::size_t bytes) {
     lightCells.reserve(gpu, sizeof(LightSlot)*LIGHT_SLOTS*LIGHT_GRID*LIGHT_GRID*LIGHT_GRID);
     CU(cuMemsetD8Async(histogram.get(), 0, histogram.size(), gpu.stream));
     CU(cuMemsetD8Async(exposureState.get(), 0, exposureState.size(), gpu.stream));
-    CU(cuMemHostAlloc(reinterpret_cast<void**>(&exposureHost), sizeof(float)*4, 0));
-    std::memset(exposureHost, 0, sizeof(float)*4);
+    for (Readback& slot : exposureSlots) {
+        CU(cuMemHostAlloc(reinterpret_cast<void**>(&slot.host), sizeof(float)*4, 0));
+        std::memset(slot.host, 0, sizeof(float)*4);
+        CU(cuEventCreate(&slot.done, CU_EVENT_DISABLE_TIMING));
+    }
     const unsigned char white[]{255,255,255,255};
     setAtlas(1,1,white);
     CU(cuStreamSynchronize(gpu.stream));
@@ -413,7 +568,14 @@ void Renderer::initialize(const char* ptx, std::size_t bytes) {
 
 Renderer::~Renderer() {
     if (gpu.stream) cuStreamSynchronize(gpu.stream);
-    if (exposureHost) cuMemFreeHost(exposureHost);
+    if (nrcModule) cuModuleUnload(nrcModule);
+    for (TexArray* a : {&dlss.color,&dlss.diffuse,&dlss.specular,&dlss.normals,&dlss.depth,&dlss.motion,&dlss.output}) a->destroy();
+    if (dlss.ready && dlss.shutdown) dlss.shutdown();
+    if (dlss.dll) FreeLibrary(dlss.dll);
+    for (Readback& slot : exposureSlots) {
+        if (slot.host) cuMemFreeHost(slot.host);
+        if (slot.done) cuEventDestroy(slot.done);
+    }
     for (auto& pbo : pbos) cuGraphicsUnregisterResource(pbo.second);
     if (denoiser) optixDenoiserDestroy(denoiser);
     if (pipeline) optixPipelineDestroy(pipeline);
@@ -471,7 +633,7 @@ static Position areaVector(const Vertex& origin, const Vertex& a, const Vertex& 
     return {ay*bz-az*by, az*bx-ax*bz, ax*by-ay*bx};
 }
 
-static void gatherEmitter(Section& section, const Key& key, const Quad& q, unsigned& seen) {
+static void gatherEmitter(Section& section, const Key& key, const Quad& q, unsigned index, unsigned& seen) {
     const auto a = areaVector(q.v[0], q.v[1], q.v[2]);
     const auto b = areaVector(q.v[0], q.v[2], q.v[3]);
     const float nx=a.x+b.x, ny=a.y+b.y, nz=a.z+b.z;
@@ -491,8 +653,14 @@ static void gatherEmitter(Section& section, const Key& key, const Quad& q, unsig
     auto& e = entry.surface;
     // Block faces are rectangles: corner v0 with edges toward v1 and v3 keeps the
     // winding (front normal) of the vanilla quad.
-    const float ox=key[0]*16.0f, oy=key[1]*16.0f, oz=key[2]*16.0f;
-    e.corner={ox+q.v[0].x, oy+q.v[0].y, oz+q.v[0].z, 0.5f*length};
+    const double ox=key[0]*16.0, oy=key[1]*16.0, oz=key[2]*16.0;
+    // Sampled as the two traced triangles (fluids such as lava are not parallelograms).
+    const float first=0.5f*std::sqrt(a.x*a.x+a.y*a.y+a.z*a.z), second=0.5f*std::sqrt(b.x*b.x+b.y*b.y+b.z*b.z);
+    if (first+second < 1e-7f) return;
+    e.corner={q.v[0].x, q.v[0].y, q.v[0].z, first+second};   // section-local; rebased in selectLights
+    entry.key = key;
+    e.diag={q.v[2].x-q.v[0].x, q.v[2].y-q.v[0].y, q.v[2].z-q.v[0].z, first/(first+second)};
+    e.uv2={q.v[2].u-q.v[0].u, q.v[2].v-q.v[0].v, 0, 0};
     e.edgeU={q.v[1].x-q.v[0].x, q.v[1].y-q.v[0].y, q.v[1].z-q.v[0].z, q.v[0].u};
     e.edgeV={q.v[3].x-q.v[0].x, q.v[3].y-q.v[0].y, q.v[3].z-q.v[0].z, q.v[0].v};
     e.uv={q.v[1].u-q.v[0].u, q.v[1].v-q.v[0].v, q.v[3].u-q.v[0].u, q.v[3].v-q.v[0].v};
@@ -501,6 +669,7 @@ static void gatherEmitter(Section& section, const Key& key, const Quad& q, unsig
     std::memcpy(&tintBits, &q.v[0].rgba, sizeof(float));
     e.info={scaleBits ? scaleBits*0.25f : 5.0f, ((q.material>>16)&1u) ? 1.0f : 0.0f, tintBits, 0};
     entry.material = q.material;
+    entry.quad = index;
     entry.cx=ox; entry.cy=oy; entry.cz=oz;
     entry.minU=entry.maxU=q.v[0].u;
     entry.minV=entry.maxV=q.v[0].v;
@@ -515,8 +684,14 @@ static void gatherEmitter(Section& section, const Key& key, const Quad& q, unsig
 
 void Renderer::setSection(Key key, const Quad* data, unsigned count) {
     if (!count) { remove(key); return; }
-    ensureIndices(count);
     const size_t quadBytes = sizeof(Quad)*count;
+    // Vanilla often rebuilds a section without changing it: an identical upload changes nothing
+    // (no transfer, no GAS build, no IAS/light-table/reference invalidation).
+    uint64_t hash = 1469598103934665603ull ^ count;
+    for (size_t i=0;i<quadBytes;++i) hash=(hash^reinterpret_cast<const unsigned char*>(data)[i])*1099511628211ull;
+    const auto old = sections.find(key);
+    if (old != sections.end() && old->second.hash == hash) return;
+    ensureIndices(count);
     const size_t positionBytes = sizeof(Position)*4*count;
     Section next;
     next.quads.reserve(gpu, quadBytes);
@@ -534,7 +709,7 @@ void Renderer::setSection(Key key, const Quad* data, unsigned count) {
             for (const auto& v : quad.v) *pos++ = {v.x,v.y,v.z};
             unsigned material = quad.material & 255u;
             if (material == 4 || (material == 5 && ((quad.material >> 16) & 1u))) flags = OPTIX_GEOMETRY_FLAG_NONE;
-            if (material == 5) gatherEmitter(next, key, quad, emitterFaces);
+            if (material == 5) gatherEmitter(next, key, quad, q, emitterFaces);
         }
         stage.to(next.quads.get(), 0, quadBytes);
         stage.to(vertices.get(), quadBytes, positionBytes);
@@ -554,6 +729,18 @@ void Renderer::setSection(Key key, const Quad* data, unsigned count) {
     triangles.numSbtRecords = 1;
     triangles.flags = &flags;
     next.handle = build(input, next.gas);
+    // A changed resident section near the camera (an edit, not vanilla's lazy first build or an
+    // identical rebuild) caps the classic history for a few frames so its lighting settles.
+    next.hash = hash;
+    if (old != sections.end()) {
+        float squared = 0;
+        for (int axis=0; axis<3; ++axis) {
+            const double eye = previous[axis] + (axis==0 ? originX : axis==2 ? originZ : 0.0);
+        const float d = float(std::max(0.0, std::abs(key[axis]*16.0 + 8.0 - eye) - 8.0));
+            squared += d*d;
+        }
+        if (squared <= 48.0f*48.0f) recentChange = 8;
+    }
     sections.insert_or_assign(key, std::move(next));
     invalidate(key);
 }
@@ -561,19 +748,24 @@ void Renderer::setSection(Key key, const Quad* data, unsigned count) {
 void Renderer::invalidate(Key key) {
     sceneDirty = true;
     lightsDirty = true;
-    // Distant chunk streaming should leave history at the player's position usable.
-    float squared = 0;
-    for (int axis=0; axis<3; ++axis) {
-        float d = std::max(0.0f, std::abs(key[axis]*16.0f + 8.0f - previous[axis]) - 8.0f);
-        squared += d*d;
-    }
-    if (squared <= 48.0f*48.0f) historyValid = false;
+    sceneChanged = true;
+    // Section uploads (edits, and vanilla building sections lazily as they come into view)
+    // no longer touch the real-time history: per-pixel depth/normal validation rejects
+    // changed geometry, and changed lighting settles within the history cap.
+    (void)key;
 }
 void Renderer::remove(Key key) {
     if (sections.erase(key)) invalidate(key);
 }
+void Renderer::setOrigin(double x, double z) {
+    if (x==originX && z==originZ) return;
+    originX=x; originZ=z;
+    // Every device position changes: transforms, lights, history and the cache's spatial encoding.
+    sceneDirty=true; lightsDirty=true; historyValid=false; nrcResetPending=true;
+}
 void Renderer::reset() {
     sections.clear();
+    nrcResetPending=true;             // a new world: the cache must not reuse the old one's light
     scene=0; emitterCount=0; sceneDirty=true; lightsDirty=true; historyValid=false;
     instances.clear(); sectionTable.clear(); ias.clear(); emitterTable.clear();
 }
@@ -584,13 +776,14 @@ void Renderer::rebuildScene() {
     std::vector<CUdeviceptr> pointers;
     inst.reserve(sections.size());
     pointers.reserve(sections.size());
-    for (const auto& [key, section] : sections) {
+    for (auto& [key, section] : sections) {
         OptixInstance i{};
         i.transform[0]=1; i.transform[5]=1; i.transform[10]=1;
-        i.transform[3]=key[0]*16.0f;
+        i.transform[3]=float(key[0]*16.0-originX);
         i.transform[7]=key[1]*16.0f;
-        i.transform[11]=key[2]*16.0f;
+        i.transform[11]=float(key[2]*16.0-originZ);
         i.instanceId = static_cast<unsigned>(pointers.size());
+        section.instance = i.instanceId;
         i.visibilityMask=255;
         i.traversableHandle=section.handle;
         inst.push_back(i);
@@ -637,17 +830,20 @@ void Renderer::selectLights(const CameraBlock& camera) {
     Key cell{};
     for (int a=0;a<3;++a) cell[a]=int(std::floor(camera[a]/8));
     if (!lightsDirty && cell == nearLightCell) return;
-    struct Candidate { float distance; const LocalEmitter* light; };
+    struct Candidate { float distance; const LocalEmitter* light; unsigned instance; };
     std::vector<Candidate> found;
     for (const auto& [key, section] : sections) {
         if (section.lights.empty()) continue;
         bool nearby = true;
-        for (int a=0;a<3;++a) nearby &= std::abs(key[a]*16.0f+8-camera[a]) < 64.0f;
+        for (int a=0;a<3;++a) {
+            const double eye=camera[a]+(a==0 ? originX : a==2 ? originZ : 0.0);   // world coordinates
+            nearby &= std::abs(key[a]*16.0+8.0-eye) < 64.0;
+        }
         if (!nearby) continue;
         for (const auto& l : section.lights) {
-            float x=l.cx-camera[0], y=l.cy-camera[1], z=l.cz-camera[2];
+            const double x=l.cx-(camera[0]+originX), y=l.cy-camera[1], z=l.cz-(camera[2]+originZ);
             float squared=x*x+y*y+z*z;
-            if (squared <= 48.0f*48.0f) found.push_back({squared,&l});
+            if (squared <= 48.0f*48.0f) found.push_back({squared,&l,section.instance});
         }
     }
     // Emitters left out here are still found by BSDF sampling (MIS weight 1 there).
@@ -660,8 +856,15 @@ void Renderer::selectLights(const CameraBlock& camera) {
     list.reserve(found.size());
     for (const auto& c : found) {
         auto e=c.light->surface;
+        e.corner.x=float(c.light->key[0]*16.0-originX+e.corner.x);
+        e.corner.y=float(c.light->key[1]*16.0+e.corner.y);
+        e.corner.z=float(c.light->key[2]*16.0-originZ+e.corner.z);
         const F4 r=emitterRadiance(*c.light);
         e.info.w=(.2126f*r.x+.7152f*r.y+.0722f*r.z)*e.corner.w;
+        float instance, quad;
+        std::memcpy(&instance, &c.instance, sizeof(float));
+        std::memcpy(&quad, &c.light->quad, sizeof(float));
+        e.ident={instance, quad, 0, 0};
         list.push_back(e);
     }
     for (int a=0;a<3;++a) lightOrigin[a]=int(std::floor(camera[a]/LIGHT_CELL))-LIGHT_GRID/2;
@@ -672,20 +875,34 @@ void Renderer::selectLights(const CameraBlock& camera) {
     lightsDirty=false;
 }
 
-void Renderer::sizeFrame(int w,int h) {
+void Renderer::sizeFrame(int w,int h,bool classic) {
     prevWidth=width; prevHeight=height;
-    if (w==width && h==height) return;
+    if (!classic) {
+        // DLSS keeps its own history: the classic buffers (~200 B per render pixel) are released.
+        for (Buffer* b : {&sample,&lighting,&reflectance,&resolved,&motion,&normalGuide,&flow,&albedo,
+                          &guides[0],&guides[1],&histories[0],&histories[1],&lightingHistories[0],&lightingHistories[1],
+                          &denoised[0],&denoised[1],&internalGuide[0],&internalGuide[1],&denoiseState,&denoiseScratch}) b->clear();
+        denoiseWidth=denoiseHeight=0;    // the OptiX denoiser is set up again if it is used later
+        width=w; height=h;
+        return;
+    }
+    if (w==width && h==height && sample.size()>=size_t(w)*h*sizeof(F4)) return;
     size_t bytes=size_t(w)*h*sizeof(F4);
     // Guides and histories keep their contents across dynamic-resolution steps (the
     // resolve reprojects with the previous frame's size); only a reallocation loses them.
-    for (int i=0;i<2;++i) if (bytes>guides[i].size() || bytes>histories[i].size()) historyValid=false;
+    for (int i=0;i<2;++i)
+        if (bytes>guides[i].size() || bytes>histories[i].size() || bytes>lightingHistories[i].size()) historyValid=false;
     sample.reserve(gpu,bytes);
+    lighting.reserve(gpu,bytes);
+    reflectance.reserve(gpu,bytes);
+    resolved.reserve(gpu,bytes);
     motion.reserve(gpu,bytes);
     normalGuide.reserve(gpu,bytes);
     flow.reserve(gpu,size_t(w)*h*2*sizeof(float));
     for (int i=0;i<2;++i) {
         guides[i].reserve(gpu,bytes);
         histories[i].reserve(gpu,bytes);
+        lightingHistories[i].reserve(gpu,bytes);
     }
     width=w; height=h;
 }
@@ -791,6 +1008,7 @@ void Renderer::setHdri(int w,int h,const float* rgb) {
     }
     upload(hdri,image.data(),image.size()*sizeof(F4));
     hdriWidth=ow; hdriHeight=oh;
+    envBaked=false;
     historyValid=false;
 }
 void Renderer::setPbr(int w,int h,const unsigned char* spec,const unsigned char* normal) {
@@ -799,6 +1017,98 @@ void Renderer::setPbr(int w,int h,const unsigned char* spec,const unsigned char*
     upload(normalAtlas,normal,bytes);
     pbrWidth=w; pbrHeight=h;
     historyValid=false;
+}
+void Renderer::loadNrc(const char* ptx) {
+    CU(cuModuleLoadDataEx(&nrcModule,ptx,0,nullptr,nullptr));
+    CU(cuModuleGetFunction(&nrcTrain,nrcModule,"nrcTrain"));
+    CU(cuModuleGetFunction(&nrcAdam,nrcModule,"nrcAdam"));
+    CU(cuModuleGetFunction(&nrcInfer,nrcModule,"nrcInfer"));
+}
+// Hash features near zero, MLP weights Glorot-uniform, Adam state cleared.
+void Renderer::initNrc() {
+    std::vector<float> init(NRC_PARAMS);
+    std::mt19937 rng(1234);
+    std::uniform_real_distribution<float> unit(-1.f,1.f);
+    for (int i=0;i<NRC_HASH_PARAMS;++i) init[i]=1e-4f*unit(rng);
+    const auto layer=[&](int w,int b,int in,int out) {
+        const float limit=std::sqrt(6.f/(in+out));
+        for (int i=0;i<in*out;++i) init[w+i]=limit*unit(rng);
+        for (int i=0;i<out;++i) init[b+i]=0;
+    };
+    layer(NRC_W1,NRC_B1,NRC_INPUTS,NRC_HIDDEN);
+    layer(NRC_W2,NRC_B2,NRC_HIDDEN,NRC_HIDDEN);
+    layer(NRC_W3,NRC_B3,NRC_HIDDEN,NRC_OUTPUTS);
+    upload(nrcParams,init.data(),init.size()*sizeof(float));
+    for (Buffer* b : {&nrcGrads,&nrcMoment,&nrcVariance}) {
+        b->reserve(gpu,NRC_PARAMS*sizeof(float));
+        CU(cuMemsetD8Async(b->get(),0,NRC_PARAMS*sizeof(float),gpu.stream));
+    }
+    nrcRecords.reserve(gpu,NRC_CAPACITY*sizeof(NrcRecord));
+    nrcCount.reserve(gpu,sizeof(unsigned));
+    nrcQueries.reserve(gpu,NRC_QUERY_CAPACITY*sizeof(NrcQuery));
+    nrcQueryCount.reserve(gpu,sizeof(unsigned));
+    nrcValid.reserve(gpu,sizeof(unsigned));
+    CU(cuMemsetD8Async(nrcValid.get(),0,sizeof(unsigned),gpu.stream));
+    nrcSteps=0;
+}
+bool Renderer::configureDlss(int outW,int outH,int quality,int* sizes) {
+    if (outW<=0 || outH<=0) { dlss.active=false; dlss.status="DLSS off"; return false; }
+    if (!dlss.tried) {
+        dlss.tried=true;
+        HMODULE self{};
+        wchar_t path[MAX_PATH]{};
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(&optixLog),&self);
+        GetModuleFileNameW(self,path,MAX_PATH);
+        std::wstring folder(path);
+        folder=folder.substr(0,folder.find_last_of(L"\\/"));
+        dlss.dll=LoadLibraryW((folder+L"\\ngxbridge.dll").c_str());
+        if (!dlss.dll) { dlss.status="ngxbridge.dll not found"; return false; }
+        const auto get=[&](auto& fn,const char* name) {
+            fn=reinterpret_cast<std::remove_reference_t<decltype(fn)>>(reinterpret_cast<void*>(GetProcAddress(dlss.dll,name)));
+            return fn!=nullptr;
+        };
+        if (!(get(dlss.init,"ngxb_init") && get(dlss.optimal,"ngxb_optimal") && get(dlss.create,"ngxb_create") &&
+              get(dlss.evaluate,"ngxb_evaluate") && get(dlss.release,"ngxb_release") && get(dlss.shutdown,"ngxb_shutdown") &&
+              get(dlss.message,"ngxb_message"))) { dlss.status="ngxbridge.dll is incomplete"; return false; }
+        const std::wstring logs=folder+L"\\ngx";
+        CreateDirectoryW(logs.c_str(),nullptr);
+        dlss.ready=dlss.init(gpu.context,gpu.stream,folder.c_str(),logs.c_str())!=0;
+        dlss.status=dlss.message();
+        if (!dlss.ready) return false;
+    }
+    if (!dlss.ready) return false;
+    const auto report=[&] {
+        const int v[6]={dlss.renderW,dlss.renderH,dlss.minW,dlss.minH,dlss.maxW,dlss.maxH};
+        std::copy(v,v+6,sizes);
+    };
+    if (dlss.active && outW==dlss.outW && outH==dlss.outH && quality==dlss.quality) { report(); return true; }
+    unsigned optW=0,optH=0,minW=0,minH=0,maxW=0,maxH=0;
+    CU(cuStreamSynchronize(gpu.stream));
+    dlss.active=false;
+    if (!dlss.optimal(unsigned(outW),unsigned(outH),quality,&optW,&optH,&minW,&minH,&maxW,&maxH) || !optW || !optH) {
+        dlss.status=dlss.message();
+        return false;
+    }
+    // Ray Reconstruction accepts no smaller render size within a mode (Performance spans its optimum
+    // up to native, Ultra Performance only its optimum), so frame-time control switches modes
+    // (Java side) and every feature renders at its mode's optimum.
+    minW=maxW=optW; minH=maxH=optH;
+    const unsigned w=optW, h=optH;
+    if (!dlss.create(w,h,unsigned(outW),unsigned(outH),quality)) { dlss.status=dlss.message(); return false; }
+    const size_t pixels=size_t(w)*h;
+    // Inputs are written by the camera pass through surfaces; NGX reads them as textures.
+    dlss.color.create(w,h,4,true); dlss.diffuse.create(w,h,4,true); dlss.specular.create(w,h,4,true);
+    dlss.normals.create(w,h,4,true); dlss.depth.create(w,h,1,true); dlss.motion.create(w,h,2,true);
+    dlss.output.create(outW,outH,4,true);
+    (void)pixels;
+    dlss.active=true; dlss.reset=true;
+    dlss.outW=outW; dlss.outH=outH; dlss.quality=quality; dlss.renderW=int(optW); dlss.renderH=int(optH);
+    dlss.minW=int(minW); dlss.minH=int(minH); dlss.maxW=int(maxW); dlss.maxH=int(maxH);
+    dlss.status="DLSS Ray Reconstruction "+std::to_string(minW)+"x"+std::to_string(minH)+".."+std::to_string(maxW)+"x"+
+                std::to_string(maxH)+" -> "+std::to_string(outW)+"x"+std::to_string(outH);
+    report();
+    return true;
 }
 double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int flags,int bounces,int grid) {
     Timer& timer=timers[rendered%timers.size()];
@@ -811,10 +1121,12 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         timer.submitted=false;
     }
     CU(cuEventRecord(timer.start,gpu.stream));
-    sizeFrame(w,h);
+    // DLSS replaces the OptiX denoiser in real-time frames at its configured render size.
+    const bool useDlss=dlss.active && (flags&8) && !(flags&32) && w>=dlss.minW && h>=dlss.minH && w<=dlss.maxW && h<=dlss.maxH;
+    sizeFrame(w,h,!useDlss);
     rebuildScene();
     selectLights(camera);
-    const size_t outputBytes=size_t(w)*h*4;
+    const size_t outputBytes=useDlss ? size_t(dlss.outW)*dlss.outH*4 : size_t(w)*h*4;
     MappedPbo mapping;
     CUdeviceptr out{};
     if (pbo) {
@@ -827,12 +1139,15 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         }
         out=mapping.map(pos->second,gpu.stream,outputBytes);
     } else {
-        standalone.reserve(gpu,outputBytes);
+        standalone.reserve(gpu,2*outputBytes);
         out=standalone.get();
     }
+    // The depth plane follows the colour image when the PBO has room for it (Java allocates 8 B/pixel).
+    const bool depthPlane=!pbo || mapping.capacity>=2*outputBytes;
     lastStandalone=false;
     if (scene) {
-        if (flags!=lastFlags || bounces!=lastBounces || grid!=lastGrid) historyValid=false;
+        if (flags!=lastFlags || bounces!=lastBounces || grid!=lastGrid || useDlss!=lastDlss) historyValid=false;
+        lastDlss=useDlss;
         if (std::abs(camera[17]-previous[17])>0.15f || camera[19]!=previous[19]) historyValid=false;
         const unsigned next=unsigned(rendered&1), prev=1-next;
         Params p{};
@@ -846,12 +1161,17 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) {
             p.specAtlas=specAtlas.as<unsigned>(); p.normalAtlas=normalAtlas.as<unsigned>();
         }
-        // Progressive photon mapping in reference mode: r_k = r_0 k^(-1/6) while static.
-        bool still=historyValid;
-        for (int i=0;i<CAMERA_FLOATS && still;++i) if (i!=18 && camera[i]!=previous[i]) still=false;
+        // Static = same camera block, resolution and scene as last frame. Real time ignores the wave
+        // phase (animated water keeps its own short history); reference accumulation must restart.
+        bool still=historyValid && !sceneChanged && prevWidth==w && prevHeight==h;
+        for (int i=0;i<CAMERA_FLOATS && still;++i)
+            if ((i!=18 || (flags&32)) && camera[i]!=previous[i]) still=false;
         staticFrames=still ? staticFrames+1 : 0;
+        sceneChanged=false;
         p.staticFrames=staticFrames;
-        p.photonCell=(flags&32) ? std::max(.08f,.24f*std::pow(float(staticFrames+1),-1.0f/6.0f)) : .24f;
+        p.photonCell=.24f;
+        p.historyCap=recentChange>0 ? 8.f : 1e9f;
+        if (recentChange>0) --recentChange;
         p.env=env.as<F4>(); p.envCdf=envCdf.as<float>();
         if (hdriWidth>0) { p.hdri=hdri.as<F4>(); p.hdriWidth=hdriWidth; p.hdriHeight=hdriHeight; }
         p.histogram=histogram.as<unsigned>(); p.exposure=exposureState.as<float>();
@@ -861,7 +1181,10 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         p.historyValid=historyValid ? 1 : 0;
         std::copy(camera.begin(),camera.end(),p.camera);
         std::copy(previous.begin(),previous.end(),p.previous);
-        const bool usePhotons=(flags&2) && grid>0 && camera[17]>0.001f;
+        // Same condition as the device (photonCoverage / __raygen__photons): sun above the horizon.
+        const float sunLength=std::sqrt(camera[14]*camera[14]+camera[15]*camera[15]+camera[16]*camera[16]);
+        const bool usePhotons=(flags&2) && !(flags&32) && grid>0 && camera[17]>0.001f &&
+                              sunLength>0 && camera[15]/sunLength>.025f;
         if (usePhotons) {
             photons.reserve(gpu,photonCapacity*sizeof(PhotonCell));
             CU(cuMemsetD8Async(photons.get(),0,photonCapacity*sizeof(PhotonCell),gpu.stream));
@@ -870,39 +1193,149 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
             p.flags &= ~2;
         }
         p.sample=sample.as<F4>();
-        if (flags&8) {
+        if ((flags&8) && !useDlss) {
             prepareDenoiser();
             p.albedo=albedo.as<F4>();
         }
+        const bool useNrc=(flags&128) && !(flags&32) && (flags&1) && bounces>=3 && nrcTrain;
+        if (useNrc) {
+            if (nrcResetPending || !nrcRecords.get()) { initNrc(); nrcResetPending=false; }
+            CU(cuMemsetD8Async(nrcCount.get(),0,sizeof(unsigned),gpu.stream));
+            CU(cuMemsetD8Async(nrcQueryCount.get(),0,sizeof(unsigned),gpu.stream));
+            p.nrcParams=nrcParams.as<float>(); p.nrcRecords=nrcRecords.as<NrcRecord>(); p.nrcCount=nrcCount.as<unsigned>();
+            p.nrcQueries=nrcQueries.as<NrcQuery>(); p.nrcQueryCount=nrcQueryCount.as<unsigned>();
+            // Ready after enough Adam steps (host) and enough validated training records, counted on
+            // the GPU by the training kernel (looking at the sky gives none); no CPU readback involved.
+            p.nrcReady=nrcSteps>=32 ? 1 : 0;
+            p.nrcValid=nrcValid.as<unsigned>();
+        }
+        if (useDlss) {
+            // Jitter phases: 8 x (upscale factor)^2 (NVIDIA's recommendation), so every display pixel
+            // receives samples at enough sub-pixel positions in every mode.
+            const double scale=double(dlss.outW)/double(std::max(w,1));
+            const unsigned phases=std::max(8u,unsigned(std::ceil(8.0*scale*scale)));
+            const unsigned k=unsigned(rendered%phases)+1;
+            p.jitter[0]=halton(k,2); p.jitter[1]=halton(k,3);
+            p.dlssOn=1; p.meterOnly=1;
+            const TexArray* in[6]={&dlss.color,&dlss.diffuse,&dlss.specular,&dlss.normals,&dlss.depth,&dlss.motion};
+            for (int i=0;i<6;++i) p.dlssSurface[i]=in[i]->surf;
+            p.dlssOutput=dlss.output.tex; p.outWidth=dlss.outW; p.outHeight=dlss.outH;
+        }
         p.guide=guides[next].as<F4>(); p.prevGuide=guides[prev].as<F4>();
-        p.motion=motion.as<F4>(); p.flow=flow.as<float>(); p.normalGuide=normalGuide.as<F4>();
+        p.motion=motion.as<F4>();
+        // Flow and world normals are only consumed by the temporal denoiser model.
+        if ((flags&8) && temporalDenoiser) { p.flow=flow.as<float>(); p.normalGuide=normalGuide.as<F4>(); }
         p.prevWidth=prevWidth; p.prevHeight=prevHeight;
-        if (flags&8) p.denoised=denoised[next].as<F4>();
+        if ((flags&8) && !useDlss) p.denoised=denoised[next].as<F4>();
         p.history=histories[next].as<F4>(); p.prevHistory=histories[prev].as<F4>();
+        p.lighting=lighting.as<F4>(); p.reflectance=reflectance.as<F4>();
+        p.lightingHistory=lightingHistories[next].as<F4>(); p.prevLightingHistory=lightingHistories[prev].as<F4>();
+        p.resolved=resolved.as<F4>();
         p.output=reinterpret_cast<unsigned*>(out);
+        compositeDepth.reserve(gpu,size_t(w)*h*sizeof(float));
+        p.compositeDepth=compositeDepth.as<float>();
+        if (depthPlane) p.outputDepth=reinterpret_cast<float*>(out+outputBytes);
         upload(launchParams,&p,sizeof(p));
-        // The environment is rebaked every frame (8K texels): it always matches the
-        // current sun, weather and HDRI, and its sampling CDF follows on the same stream.
-        launch(EnvBake,ENV_W,ENV_H);
-        launch(EnvRows,ENV_H,1);
-        launch(EnvMarginal,1,1);
+        profile.mark(gpu.stream,"start");
+        // The environment (8K texels) and its sampling CDF are rebaked only when the sun,
+        // moon, weather, sky colour or HDRI changed.
+        // The table only steers sampling (radiance is evaluated exactly), so small sun motion keeps it.
+        const auto q=[](float v,float step) { return std::round(v/step)*step; };
+        const std::array<float,12> key{q(camera[14],.004f),q(camera[15],.004f),q(camera[16],.004f),q(camera[17],.01f),
+                                       q(camera[20],.01f),q(camera[21],.01f),q(camera[22],.01f),q(camera[24],.01f),
+                                       q(camera[25],.01f),camera[29],camera[30],float(hdriWidth)};
+        if (!envBaked || key!=envKey) {
+            launch(EnvBake,ENV_W,ENV_H);
+            launch(EnvRows,ENV_H,1);
+            launch(EnvMarginal,1,1);
+            envKey=key; envBaked=true;
+        }
+        profile.mark(gpu.stream,"env");
         if (lightGridDirty) {
             launch(LightGrid,LIGHT_GRID,LIGHT_GRID*LIGHT_GRID);
             lightGridDirty=false;
         }
         if (usePhotons) launch(Photons,grid,grid);
+        profile.mark(gpu.stream,"lights+photons");
         launch(Camera,w,h);
-        launch(Resolve,w,h);
-        if (flags&8) {
-            denoise(histories[next],next,historyValid);
+        profile.mark(gpu.stream,"camera");
+        if (useNrc && nrcInfer) {
+            // Paths that ended into the cache get its prediction added before resolve / DLSS.
+            // With DLSS the prediction goes only into its colour surface; the classic buffers are idle.
+            CUdeviceptr P=nrcParams.get(), Q=nrcQueries.get(), QC=nrcQueryCount.get(), S=useDlss ? 0 : sample.get();
+            unsigned long long color=useDlss ? dlss.color.surf : 0;
+            int width=w;
+            const float e=camera[27]>0 ? camera[27] : (exposureCache[0]>0 ? exposureCache[0] : .83f);
+            float limit=64.f/e;
+            void* args[]={&P,&Q,&QC,&S,&color,&width,&limit};
+            const unsigned queries=std::min<unsigned>(unsigned(w)*unsigned(h),NRC_QUERY_CAPACITY);
+            CU(cuLaunchKernel(nrcInfer,(queries+127)/128,1,1,128,1,1,0,gpu.stream,args,nullptr));
+            profile.mark(gpu.stream,"nrc-infer");
+        }
+        if (useNrc) {
+            // Train on this frame's records, then one Adam step (bias-corrected).
+            CUdeviceptr P=nrcParams.get(), G=nrcGrads.get(), M=nrcMoment.get(), Vv=nrcVariance.get();
+            CUdeviceptr R=nrcRecords.get(), C=nrcCount.get(), Vd=nrcValid.get();
+            void* train[]={&P,&G,&R,&C,&Vd};
+            CU(cuLaunchKernel(nrcTrain,NRC_CAPACITY/128,1,1,128,1,1,0,gpu.stream,train,nullptr));
+            ++nrcSteps;
+            float rate=.005f, bias1=1-std::pow(.9f,float(nrcSteps)), bias2=1-std::pow(.99f,float(nrcSteps));
+            void* adam[]={&P,&G,&M,&Vv,&rate,&bias1,&bias2};
+            CU(cuLaunchKernel(nrcAdam,(NRC_PARAMS+255)/256,1,1,256,1,1,0,gpu.stream,adam,nullptr));
+            profile.mark(gpu.stream,"nrc-train");
+        }
+        if (!useDlss) { launch(Resolve,w,h); linearFrame=rendered; }   // DLSS meters exposure in Display
+        profile.mark(gpu.stream,"resolve");
+        if (useDlss) {
+            NgxbInputs in{};
+            in.color=dlss.color.tex; in.output=dlss.output.surf; in.depth=dlss.depth.tex; in.motion=dlss.motion.tex;
+            in.diffuseAlbedo=dlss.diffuse.tex; in.specularAlbedo=dlss.specular.tex;
+            in.normals=dlss.normals.tex; in.roughness=dlss.normals.tex;
+            // NGX wants the projection jitter: rays start at pixel + j, so the image content moves by
+            // -(j - 0.5) relative to the pixel grid (NVIDIA's CUDA RR sample converts it the same way).
+            // (Measured: static-image frame-to-frame change 0.70 vs 11.5 with the opposite sign.)
+            in.jitterX=.5f-p.jitter[0]; in.jitterY=.5f-p.jitter[1];
+            // Real time between frames (not the CUDA time of an earlier frame).
+            const auto now=std::chrono::steady_clock::now();
+            const float delta=lastFrameClock.time_since_epoch().count()
+                ? std::chrono::duration<float,std::milli>(now-lastFrameClock).count() : 16.f;
+            lastFrameClock=now;
+            in.frameMs=std::clamp(delta,1.f,200.f); in.preExposure=1;
+            in.reset=(dlss.reset || !historyValid) ? 1 : 0;
+            in.renderWidth=unsigned(w); in.renderHeight=unsigned(h);
+            cameraMatrices(camera,in.worldToView,in.viewToClip);
+            const bool evaluated=dlss.evaluate(&in)!=0;
+            dlss.reset=false;
+            profile.mark(gpu.stream,"dlss-eval");
+            if (evaluated) launch(Display,dlss.outW,dlss.outH);
+            else {
+                // This frame has no defined DLSS output: show the vanilla frame (alpha 0), then the
+                // next frames use the OptiX denoiser.
+                dlss.status=dlss.message();
+                dlss.active=false;
+                std::fprintf(stderr,"[SpectralGI] %s; falling back to the OptiX denoiser\n",dlss.status.c_str());
+                CU(cuMemsetD8Async(out,0,outputBytes,gpu.stream));
+            }
+            profile.mark(gpu.stream,"display");
+        } else if (flags&8) {
+            denoise(resolved,next,historyValid);
             launch(Display,w,h);
+            profile.mark(gpu.stream,"optix-denoise+display");
         }
         launch(Exposure,1,1);
-        CU(cuMemcpyDtoHAsync(exposureHost,exposureState.get(),sizeof(float)*3,gpu.stream));
+        collectReadbacks();
+        Readback& slot=exposureSlots[rendered&1];
+        if (!slot.pending) {
+            CU(cuMemcpyDtoHAsync(slot.host,exposureState.get(),sizeof(float)*3,gpu.stream));
+            CU(cuEventRecord(slot.done,gpu.stream));
+            slot.frame=rendered; slot.pending=true;
+        }
+        profile.mark(gpu.stream,"exposure");
+        profile.finish();
         historyValid=true;
     } else {
         CU(cuMemsetD8Async(out,0,outputBytes,gpu.stream));
-        if (!pbo) CU(cuMemsetD8Async(histories[rendered&1].get(),0,size_t(w)*h*sizeof(F4),gpu.stream));
+        if (!pbo && resolved.size()>=size_t(w)*h*sizeof(F4)) { CU(cuMemsetD8Async(resolved.get(),0,size_t(w)*h*sizeof(F4),gpu.stream)); linearFrame=rendered; }
         historyValid=false;
     }
     mapping.unmap();
@@ -919,19 +1352,29 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
     lastFlags=flags; lastBounces=bounces; lastGrid=grid;
     previous=camera;
     lastStandalone=!pbo;
+    outputWidth=useDlss ? dlss.outW : w; outputHeight=useDlss ? dlss.outH : h;
     return lastMs;
 }
 void Renderer::readback(void* out,size_t capacity) {
     require(lastStandalone,"readback requires a completed render with glPbo=0");
-    const size_t bytes=size_t(width)*height*4;
+    const size_t bytes=size_t(outputWidth)*outputHeight*4;
     require(capacity>=bytes,"readback buffer is too small");
     CU(cuMemcpyDtoH(out,standalone.get(),bytes));
 }
+void Renderer::collectReadbacks() {
+    for (Readback& slot : exposureSlots) {
+        if (!slot.pending || cuEventQuery(slot.done)!=CUDA_SUCCESS) continue;
+        if (slot.frame>=exposureCacheFrame) { std::memcpy(exposureCache,slot.host,sizeof(exposureCache)); exposureCacheFrame=slot.frame; }
+        slot.pending=false;
+    }
+}
 void Renderer::readLinear(void* out,size_t capacity) {
     require(lastStandalone,"readLinear requires a completed render with glPbo=0");
+    // DLSS frames are reconstructed inside NGX: there is no linear image of the current frame.
+    require(rendered>0 && linearFrame==rendered-1,"readLinear: the last frame produced no linear image (DLSS path)");
     const size_t bytes=size_t(width)*height*sizeof(F4);
     require(capacity>=bytes,"linear readback buffer is too small");
-    CU(cuMemcpyDtoH(out,histories[(rendered-1)&1].get(),bytes));
+    CU(cuMemcpyDtoH(out,resolved.get(),bytes));
 }
 void Renderer::releasePbo(GLuint pbo) {
     const auto it=pbos.find(pbo);
@@ -1112,6 +1555,11 @@ JNIEXPORT jfloat JNICALL Java_dev_spectralgi_NativeBridge_historyLength(JNIEnv* 
     withRenderer(env,[&](Renderer& r) { value=r.historyLength(); });
     return value;
 }
+JNIEXPORT jint JNICALL Java_dev_spectralgi_NativeBridge_lightCount(JNIEnv* env,jclass) {
+    int value=0;
+    withRenderer(env,[&](Renderer& r) { value=r.lightCount(); });
+    return value;
+}
 JNIEXPORT jfloat JNICALL Java_dev_spectralgi_NativeBridge_exposure(JNIEnv* env,jclass) {
     float value=0;
     withRenderer(env,[&](Renderer& r) { value=r.exposure(); });
@@ -1128,6 +1576,36 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_readLinear(JNIEnv* env,j
         void* data=direct(env,buffer,1);
         r.readLinear(data,static_cast<size_t>(env->GetDirectBufferCapacity(buffer)));
     });
+}
+JNIEXPORT jintArray JNICALL Java_dev_spectralgi_NativeBridge_dlss(JNIEnv* env,jclass,jint outW,jint outH,jint quality) {
+    jintArray result=nullptr;
+    withRenderer(env,[&](Renderer& r) {
+        int sizes[6]{};
+        if (!r.configureDlss(outW,outH,quality,sizes)) return;
+        result=env->NewIntArray(6);
+        jint values[6];
+        for (int i=0;i<6;++i) values[i]=sizes[i];
+        if (result) env->SetIntArrayRegion(result,0,6,values);
+    });
+    return result;
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_nrcModule(JNIEnv* env,jclass,jbyteArray code) {
+    withRenderer(env,[&](Renderer& r) {
+        require(code!=nullptr,"NRC PTX is null");
+        jsize n=env->GetArrayLength(code);
+        std::string ptx(n,'\0');
+        env->GetByteArrayRegion(code,0,n,reinterpret_cast<jbyte*>(ptx.data()));
+        if (!env->ExceptionCheck()) r.loadNrc(ptx.c_str());
+    });
+}
+JNIEXPORT jboolean JNICALL Java_dev_spectralgi_NativeBridge_dlssActive(JNIEnv*,jclass) {
+    return active && active->dlssActive() ? JNI_TRUE : JNI_FALSE;
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_origin(JNIEnv* env,jclass,jdouble x,jdouble z) {
+    withRenderer(env,[&](Renderer& r) { r.setOrigin(x,z); });
+}
+JNIEXPORT jstring JNICALL Java_dev_spectralgi_NativeBridge_dlssStatus(JNIEnv* env,jclass) {
+    return env->NewStringUTF(active ? active->dlssStatus().c_str() : "renderer not initialized");
 }
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_releasePbo(JNIEnv* env,jclass,jint pbo) {
     withRenderer(env,[&](Renderer& r) { r.releasePbo(GLuint(pbo)); });
