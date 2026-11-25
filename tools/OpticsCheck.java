@@ -438,7 +438,35 @@ public final class OpticsCheck {
             System.out.printf("Lamp outside the light table, GI off: far / near %.4f (lamps in table %d / %d)%n",seenFar/seenNear,farLamps,nearLamps);
             check(farLamps==0 && nearLamps==1,"Test setup: the lamp must be outside the table only from far away");
             check(Math.abs(seenFar/seenNear-1)<.05,"Every light needs a sampling strategy at the last vertex");
-            System.out.println("PASS: production OptiX path, photon energy, water caustics, prism dispersion, total internal reflection, MIS, last-bounce weights, slab and water connections, haze, motion sharpness, lamp occlusion, environment rotation, reference restart, band consistency, triangle emitters, far coordinates, underwater sun, shadow haze, terminal coverage.");
+            // Camera under water looking up at a lamp through the flat surface: the real-time path splits
+            // the surface deterministically (plus one scatter-only start) and absorbs analytically; it must
+            // agree with the reference path, which tosses a coin at the surface.
+            NativeBridge.reset();
+            q=buffer(300);
+            sheet(q,-40,40,0,0,-40,40,0,true);
+            sheet(q,-40,40,4,4,-40,40,3,true);
+            sheet(q,-1.5f,1.5f,7,7,-1.5f,1.5f,5|(24<<8),false);
+            q.flip(); NativeBridge.section(0,0,0,q,3);
+            float[] splitUpCam=camera(.2f,2.5f,.6f,true,-1);
+            splitUpCam[4]=1; splitUpCam[17]=0;
+            double splitUp=total(snapshots(splitUpCam,1,12,24),reference(splitUpCam,1,12,1500),1);
+            System.out.printf("Lamp seen from under water, real time / reference: %.4f%n",splitUp);
+            check(Math.abs(splitUp-1)<.04,"The split water surface must match the stochastic interface");
+            // Camera above a parallel glass slab looking at the floor below it: the closed-form slab of the
+            // real-time path against the reference path, which refracts or reflects at every face.
+            NativeBridge.reset();
+            q=buffer(400);
+            sheet(q,-40,40,0,0,-40,40,0,true);
+            sheet(q,-40,40,2,2,-40,40,1,true);
+            sheet(q,-40,40,1.5f,1.5f,-40,40,1,false);
+            sheet(q,-1.5f,1.5f,4,4,-1.5f,1.5f,5|(24<<8),false);
+            q.flip(); NativeBridge.section(0,0,0,q,4);
+            float[] slabCam=camera(.6f,3,.6f,false,-1);
+            slabCam[17]=0;
+            double slabView=total(snapshots(slabCam,1,12,24),reference(slabCam,1,12,3000),1);
+            System.out.printf("Floor seen through a glass slab, real time / reference: %.4f%n",slabView);
+            check(Math.abs(slabView-1)<.05,"The closed-form slab must match the stochastic interfaces");
+            System.out.println("PASS: production OptiX path, photon energy, water caustics, prism dispersion, total internal reflection, MIS, last-bounce weights, slab and water connections, haze, motion sharpness, lamp occlusion, environment rotation, reference restart, band consistency, triangle emitters, far coordinates, underwater sun, shadow haze, terminal coverage, first-interface split.");
         } finally { NativeBridge.close(); }
     }
 }
