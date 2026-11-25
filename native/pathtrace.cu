@@ -675,7 +675,7 @@ struct GuideSurface { V point,normal,albedo,f0; float alpha,distance; bool valid
 // full path continues only to produce training targets).
 SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int maxScatter,
           V* guideAlbedo,bool skyNee,Demod* demod,int nrc,GuideSurface* surface=nullptr,unsigned pixel=0,
-          bool sunDisc=true) {
+          bool sunDisc=true,bool scatterOnly=false) {
     float travelled=0.f;
     unsigned records[4];
     int recorded=0;
@@ -714,11 +714,19 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
             s=unpack(h,o,dir);
             front=dot3(dir,s.ng)<0.f;
             if(dielectric(s.material) && kind(s.material)!=3 && !front && !incident) incident=s.material;
+            // Denoiser guide: the first opaque surface along the camera path, recorded before any
+            // random decision of this segment (medium scattering, coverage) so it is the same every frame.
+            if(surface && !scatterCount && !surface->valid && (!transmissive(s.material) || s.coverage>=.5f)) {
+                Bsdf gb=makeBsdf(s,-dir);
+                *surface={s.point,gb.ns,gb.diffuse,s.f0,s.alpha,travelled,true};
+            }
         }
-        // Free flight. Distance sampling picks one colour channel in proportion to the
-        // current throughput, and the pdf is the matching mixture over channels (spectral
-        // tracking): unbiased, and per-channel weights stay bounded when absorption differs
-        // strongly by colour (a uniform pick lets the blue weight grow 3x per water segment).
+        // Free flight. Only SCATTERING collisions are sampled (density sigmaS exp(-sigmaS t));
+        // absorption is applied analytically along the segment. Sampling the full extinction
+        // instead turned every absorbed photon into a "collision": through 4 blocks of water 40%
+        // of the camera rays ended as dim scattered paths and the rest carried the compensation,
+        // which is per-pixel noise on everything seen through water. The colour channel is picked
+        // in proportion to the current throughput and the pdf is the matching mixture: unbiased.
         V sigmaS,sigmaT; float g;
         Scatter vertex;
         bool inMedium=false, scatters=scatteringMedium(incident,sigmaS,sigmaT,g);
@@ -730,18 +738,23 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
             pick=mass>0.f?pick*(1.f/mass):gray(1.f/3.f);
             float u=random01(seed);
             int c=u<pick.x?0:u<pick.x+pick.y?1:2;
-            float tau=-logf(1.f-random01(seed))/fmaxf(component(sigmaT,c),1e-7f);
+            float tau=-logf(1.f-random01(seed))/fmaxf(component(sigmaS,c),1e-7f);
             if(tau<tmax) {
                 V T=vec(expf(-sigmaT.x*tau),expf(-sigmaT.y*tau),expf(-sigmaT.z*tau));
-                throughput=throughput*sigmaS*T*(1.f/fmaxf(dot3(pick,sigmaT*T),1e-30f));
+                V S=vec(expf(-sigmaS.x*tau),expf(-sigmaS.y*tau),expf(-sigmaS.z*tau));
+                throughput=throughput*sigmaS*T*(1.f/fmaxf(dot3(pick,sigmaS*S),1e-30f));
                 p=o+dir*tau;
                 vertex.medium=true; vertex.g=g; vertex.wo=-dir;
                 inMedium=true;
             } else {
                 V T=vec(expf(-sigmaT.x*tmax),expf(-sigmaT.y*tmax),expf(-sigmaT.z*tmax));
-                throughput=throughput*T*(1.f/fmaxf(dot3(pick,T),1e-30f));
+                V S=vec(expf(-sigmaS.x*tmax),expf(-sigmaS.y*tmax),expf(-sigmaS.z*tmax));
+                throughput=throughput*T*(1.f/fmaxf(dot3(pick,S),1e-30f));
             }
         } else if(hit) throughput=throughput*beer(incident,h.t);
+        // In-scattering companion of a split first interface: only paths that scatter in the
+        // camera's medium before the first surface belong to this start.
+        if(scatterOnly && !scatterCount && !inMedium) break;
         if(!inMedium) {
             if(!hit) {
                 V L;
@@ -809,8 +822,6 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
             vertex.wo=-dir;
             vertex.bsdf=makeBsdf(s,vertex.wo);
             if(guideAlbedo && !scatterCount) *guideAlbedo=vec(sat(s.albedo.x+s.f0.x),sat(s.albedo.y+s.f0.y),sat(s.albedo.z+s.f0.z));
-            if(surface && !scatterCount && !surface->valid)
-                *surface={s.point,vertex.bsdf.ns,vertex.bsdf.diffuse,s.f0,s.alpha,travelled,true};
         }
         // The terminal segment ends at the next scattering event (its emission is already counted).
         if(last) break;
@@ -1048,7 +1059,7 @@ SG void writeDlss(uint3 id,int at,float jx,float jy,V world,bool direction,V col
     surf2Dwrite(make_float2(ok?px-(id.x+jx):0.f,ok?py-(id.y+jy):0.f),params.dlssSurface[5],x*8,y);
 }
 // Camera path starts after the primary hit. All of them run through one walk() site.
-struct Start { V origin,dir,weight; Media media; int band; bool guide,skyNee,traced,demod,noSun; };
+struct Start { V origin,dir,weight; Media media; int band; bool guide,skyNee,traced,demod,noSun,scatterOnly; };
 extern "C" __global__ void __raygen__camera() {
     uint3 id=optixGetLaunchIndex();
     int at=id.y*params.width+id.x;
@@ -1086,11 +1097,15 @@ extern "C" __global__ void __raygen__camera() {
     int maxScatter=reference?(1<<20):max(1,min(12,params.bounces));
     Start starts[4];
     int count=0;
-    // The deterministic interface split needs a clear first segment and a pure dielectric
-    // hit; scattering camera media and glass frame texels take the stochastic path.
+    // The deterministic interface split needs a pure dielectric hit; glass frame texels take the
+    // stochastic path. A scattering camera medium (under water, haze) is split too: both branches
+    // start at the interface and carry the transmittance of the first segment, and one more start
+    // (scatterOnly) follows the camera ray only if it scatters before the interface. A coin flip
+    // between reflection and refraction here made the whole view through the surface noise.
     // Reference mode takes the stochastic interface instead: its band is fixed at this first
     // dielectric event and kept for the whole path (no green-only first refraction).
-    bool glassy=hitSomething && dielectric(first.material) && first.coverage<=0.f && !cameraScatters && !reference;
+    bool glassy=hitSomething && dielectric(first.material) && first.coverage<=0.f && !reference;
+    float virtualScale=1.f, slabDepth=0.f;
     Boundary b{};
     Demod demod{gray(0.f),gray(0.f),false,false};
     GuideSurface behind{};
@@ -1099,17 +1114,54 @@ extern "C" __global__ void __raygen__camera() {
         bool front=dot3(dir,first.ng)<0.f;
         b=boundary(medium,first.material,front);
         Interface green=interfaceAt(dir,first.ng,first.point,first.material,b,1,params.camera[C_TIME]);
+        const V through=cameraScatters?mediumTransmittance(medium.current,h.t):beer(b.from,h.t);
+        // Denoiser guides follow the stronger branch: the mirror image above 50% reflectance (grazing
+        // views, total internal reflection), otherwise what is seen through the interface. Through a
+        // single water surface the image of a point at distance d behind it appears at about d*ni/nt.
+        const bool mirror=green.fresnel>.5f;
+        if(kind(first.material)==3 && !mirror) virtualScale=green.eta;
         // Split bands only where glass acts as a prism. A parallel slab (panes, walls of
         // glass blocks) re-collimates every band, and water's dn ~ .006 is invisible.
         bool split=(params.flags&DISPERSION) && kind(first.material)!=3 && green.fresnel<1.f;
-        if(split) {
+        // Parallel slab (pane, wall of glass blocks, ice sheet) entered from the camera's medium: the
+        // exit face is probed once and the whole slab is resolved in closed form, internal reflections
+        // and absorption included: T = (1-F1)(1-F2)a / (1 - F1 F2 a^2), R = F1 + (1-F1)^2 F2 a^2 / (1 - F1 F2 a^2)
+        // with a = exp(-sigma * path inside). The transmitted walk starts behind the slab. Before, the
+        // refracted walk tossed a coin at the exit face: in the ~5% of frames that chose the internal
+        // reflection a pixel showed a different surface, radiance and denoiser guides alike, which is
+        // the speckle seen through glass. Only the lateral offset of the weak repeated images is dropped.
+        bool slab=false;
+        V slabR=gray(0.f),slabT=gray(0.f),slabOrigin=gray(0.f),slabDir=gray(0.f);
+        Media slabMedia{};
+        if(kind(first.material)!=3 && green.fresnel<1.f && (front || split)) {
             V inside=offsetPoint(first.point,first.ng,green.refracted);
             Hit exit=trace(inside,green.refracted,8.f);
-            if(exit.t>0.f && fabsf(dot3(unpack(exit,inside,green.refracted).ng,first.ng))>.9999f) split=false;
+            if(exit.t>0.f) {
+                Surface back=unpack(exit,inside,green.refracted);
+                if(fabsf(dot3(back.ng,first.ng))>.9999f) {
+                    split=false;
+                    Boundary bo=boundary(b.next,back.material,dot3(green.refracted,back.ng)<0.f);
+                    if(front && dielectric(back.material) && back.coverage<=0.f &&
+                       bo.to==medium.current && bo.next.current==medium.current && !bo.next.outer) {
+                        Interface out=interfaceAt(green.refracted,back.ng,back.point,back.material,bo,1,params.camera[C_TIME]);
+                        if(out.fresnel<1.f) {
+                            V a=beer(b.next.current,exit.t);
+                            float f1=green.fresnel,f2=out.fresnel, scale=green.eta*green.eta*out.eta*out.eta;
+                            V d=gray(1.f)-a*a*(f1*f2);
+                            slabT=vec(a.x/d.x,a.y/d.y,a.z/d.z)*((1.f-f1)*(1.f-f2)*scale);
+                            slabR=gray(f1)+vec(a.x*a.x/d.x,a.y*a.y/d.y,a.z*a.z/d.z)*((1.f-f1)*(1.f-f1)*f2);
+                            slabOrigin=offsetPoint(back.point,back.ng,out.refracted);
+                            slabDir=out.refracted; slabMedia=bo.next;
+                            slabDepth=exit.t;
+                            slab=true;
+                        }
+                    }
+                }
+            }
         }
         // Deterministically split this first interface. Tiny Fresnel probabilities
         // no longer produce rare, very bright reflections while the camera moves.
-        V fresnel=gray(green.fresnel);
+        V fresnel=slab?slabR:gray(green.fresnel);
         Interface bands[3];
         bands[1]=green;
         if(split) for(int k=0;k<3;k+=2) {
@@ -1132,20 +1184,22 @@ extern "C" __global__ void __raygen__camera() {
                 if(keep>0.f && random01(seed)<keep) {
                     bool crossed;
                     V T=shadowRay(offsetPoint(first.point,first.ng,l),l,FAR_RAY,0.f,medium,gray(0.f),crossed,seed);
-                    result=result+spec*k.E*T*(1.f/keep);
+                    result=result+spec*k.E*T*through*(1.f/keep);
                 }
             }
         }
-        starts[count++]={offsetPoint(first.point,first.ng,green.reflected),green.reflected,fresnel,
-                         {b.from,medium.outer},reference?-1:1,green.fresnel>.999f,true,false,false,glitter};
+        starts[count++]={offsetPoint(first.point,first.ng,green.reflected),green.reflected,fresnel*through,
+                         {b.from,medium.outer},reference?-1:1,mirror,true,false,false,glitter};
         // A prism refracts each band differently: one band per frame, chosen at random (weight 3 on
         // its channel), keeps two walks per glass pixel instead of four; frames and the denoiser
         // average the colour noise.
         int k=split?min(2,int(random01(seed)*3.f)):1;
-        if(bands[k].fresnel<1.f)
+        if(slab) starts[count++]={slabOrigin,slabDir,slabT*through,slabMedia,reference?-1:1,!mirror,true,false,false};
+        else if(bands[k].fresnel<1.f)
             starts[count++]={offsetPoint(first.point,first.ng,bands[k].refracted),bands[k].refracted,
-                             (split?vec(k==0?3.f:0.f,k==1?3.f:0.f,k==2?3.f:0.f):gray(1.f))*((1.f-bands[k].fresnel)*bands[k].eta*bands[k].eta),
-                             b.next,split?k:(reference?-1:1),true,true,false,false};
+                             (split?vec(k==0?3.f:0.f,k==1?3.f:0.f,k==2?3.f:0.f):gray(1.f))*through*((1.f-bands[k].fresnel)*bands[k].eta*bands[k].eta),
+                             b.next,split?k:(reference?-1:1),!mirror,true,false,false};
+        if(cameraScatters) starts[count++]={eye,dir,gray(1.f),medium,-1,false,true,true,false,false,true};
     }
     // Neural radiance cache: ~1/24 of the pixels trace full training paths each frame (a different
     // subset every frame); the rest stop at their second vertex once the cache is warm.
@@ -1160,9 +1214,8 @@ extern "C" __global__ void __raygen__camera() {
         result=result+s.weight*walk(s.origin,s.dir,h,s.traced,s.media,s.band,seed,maxScatter,
                                     s.guide && params.albedo?&guideAlbedo:nullptr,s.skyNee,s.demod?&demod:nullptr,
                                     s.demod?(nrc==1?(nrcWarm?3:1):nrc):(nrc==1?1:0),s.guide && s.skyNee && params.dlssOn?&behind:nullptr,unsigned(at),
-                                    !s.noSun);
+                                    !s.noSun,s.scatterOnly);
     }
-    if(glassy) result=result*beer(b.from,h.t);
     float coverage=1.f, distance=0.f, guideClass=1.f, gloss=1.f;
     V normal=-dir, point=dir;
     if(hitSomething) {
@@ -1207,15 +1260,16 @@ extern "C" __global__ void __raygen__camera() {
         bool glass=hitSomething && dielectric(first.material) && first.coverage<.5f;
         V gNormal=normal, gPoint=point, diffuse=gray(0.f), f0=gray(0.f);
         float rough=1.f, distance=hitSomething?h.t:0.f;
-        // Through moving water the refracted view changes every frame in ways motion vectors cannot
-        // describe; the surface itself (glossy, tinted) is the stable thing to reconstruct there.
-        if(glass && behind.valid && kind(first.material)!=3) {
+        // Water is included: describing its surface as a rough mirror (roughness 0.5, no albedo) told
+        // the reconstruction that everything seen through it is blurry lighting, and it blurred it.
+        if(glass && behind.valid) {
             gNormal=dot3(behind.normal,dir)<0.f?behind.normal:-behind.normal;
             diffuse=behind.albedo; f0=behind.f0; rough=sqrtf(behind.alpha);
-            distance=h.t+behind.distance;
+            distance=h.t+slabDepth+behind.distance*virtualScale;
             gPoint=eye+dir*distance;
         } else if(glass) {
-            f0=gray(kind(first.material)==3?.02f:.04f); rough=sqrtf(first.alpha);
+            // Nothing opaque behind it (sky, deep water): a smooth dielectric mirror.
+            f0=gray(kind(first.material)==3?.02f:.04f); rough=kind(first.material)==3?.05f:.02f;
         } else if(hitSomething) {
             // Ray Reconstruction wants the normal the BRDF was shaded with (normal maps included).
             Bsdf m=makeBsdf(first,-dir);

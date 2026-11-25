@@ -92,3 +92,6 @@ JDK: `C:\Program Files\Java\jdk-25.0.5.0.3`. Scripts need `powershell -NoProfile
 - Per-pixel ratios are meaningless for noisy estimators; OpticsCheck compares ROI totals.
 - OpticsCheck: variable names in main() must be unique (javac source-launch mode rejects redeclaration).
 - Keep a single optixTrace call site per loop (walk, shadowRay): extra call sites cost 7-27% in measurements.
+- Free flight in a medium samples scattering collisions only (absorption analytic); sampling the full extinction made everything seen through water noisy.
+- DLSS guides through water and glass describe the surface seen behind them (or the mirror image above 50% Fresnel); a "rough mirror" guide for the water surface blurs the refracted view.
+- First hit on a parallel glass slab is resolved in closed form (no coin flip at the exit face); the under-water camera splits the surface deterministically plus one scatter-only start.
