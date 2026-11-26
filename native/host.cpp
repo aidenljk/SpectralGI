@@ -28,11 +28,32 @@
 #include <utility>
 #include <vector>
 
+static int optixUsers=0;
+static std::string offlinePtxCode;     // offline.ptx (offline programs, separate module)
+namespace offline {
+void fitRgbTable(std::vector<float>& table);   // offline.cpp
+struct CpuScene {
+    std::vector<std::vector<Quad>> quads; std::vector<std::array<float,3>> offsets;
+    std::vector<unsigned char> atlas; int atlasW=0, atlasH=0;
+    std::vector<unsigned> spec, normal;
+    std::vector<Emitter> emitters; std::vector<LightSlot> cells; int lightOrigin[3]{};
+    std::vector<F4> env; std::vector<float> envCdf;
+    std::vector<float> rgbTable, emitterCdf; std::vector<unsigned> emitterHash; unsigned hashMask=0;
+    float camera[32]{}; int width=0, height=0, flags=0;
+    OfflineParams settings{};
+};
+void cpuStart(CpuScene&& scene,int threads,const std::string& dir);
+void cpuStop();
+void cpuRead(float* sum,float* sumSq,float* albedo,float* normal);
+int cpuPasses();
+void cpuOverflow(unsigned* out);
+size_t vertexBytes(); size_t visibleBytes(); size_t splatListBytes();
+}
 namespace {
 using Key = std::array<int, 3>;
 constexpr unsigned photonCapacity = 1u << 20;
 constexpr std::size_t maxEmitters = 192;
-enum Program { Photons, Camera, Resolve, Display, EnvBake, EnvRows, EnvMarginal, Exposure, LightGrid, Miss, Hit, ProgramCount };
+enum Program { Photons, Camera, Resolve, Display, EnvBake, EnvRows, EnvMarginal, Exposure, LightGrid, Walk, Finish, Miss, Hit, ProgramCount };
 using CameraBlock = std::array<float, CAMERA_FLOATS>;
 
 void checkCuda(CUresult result, const char* operation) {
@@ -208,6 +229,7 @@ struct Section {
     std::vector<LocalEmitter> lights;
     unsigned instance{};             // OptixInstance::instanceId of the current IAS
     uint64_t hash{};                 // FNV-1a of the quad data (detects real edits)
+    std::vector<Quad> host;          // offline instance only: host copy for the CPU workers (Embree)
 };
 struct Position { float x, y, z; };
 struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) SbtHeader { char bytes[OPTIX_SBT_RECORD_HEADER_SIZE]; };
@@ -367,7 +389,8 @@ public:
     void setHdri(int w, int h, const float* rgb);
     void setPbr(int w, int h, const unsigned char* spec, const unsigned char* normal);
     float exposure() { collectReadbacks(); return exposureCache[0]; }
-    float historyLength() { collectReadbacks(); return exposureCache[2]; }
+    // DLSS keeps its own history (the classic resolve does not run): -1 = not applicable.
+    float historyLength() { collectReadbacks(); return lastDlss ? -1.f : exposureCache[2]; }
     int lightCount() const { return emitterCount; }
     void readback(void* out, size_t capacity);
     void readLinear(void* out, size_t capacity);
@@ -381,6 +404,30 @@ public:
     bool dlssActive() const { return dlss.active; }
     // Neural radiance cache training kernels (nrc.ptx, plain CUDA).
     void loadNrc(const char* ptx);
+    // ---- offline renderer (a second instance holds the snapshot scene; integrators in offline.cuh)
+    bool allEmitters{};                     // light table over every emitter, global power CDF, hash
+    std::vector<Emitter> emitterHost;
+    void initializeOffline();
+    void prepareOffline(int w,int h,const OfflineParams& settings,const CameraBlock& camera,const CameraBlock& prev,bool reset);
+    double renderOffline(int samples,int tileX,int tileY,int tileW,int tileH);
+    void readOverflow(unsigned* out);
+    void aovPass(bool setup);
+    int offlinePasses() const { return int(offline.pass); }
+    void readOffline(float* sum,float* sumSq,float* albedo,float* normal,float* motion);
+    offline::CpuScene exportCpuScene();
+    // Cinema: OptiX temporal denoiser on float RGB frames (flow from the motion AOV, previous denoised frame).
+    void denoiseTemporal(int w,int h,const float* color,const float* albedo,const float* normal,const float* motion,
+                         const float* previous,float* output,bool first);
+    OptixDenoiser cinemaDenoiser{};
+    int cinemaW{}, cinemaH{};
+    Buffer cState, cScratch, cColor, cAlbedo, cNormal, cFlow, cPrevious, cOutput, cGuide[2];
+    size_t cGuidePixel{};
+    unsigned cFrame{};
+    void loadPost(const char* ptx) {
+        CU(cuModuleLoadDataEx(&postModule,ptx,0,nullptr,nullptr));
+        CU(cuModuleGetFunction(&postDisplay,postModule,"display"));
+        CU(cuModuleGetFunction(&postExposure,postModule,"exposure"));
+    }
     ~Renderer();
 private:
     void* optixLibrary{};
@@ -391,11 +438,17 @@ private:
     std::array<OptixShaderBindingTable,Miss> tables{};
     Buffer sbtHeaders, launchParams, indices, vertices, scratch, instances, sectionTable, ias, emitterTable, atlas;
     Buffer sample, guides[2], histories[2], photons, standalone, compositeDepth;
+    // Primary pass -> walk queue -> finish pass (the walk does not carry the primary pass's state).
+    Buffer startQueue, startCounter, accum, accumDiffuse, pixelInfo;
     Buffer env, envCdf, histogram, exposureState, hdri, lightCells, specAtlas, normalAtlas;
     Buffer lighting, reflectance, lightingHistories[2], resolved;
     Dlss dlss;
     StageProfiler profile;
     CUmodule nrcModule{};
+    // Display / exposure CUDA kernels (post.ptx); the OptiX raygen versions are the fallback.
+    CUmodule postModule{};
+    CUfunction postDisplay{}, postExposure{};
+    void runDisplay(const Params& p,int outW,int outH,bool dlssPath);
     CUfunction nrcTrain{}, nrcAdam{}, nrcInfer{};
     Buffer nrcParams, nrcGrads, nrcMoment, nrcVariance, nrcRecords, nrcCount, nrcQueries, nrcQueryCount, nrcValid;
     int nrcSteps{};
@@ -437,6 +490,24 @@ private:
     Key nearLightCell{};
     CameraBlock previous{};          // Camera relative to the floating origin (as sent by Java).
     double originX{}, originZ{};     // Floating origin (blocks): device coordinates are world - origin.
+    OptixPipeline offlinePipeline{};
+    // Offline module (offline.ptx): path tracing and the GPU bidirectional integrators.
+    static constexpr int OfflinePrograms=12;
+    enum OfflineProgram { OPath, OBdpt, OAccumulate, OVcmLight, OVcmCamera, OSppmCamera, OSppmGrid, OSppmPhoton, OSppmUpdate,
+                          OMltBootstrap, OMltChain, OMltPublish };
+    OptixModule offlineModule{};
+    OptixProgramGroup offlineGroups[OfflinePrograms+2]{};
+    OptixShaderBindingTable offlineTables[OfflinePrograms]{};
+    Buffer offlineRecord, offlineBlock, rgbTable, emitterCdf, emitterHash, oSum, oSumSq, oAlbedo, oNormal, oMotion;
+    Buffer bScratch, bOverflow, bImage, bVertices, bCount, bPathHead, bPathNext, bGridHead, bGridNext, bVisible, bDirect, bTau, bPhi, bStats, bRmax,
+           bMltF, bMltX, bMltMod, bMltBackup, bMltBackupMod, bMltCur, bMltFc, bMltIter, bMltLast, bMltRng, bMltSeed;
+    int bidirIterations{}; bool mltReady{}; double mltTotal{}, mltBootSum{}; int mltBootCount{};
+    Buffer bMltLarge;
+    void launchOffline(OfflineProgram program,unsigned w,unsigned h);
+    void bidirIteration();
+    OfflineParams offline{};
+    int offlineW{}, offlineH{};
+    CameraBlock offlineCamera{};
     OptixTraversableHandle scene{};
     Transfer transfer(size_t bytes) {
         Staging& s = uploads[uploadCursor++ % uploads.size()];
@@ -464,7 +535,8 @@ private:
 
 static void optixLog(unsigned level, const char* tag, const char* message, void*) {
     // Warnings/errors reach the normal launcher log, including driver-side failures.
-    if (level <= 2) std::fprintf(stderr, "[SpectralGI/OptiX %s] %s\n", tag, message);
+    static const unsigned verbose = []{ char v[8]{}; return GetEnvironmentVariableA("SPECTRALGI_OPTIX_LOG",v,sizeof(v))>0 ? unsigned(std::atoi(v)) : 2u; }();
+    if (level <= verbose) std::fprintf(stderr, "[SpectralGI/OptiX %s] %s\n", tag, message);
 }
 
 static int registerLimit() {
@@ -475,9 +547,11 @@ static int registerLimit() {
 
 void Renderer::initialize(const char* ptx, std::size_t bytes) {
     OX(optixInitWithHandle(&optixLibrary));
+    ++optixUsers;                       // the offline instance shares the process-wide OptiX entry points
     OptixDeviceContextOptions options{};
     options.logCallbackFunction = optixLog;
-    options.logCallbackLevel = 2;
+    // SPECTRALGI_OPTIX_LOG=4 prints compile statistics (registers, spills, stack) per program.
+    { char v[8]{}; options.logCallbackLevel = GetEnvironmentVariableA("SPECTRALGI_OPTIX_LOG",v,sizeof(v))>0 ? unsigned(std::atoi(v)) : 2u; }
     OX(optixDeviceContextCreate(gpu.context, &options, &optix));
     OptixModuleCompileOptions compiler{};
     compiler.maxRegisterCount = registerLimit();
@@ -493,11 +567,12 @@ void Renderer::initialize(const char* ptx, std::size_t bytes) {
     size_t logSize = sizeof(log);
     auto result = optixModuleCreate(optix, &compiler, &stages, ptx, bytes, log, &logSize, &module);
     log[sizeof(log)-1] = 0;
+    if (options.logCallbackLevel>=4 && log[0]) std::fprintf(stderr,"[SpectralGI/OptiX module] %s\n",log);
     checkOptix(result, "optixModuleCreate", log);
     std::array<OptixProgramGroupDesc, ProgramCount> desc{};
     const char* rays[] = {"__raygen__photons", "__raygen__camera", "__raygen__resolve", "__raygen__display",
                           "__raygen__envBake", "__raygen__envRows", "__raygen__envMarginal", "__raygen__exposure",
-                          "__raygen__lightGrid"};
+                          "__raygen__lightGrid", "__raygen__walk", "__raygen__finish"};
     static_assert(sizeof(rays)/sizeof(rays[0]) == Miss, "one entry point per raygen program");
     for (int i=0; i<Miss; ++i) {
         desc[i].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
@@ -569,6 +644,7 @@ void Renderer::initialize(const char* ptx, std::size_t bytes) {
 Renderer::~Renderer() {
     if (gpu.stream) cuStreamSynchronize(gpu.stream);
     if (nrcModule) cuModuleUnload(nrcModule);
+    if (postModule) cuModuleUnload(postModule);
     for (TexArray* a : {&dlss.color,&dlss.diffuse,&dlss.specular,&dlss.normals,&dlss.depth,&dlss.motion,&dlss.output}) a->destroy();
     if (dlss.ready && dlss.shutdown) dlss.shutdown();
     if (dlss.dll) FreeLibrary(dlss.dll);
@@ -578,11 +654,15 @@ Renderer::~Renderer() {
     }
     for (auto& pbo : pbos) cuGraphicsUnregisterResource(pbo.second);
     if (denoiser) optixDenoiserDestroy(denoiser);
+    if (cinemaDenoiser) optixDenoiserDestroy(cinemaDenoiser);
+    if (offlinePipeline) optixPipelineDestroy(offlinePipeline);
+    for (auto g : offlineGroups) if (g) optixProgramGroupDestroy(g);
+    if (offlineModule) optixModuleDestroy(offlineModule);
     if (pipeline) optixPipelineDestroy(pipeline);
     for (auto group : groups) if (group) optixProgramGroupDestroy(group);
     if (module) optixModuleDestroy(module);
     if (optix) optixDeviceContextDestroy(optix);
-    if (optixLibrary) optixUninitWithHandle(optixLibrary);
+    if (optixLibrary && --optixUsers==0) optixUninitWithHandle(optixLibrary);
 }
 
 void Renderer::setAtlas(int w, int h, const unsigned char* pixels) {
@@ -633,14 +713,15 @@ static Position areaVector(const Vertex& origin, const Vertex& a, const Vertex& 
     return {ay*bz-az*by, az*bx-ax*bz, ax*by-ay*bx};
 }
 
-static void gatherEmitter(Section& section, const Key& key, const Quad& q, unsigned index, unsigned& seen) {
+static void gatherEmitter(Section& section, const Key& key, const Quad& q, unsigned index, unsigned& seen, bool everyFace) {
     const auto a = areaVector(q.v[0], q.v[1], q.v[2]);
     const auto b = areaVector(q.v[0], q.v[2], q.v[3]);
     const float nx=a.x+b.x, ny=a.y+b.y, nz=a.z+b.z;
     const float length=std::sqrt(nx*nx + ny*ny + nz*nz);
     if (length < 1e-6f) return;
-    // Deterministic bounded reservoir for sections filled with emissive blocks.
-    const unsigned limit = 1024;
+    // Deterministic bounded reservoir for sections filled with emissive blocks (real time only: the offline instance
+    // keeps every face, otherwise lamps outside the subset could never start a light path or photon).
+    const unsigned limit = everyFace ? 0xffffffffu : 1024u;
     const unsigned n = ++seen;
     unsigned slot = n-1;
     if (n > limit) {
@@ -709,7 +790,7 @@ void Renderer::setSection(Key key, const Quad* data, unsigned count) {
             for (const auto& v : quad.v) *pos++ = {v.x,v.y,v.z};
             unsigned material = quad.material & 255u;
             if (material == 4 || (material == 5 && ((quad.material >> 16) & 1u))) flags = OPTIX_GEOMETRY_FLAG_NONE;
-            if (material == 5) gatherEmitter(next, key, quad, q, emitterFaces);
+            if (material == 5) gatherEmitter(next, key, quad, q, emitterFaces, allEmitters);
         }
         stage.to(next.quads.get(), 0, quadBytes);
         stage.to(vertices.get(), quadBytes, positionBytes);
@@ -741,6 +822,7 @@ void Renderer::setSection(Key key, const Quad* data, unsigned count) {
         }
         if (squared <= 48.0f*48.0f) recentChange = 8;
     }
+    if (allEmitters) next.host.assign(data, data + count);      // offline: the CPU workers trace the same quads
     sections.insert_or_assign(key, std::move(next));
     invalidate(key);
 }
@@ -835,7 +917,7 @@ void Renderer::selectLights(const CameraBlock& camera) {
     for (const auto& [key, section] : sections) {
         if (section.lights.empty()) continue;
         bool nearby = true;
-        for (int a=0;a<3;++a) {
+        for (int a=0;a<3 && !allEmitters;++a) {
             const double eye=camera[a]+(a==0 ? originX : a==2 ? originZ : 0.0);   // world coordinates
             nearby &= std::abs(key[a]*16.0+8.0-eye) < 64.0;
         }
@@ -843,11 +925,11 @@ void Renderer::selectLights(const CameraBlock& camera) {
         for (const auto& l : section.lights) {
             const double x=l.cx-(camera[0]+originX), y=l.cy-camera[1], z=l.cz-(camera[2]+originZ);
             float squared=x*x+y*y+z*z;
-            if (squared <= 48.0f*48.0f) found.push_back({squared,&l,section.instance});
+            if (allEmitters || squared <= 48.0f*48.0f) found.push_back({squared,&l,section.instance});
         }
     }
     // Emitters left out here are still found by BSDF sampling (MIS weight 1 there).
-    if (found.size() > maxEmitters) {
+    if (!allEmitters && found.size() > maxEmitters) {
         std::nth_element(found.begin(),found.begin()+maxEmitters,found.end(),
                          [](const Candidate& a, const Candidate& b) { return a.distance < b.distance; });
         found.resize(maxEmitters);
@@ -870,6 +952,27 @@ void Renderer::selectLights(const CameraBlock& camera) {
     for (int a=0;a<3;++a) lightOrigin[a]=int(std::floor(camera[a]/LIGHT_CELL))-LIGHT_GRID/2;
     lightGridDirty=true;
     upload(emitterTable,list.data(),list.size()*sizeof(Emitter));
+    if (allEmitters) {
+        // Global light distribution: every face with p > 0 (power CDF), and (instance, quad) -> index.
+        std::vector<float> cdf(list.size());
+        double total=0;
+        for (size_t i=0;i<list.size();++i) { total+=std::max(1e-9f,list[i].info.w); cdf[i]=float(total); }
+        for (float& c : cdf) c=float(c/std::max(total,1e-30));
+        if (!cdf.empty()) { cdf.back()=1.f; upload(emitterCdf,cdf.data(),cdf.size()*sizeof(float)); }
+        unsigned size=1; while (size<2*list.size()+2) size<<=1;
+        // slots of (instance + 1, quad, index + 1): the full instance and quad ids (a packed key aliased after 4096 instances)
+        std::vector<unsigned> table(3*size,0u);
+        for (size_t i=0;i<list.size();++i) {
+            unsigned inst, quad; std::memcpy(&inst,&list[i].ident.x,4); std::memcpy(&quad,&list[i].ident.y,4);
+            unsigned x=inst*0x9e3779b9u^quad; x^=x>>16; x*=0x7feb352dU; x^=x>>15; x*=0x846ca68bU; x^=x>>16;
+            unsigned slot=x&(size-1);
+            while (table[3*slot]) slot=(slot+1)&(size-1);
+            table[3*slot]=inst+1u; table[3*slot+1]=quad; table[3*slot+2]=unsigned(i)+1u;
+        }
+        upload(emitterHash,table.data(),table.size()*sizeof(unsigned));
+        offline.hashMask=size-1;
+        emitterHost=list;
+    }
     emitterCount=static_cast<int>(list.size());
     nearLightCell=cell;
     lightsDirty=false;
@@ -1105,8 +1208,8 @@ bool Renderer::configureDlss(int outW,int outH,int quality,int* sizes) {
     dlss.active=true; dlss.reset=true;
     dlss.outW=outW; dlss.outH=outH; dlss.quality=quality; dlss.renderW=int(optW); dlss.renderH=int(optH);
     dlss.minW=int(minW); dlss.minH=int(minH); dlss.maxW=int(maxW); dlss.maxH=int(maxH);
-    dlss.status="DLSS Ray Reconstruction "+std::to_string(minW)+"x"+std::to_string(minH)+".."+std::to_string(maxW)+"x"+
-                std::to_string(maxH)+" -> "+std::to_string(outW)+"x"+std::to_string(outH);
+    dlss.status="DLSS Ray Reconstruction "+std::to_string(optW)+"x"+std::to_string(optH)+" -> "+
+                std::to_string(outW)+"x"+std::to_string(outH);
     report();
     return true;
 }
@@ -1234,6 +1337,21 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         p.output=reinterpret_cast<unsigned*>(out);
         compositeDepth.reserve(gpu,size_t(w)*h*sizeof(float));
         p.compositeDepth=compositeDepth.as<float>();
+        // Up to 2.5 starts per pixel on average (glass/water pixels split into several).
+        const unsigned startCapacity=unsigned(size_t(w)*h*5/2);
+        startQueue.reserve(gpu,size_t(startCapacity)*sizeof(PathStart));
+        startCounter.reserve(gpu,sizeof(unsigned));
+        accum.reserve(gpu,size_t(w)*h*sizeof(F4));
+        pixelInfo.reserve(gpu,size_t(w)*h*sizeof(PixelInfo));
+        CU(cuMemsetD8Async(startCounter.get(),0,sizeof(unsigned),gpu.stream));
+        CU(cuMemsetD8Async(accum.get(),0,size_t(w)*h*sizeof(F4),gpu.stream));
+        p.starts=startQueue.as<PathStart>(); p.startCount=startCounter.as<unsigned>(); p.startCapacity=startCapacity;
+        p.accum=accum.as<F4>(); p.pixelInfo=pixelInfo.as<PixelInfo>();
+        if (!useDlss) {
+            accumDiffuse.reserve(gpu,size_t(w)*h*sizeof(F4));
+            CU(cuMemsetD8Async(accumDiffuse.get(),0,size_t(w)*h*sizeof(F4),gpu.stream));
+            p.accumDiffuse=accumDiffuse.as<F4>();
+        }
         if (depthPlane) p.outputDepth=reinterpret_cast<float*>(out+outputBytes);
         upload(launchParams,&p,sizeof(p));
         profile.mark(gpu.stream,"start");
@@ -1259,15 +1377,19 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         profile.mark(gpu.stream,"lights+photons");
         launch(Camera,w,h);
         profile.mark(gpu.stream,"camera");
+        launch(Walk,startCapacity,1);
+        profile.mark(gpu.stream,"walk");
+        launch(Finish,w,h);
+        profile.mark(gpu.stream,"finish");
         if (useNrc && nrcInfer) {
             // Paths that ended into the cache get its prediction added before resolve / DLSS.
             // With DLSS the prediction goes only into its colour surface; the classic buffers are idle.
             CUdeviceptr P=nrcParams.get(), Q=nrcQueries.get(), QC=nrcQueryCount.get(), S=useDlss ? 0 : sample.get();
             unsigned long long color=useDlss ? dlss.color.surf : 0;
-            int width=w;
+            int width=w, height=h;
             const float e=camera[27]>0 ? camera[27] : (exposureCache[0]>0 ? exposureCache[0] : .83f);
             float limit=64.f/e;
-            void* args[]={&P,&Q,&QC,&S,&color,&width,&limit};
+            void* args[]={&P,&Q,&QC,&S,&color,&width,&height,&limit};
             const unsigned queries=std::min<unsigned>(unsigned(w)*unsigned(h),NRC_QUERY_CAPACITY);
             CU(cuLaunchKernel(nrcInfer,(queries+127)/128,1,1,128,1,1,0,gpu.stream,args,nullptr));
             profile.mark(gpu.stream,"nrc-infer");
@@ -1294,7 +1416,8 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
             // NGX wants the projection jitter: rays start at pixel + j, so the image content moves by
             // -(j - 0.5) relative to the pixel grid (NVIDIA's CUDA RR sample converts it the same way).
             // (Measured: static-image frame-to-frame change 0.70 vs 11.5 with the opposite sign.)
-            in.jitterX=.5f-p.jitter[0]; in.jitterY=.5f-p.jitter[1];
+            // Inputs are stored top down (NGX convention), so the vertical jitter changes sign.
+            in.jitterX=.5f-p.jitter[0]; in.jitterY=p.jitter[1]-.5f;
             // Real time between frames (not the CUDA time of an earlier frame).
             const auto now=std::chrono::steady_clock::now();
             const float delta=lastFrameClock.time_since_epoch().count()
@@ -1307,7 +1430,7 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
             const bool evaluated=dlss.evaluate(&in)!=0;
             dlss.reset=false;
             profile.mark(gpu.stream,"dlss-eval");
-            if (evaluated) launch(Display,dlss.outW,dlss.outH);
+            if (evaluated) runDisplay(p,dlss.outW,dlss.outH,true);
             else {
                 // This frame has no defined DLSS output: show the vanilla frame (alpha 0), then the
                 // next frames use the OptiX denoiser.
@@ -1319,10 +1442,15 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
             profile.mark(gpu.stream,"display");
         } else if (flags&8) {
             denoise(resolved,next,historyValid);
-            launch(Display,w,h);
+            runDisplay(p,w,h,false);
             profile.mark(gpu.stream,"optix-denoise+display");
         }
-        launch(Exposure,1,1);
+        if (postExposure) {
+            CUdeviceptr bins=histogram.get(), state=exposureState.get();
+            float ev=camera[26];   // C_EV
+            void* args[]={&bins,&state,&ev};
+            CU(cuLaunchKernel(postExposure,1,1,1,32,1,1,0,gpu.stream,args,nullptr));
+        } else launch(Exposure,1,1);
         collectReadbacks();
         Readback& slot=exposureSlots[rendered&1];
         if (!slot.pending) {
@@ -1360,6 +1488,457 @@ void Renderer::readback(void* out,size_t capacity) {
     const size_t bytes=size_t(outputWidth)*outputHeight*4;
     require(capacity>=bytes,"readback buffer is too small");
     CU(cuMemcpyDtoH(out,standalone.get(),bytes));
+}
+
+// ---------------------------------------------------------------- offline renderer
+void Renderer::initializeOffline() {
+    if (offlinePipeline) return;
+    require(!offlinePtxCode.empty(),"offline.ptx has not been loaded");
+    OptixModuleCompileOptions compiler{};
+    compiler.maxRegisterCount=registerLimit();
+    compiler.optLevel=OPTIX_COMPILE_OPTIMIZATION_LEVEL_3;
+    compiler.debugLevel=OPTIX_COMPILE_DEBUG_LEVEL_NONE;
+    OptixPipelineCompileOptions stages{};
+    stages.traversableGraphFlags=OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
+    stages.numPayloadValues=4; stages.numAttributeValues=2;
+    stages.pipelineLaunchParamsVariableName="params";
+    stages.usesPrimitiveTypeFlags=OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
+    char log[8192]{}; size_t logSize=sizeof(log);
+    checkOptix(optixModuleCreate(optix,&compiler,&stages,offlinePtxCode.data(),offlinePtxCode.size(),log,&logSize,&offlineModule),
+               "optixModuleCreate (offline)",log);
+    const char* names[OfflinePrograms]={"__raygen__offline","__raygen__bdpt","__raygen__accumulate","__raygen__vcmLight",
+        "__raygen__vcmCamera","__raygen__sppmCamera","__raygen__sppmGrid","__raygen__sppmPhoton","__raygen__sppmUpdate",
+        "__raygen__mltBootstrap","__raygen__mltChain","__raygen__mltPublish"};
+    OptixProgramGroupDesc desc[OfflinePrograms+2]{};
+    for (int k=0;k<OfflinePrograms;++k) { desc[k].kind=OPTIX_PROGRAM_GROUP_KIND_RAYGEN; desc[k].raygen.module=offlineModule; desc[k].raygen.entryFunctionName=names[k]; }
+    desc[OfflinePrograms].kind=OPTIX_PROGRAM_GROUP_KIND_MISS;
+    desc[OfflinePrograms].miss.module=offlineModule; desc[OfflinePrograms].miss.entryFunctionName="__miss__trace";
+    desc[OfflinePrograms+1].kind=OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    desc[OfflinePrograms+1].hitgroup.moduleCH=offlineModule; desc[OfflinePrograms+1].hitgroup.entryFunctionNameCH="__closesthit__trace";
+    desc[OfflinePrograms+1].hitgroup.moduleAH=offlineModule; desc[OfflinePrograms+1].hitgroup.entryFunctionNameAH="__anyhit__trace";
+    OptixProgramGroupOptions groupOptions{};
+    for (int k=0;k<OfflinePrograms+2;++k) {
+        logSize=sizeof(log);
+        checkOptix(optixProgramGroupCreate(optix,&desc[k],1,&groupOptions,log,&logSize,&offlineGroups[k]),"optixProgramGroupCreate (offline)",log);
+    }
+    OptixPipelineLinkOptions link{}; link.maxTraceDepth=1;
+    logSize=sizeof(log);
+    checkOptix(optixPipelineCreate(optix,&stages,&link,offlineGroups,OfflinePrograms+2,log,&logSize,&offlinePipeline),"optixPipelineCreate (offline)",log);
+    OptixStackSizes stack{};
+    for (auto g : offlineGroups) OX(optixUtilAccumulateStackSizes(g,&stack,offlinePipeline));
+    unsigned traversal{}, state{}, continuation{};
+    OX(optixUtilComputeStackSizes(&stack,1,0,0,&traversal,&state,&continuation));
+    OX(optixPipelineSetStackSize(offlinePipeline,traversal,state,continuation,2));
+    std::array<SbtHeader,OfflinePrograms+2> records{};
+    for (int k=0;k<OfflinePrograms+2;++k) OX(optixSbtRecordPackHeader(offlineGroups[k],&records[k]));
+    upload(offlineRecord,records.data(),sizeof(records));
+    for (int k=0;k<OfflinePrograms;++k) {
+        auto& tb=offlineTables[k];
+        tb.raygenRecord=offlineRecord.get()+k*sizeof(SbtHeader);
+        tb.missRecordBase=offlineRecord.get()+OfflinePrograms*sizeof(SbtHeader);
+        tb.missRecordCount=1; tb.missRecordStrideInBytes=sizeof(SbtHeader);
+        tb.hitgroupRecordBase=offlineRecord.get()+(OfflinePrograms+1)*sizeof(SbtHeader);
+        tb.hitgroupRecordCount=1; tb.hitgroupRecordStrideInBytes=sizeof(SbtHeader);
+    }
+    std::vector<float> table;
+    offline::fitRgbTable(table);
+    upload(rgbTable,table.data(),table.size()*sizeof(float));
+    allEmitters=true;
+}
+void Renderer::prepareOffline(int w,int h,const OfflineParams& settings,const CameraBlock& camera,const CameraBlock& prev,bool reset) {
+    initializeOffline();
+    const size_t bytes=size_t(w)*h*sizeof(F4);
+    if (reset || w!=offlineW || h!=offlineH) {
+        for (Buffer* b : {&oSum,&oSumSq,&oAlbedo,&oNormal,&oMotion}) {
+            b->reserve(gpu,bytes);
+            CU(cuMemsetD8Async(b->get(),0,bytes,gpu.stream));
+        }
+        offlineW=w; offlineH=h;
+        offline.pass=0;
+        bidirIterations=0; mltReady=false;
+    }
+    const unsigned mask=offline.hashMask, pass=offline.pass;
+    offline=settings;
+    offline.hashMask=mask; offline.pass=pass;
+    offlineCamera=camera;
+    rebuildScene();
+    selectLights(camera);
+    offline.hashMask=offline.hashMask?offline.hashMask:0;
+    std::copy(prev.begin(),prev.end(),offline.prevCamera);
+    // Environment table, light grid: the real-time programs on this instance's scene.
+    Params p{};
+    p.scene=scene; p.sections=sectionTable.as<const Quad* const>();
+    p.atlas=atlas.as<unsigned char>(); p.atlasWidth=atlasWidth; p.atlasHeight=atlasHeight;
+    p.emitters=emitterTable.as<Emitter>(); p.emitterCount=emitterCount;
+    p.lightCells=lightCells.as<LightSlot>();
+    std::copy(lightOrigin,lightOrigin+3,p.lightOrigin);
+    if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) { p.specAtlas=specAtlas.as<unsigned>(); p.normalAtlas=normalAtlas.as<unsigned>(); }
+    p.env=env.as<F4>(); p.envCdf=envCdf.as<float>();
+    if (hdriWidth>0) { p.hdri=hdri.as<F4>(); p.hdriWidth=hdriWidth; p.hdriHeight=hdriHeight; }
+    p.width=w; p.height=h; p.flags=1|(settings.strict?32:0); p.bounces=12;
+    std::copy(camera.begin(),camera.end(),p.camera);
+    std::copy(camera.begin(),camera.end(),p.previous);
+    upload(launchParams,&p,sizeof(p));
+    launch(EnvBake,ENV_W,ENV_H); launch(EnvRows,ENV_H,1); launch(EnvMarginal,1,1);
+    envBaked=false;                       // the real-time key does not describe this bake
+    launch(LightGrid,LIGHT_GRID,LIGHT_GRID*LIGHT_GRID);
+    lightGridDirty=false;
+    {   // bounding sphere of the scene's sections (infinite lights emit light paths from its disc)
+        double lo[3]={1e30,1e30,1e30}, hi[3]={-1e30,-1e30,-1e30};
+        for (const auto& [key, section] : sections) for (int a=0;a<3;++a) {
+            const double o=key[a]*16.0-(a==0?originX:a==2?originZ:0.0);
+            lo[a]=std::min(lo[a],o); hi[a]=std::max(hi[a],o+16.0);
+        }
+        if (lo[0]>hi[0]) for (int a=0;a<3;++a) { lo[a]=-1; hi[a]=1; }
+        double r2=0; for (int a=0;a<3;++a) { offline.sceneCenter[a]=float(.5*(lo[a]+hi[a])); r2+=.25*(hi[a]-lo[a])*(hi[a]-lo[a]); }
+        offline.sceneRadius=float(std::sqrt(r2)*1.01+1.0);
+    }
+    offline.rgbTable=rgbTable.as<float>();
+    offline.emitterCdf=emitterCount>0?emitterCdf.as<float>():nullptr;
+    offline.emitterHash=emitterCount>0?emitterHash.as<unsigned>():nullptr;
+    offline.sum=oSum.as<F4>(); offline.sumSq=oSumSq.as<F4>(); offline.albedo=oAlbedo.as<F4>(); offline.normal=oNormal.as<F4>();
+    offline.motion=oMotion.as<F4>();
+    CU(cuStreamSynchronize(gpu.stream));
+}
+double Renderer::renderOffline(int samples,int tileX,int tileY,int tileW,int tileH) {
+    require(offlinePipeline && offlineW>0,"offline renderer is not prepared");
+    if (offline.integrator>=2) {
+        CUevent start{}, end{};
+        CU(cuEventCreate(&start,CU_EVENT_DEFAULT)); CU(cuEventCreate(&end,CU_EVENT_DEFAULT));
+        CU(cuEventRecord(start,gpu.stream));
+        bidirIteration();
+        CU(cuEventRecord(end,gpu.stream)); CU(cuEventSynchronize(end));
+        float ms=0; CU(cuEventElapsedTime(&ms,start,end));
+        cuEventDestroy(start); cuEventDestroy(end);
+        // passes: iterations (BPT/VCM/PPM/SPPM); PSSMLT: mutations per pixel (the CPU chains' unit)
+        if (offline.integrator==6) offline.pass=int(mltTotal/std::max(1,offlineW*offlineH));
+        else ++offline.pass;
+        return ms;
+    }
+    offline.samplesPerLaunch=std::max(1,samples);
+    offline.tileX=tileX; offline.tileY=tileY; offline.tileW=tileW; offline.tileH=tileH;
+    upload(offlineBlock,&offline,sizeof(offline));
+    Params p{};
+    p.scene=scene; p.sections=sectionTable.as<const Quad* const>();
+    p.atlas=atlas.as<unsigned char>(); p.atlasWidth=atlasWidth; p.atlasHeight=atlasHeight;
+    p.emitters=emitterTable.as<Emitter>(); p.emitterCount=emitterCount;
+    p.lightCells=lightCells.as<LightSlot>();
+    std::copy(lightOrigin,lightOrigin+3,p.lightOrigin);
+    if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) { p.specAtlas=specAtlas.as<unsigned>(); p.normalAtlas=normalAtlas.as<unsigned>(); }
+    p.env=env.as<F4>(); p.envCdf=envCdf.as<float>();
+    if (hdriWidth>0) { p.hdri=hdri.as<F4>(); p.hdriWidth=hdriWidth; p.hdriHeight=hdriHeight; }
+    p.width=offlineW; p.height=offlineH; p.flags=1|(offline.strict?32:0); p.bounces=12;
+    std::copy(offlineCamera.begin(),offlineCamera.end(),p.camera);
+    std::copy(offlineCamera.begin(),offlineCamera.end(),p.previous);
+    p.offline=offlineBlock.as<OfflineParams>();
+    upload(launchParams,&p,sizeof(p));
+    CUevent start{}, end{};
+    CU(cuEventCreate(&start,CU_EVENT_DEFAULT)); CU(cuEventCreate(&end,CU_EVENT_DEFAULT));
+    CU(cuEventRecord(start,gpu.stream));
+    OX(optixLaunch(offlinePipeline,gpu.stream,launchParams.get(),sizeof(Params),&offlineTables[OPath],unsigned(tileW),unsigned(tileH),1));
+    CU(cuEventRecord(end,gpu.stream));
+    CU(cuEventSynchronize(end));
+    float ms=0; CU(cuEventElapsedTime(&ms,start,end));
+    cuEventDestroy(start); cuEventDestroy(end);
+    if (tileX+tileW>=offlineW && tileY+tileH>=offlineH) offline.pass+=unsigned(std::max(1,samples));
+    return ms;
+}
+
+void Renderer::launchOffline(OfflineProgram program,unsigned w,unsigned h) {
+    upload(offlineBlock,&offline,sizeof(offline));
+    OX(optixLaunch(offlinePipeline,gpu.stream,launchParams.get(),sizeof(Params),&offlineTables[program],w,h,1));
+}
+// One iteration of BPT / VCM / PPM / SPPM, or one round of PSSMLT mutations, on the GPU (tiled launches).
+void Renderer::bidirIteration() {
+    const int W=offlineW, H=offlineH, pixels=W*H, mode=offline.integrator;
+    const size_t f4=size_t(pixels)*sizeof(F4);
+    Params p{};
+    p.scene=scene; p.sections=sectionTable.as<const Quad* const>();
+    p.atlas=atlas.as<unsigned char>(); p.atlasWidth=atlasWidth; p.atlasHeight=atlasHeight;
+    p.emitters=emitterTable.as<Emitter>(); p.emitterCount=emitterCount;
+    p.lightCells=lightCells.as<LightSlot>();
+    std::copy(lightOrigin,lightOrigin+3,p.lightOrigin);
+    if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) { p.specAtlas=specAtlas.as<unsigned>(); p.normalAtlas=normalAtlas.as<unsigned>(); }
+    p.env=env.as<F4>(); p.envCdf=envCdf.as<float>();
+    if (hdriWidth>0) { p.hdri=hdri.as<F4>(); p.hdriWidth=hdriWidth; p.hdriHeight=hdriHeight; }
+    p.width=W; p.height=H; p.flags=1|(offline.strict?32:0); p.bounces=12;
+    std::copy(offlineCamera.begin(),offlineCamera.end(),p.camera);
+    std::copy(offlineCamera.begin(),offlineCamera.end(),p.previous);
+    offlineBlock.reserve(gpu,sizeof(OfflineParams));
+    p.offline=offlineBlock.as<OfflineParams>();
+    upload(launchParams,&p,sizeof(p));
+    const int it=bidirIterations;
+    offline.iteration=it;
+    bOverflow.reserve(gpu,16);
+    if (it==0) CU(cuMemsetD32Async(bOverflow.get(),0,4,gpu.stream));
+    offline.overflow=bOverflow.as<unsigned>();
+    auto tiles=[&](OfflineProgram prog) {
+        for (int ty=0;ty<H;ty+=512) for (int tx=0;tx<W;tx+=512) {
+            offline.tileX=tx; offline.tileY=ty;
+            launchOffline(prog,unsigned(std::min(512,W-tx)),unsigned(std::min(512,H-ty)));
+        }
+    };
+    auto chunks=[&](OfflineProgram prog,int count) {
+        for (int base=0;base<count;base+=262144) { offline.tileX=base; launchOffline(prog,unsigned(std::min(262144,count-base)),1); }
+    };
+    auto grid=[&](unsigned entries) {
+        unsigned size=1; while (size<entries*2+16) size<<=1;
+        bGridHead.reserve(gpu,size_t(size)*4); CU(cuMemsetD32Async(bGridHead.get(),0xffffffffu,size,gpu.stream));
+        offline.gridHead=bGridHead.as<unsigned>(); offline.gridMask=size-1;
+    };
+    if (it==0) aovPass(false);
+    if (mode==2 || mode==3 || mode==4) {
+        bImage.reserve(gpu,f4);
+        if (it==0) CU(cuMemsetD8Async(bImage.get(),0,f4,gpu.stream));
+        offline.image=bImage.as<F4>();
+        offline.bidirMode=mode-2;
+        if (mode==2) tiles(OBdpt);
+        else {
+            const int lightPaths=std::min(pixels,262144);
+            const unsigned capacity=unsigned(lightPaths)*12u;
+            const size_t vb=offline::vertexBytes();
+            bVertices.reserve(gpu,size_t(capacity)*vb); bCount.reserve(gpu,4); bPathHead.reserve(gpu,size_t(lightPaths)*4);
+            bPathNext.reserve(gpu,size_t(capacity)*4); bGridNext.reserve(gpu,size_t(capacity)*4);
+            CU(cuMemsetD32Async(bCount.get(),0,1,gpu.stream));
+            float radius=offline.mergeRadius*std::pow(float(it+1),.5f*(offline.mergeAlpha-1.f));
+            radius=std::max(radius,1e-5f);
+            offline.vertices=bVertices.get()?reinterpret_cast<void*>(bVertices.get()):nullptr;
+            offline.vertexCount=bCount.as<unsigned>(); offline.vertexCapacity=capacity;
+            offline.pathHead=bPathHead.as<unsigned>(); offline.pathNext=bPathNext.as<unsigned>(); offline.gridNext=bGridNext.as<unsigned>();
+            offline.lightPaths=lightPaths; offline.radius=radius; offline.gridCell=2.f*radius;
+            for (int a=0;a<3;++a) offline.gridLo[a]=offline.sceneCenter[a]-offline.sceneRadius;
+            grid(capacity);
+            chunks(OVcmLight,lightPaths);
+            // The vertex buffer must hold every light vertex of the iteration: on overflow grow it and redo the
+            // light pass (its splats are discarded with the image), so no strategy silently loses vertices.
+            for (int retry=0; retry<4; ++retry) {
+                unsigned used=0; CU(cuMemcpyDtoHAsync(&used,bCount.get(),4,gpu.stream)); CU(cuStreamSynchronize(gpu.stream));
+                if (used<=offline.vertexCapacity) break;
+                const unsigned grown=std::max(offline.vertexCapacity*2u,used+used/4u);
+                bVertices.reserve(gpu,size_t(grown)*vb); bPathNext.reserve(gpu,size_t(grown)*4); bGridNext.reserve(gpu,size_t(grown)*4);
+                offline.vertices=reinterpret_cast<void*>(bVertices.get()); offline.pathNext=bPathNext.as<unsigned>(); offline.gridNext=bGridNext.as<unsigned>();
+                offline.vertexCapacity=grown;
+                CU(cuMemsetD32Async(bCount.get(),0,1,gpu.stream));
+                CU(cuMemsetD8Async(bImage.get(),0,f4,gpu.stream));
+                unsigned zero=0; CU(cuMemcpyHtoDAsync(bOverflow.get()+4,&zero,4,gpu.stream));     // these drops were undone
+                grid(grown);
+                chunks(OVcmLight,lightPaths);
+            }
+            tiles(OVcmCamera);
+        }
+        launchOffline(OAccumulate,unsigned(W),unsigned(H));
+    } else if (mode==5) {
+        const size_t vpb=offline::visibleBytes();
+        if (it==0) {
+            for (Buffer* b : {&bDirect,&bTau,&bPhi,&bStats}) { b->reserve(gpu,f4); CU(cuMemsetD8Async(b->get(),0,f4,gpu.stream)); }
+            bVisible.reserve(gpu,size_t(pixels)*vpb); bRmax.reserve(gpu,4); bGridNext.reserve(gpu,size_t(pixels)*4);
+            offline.emitted=0.f;
+        }
+        offline.visible=reinterpret_cast<void*>(bVisible.get());
+        offline.sppmDirect=bDirect.as<F4>(); offline.sppmTau=bTau.as<F4>(); offline.sppmPhi=bPhi.as<F4>(); offline.sppmStats=bStats.as<F4>();
+        offline.rmaxBits=bRmax.as<unsigned>(); offline.gridNext=bGridNext.as<unsigned>();
+        CU(cuMemsetD32Async(bRmax.get(),0,1,gpu.stream));
+        tiles(OSppmCamera);
+        unsigned rbits=0; CU(cuMemcpyDtoHAsync(&rbits,bRmax.get(),4,gpu.stream)); CU(cuStreamSynchronize(gpu.stream));
+        float rmax=0; std::memcpy(&rmax,&rbits,4);
+        offline.gridCell=2.f*std::max(rmax,1e-5f);
+        for (int a=0;a<3;++a) offline.gridLo[a]=offline.sceneCenter[a]-offline.sceneRadius;
+        grid(unsigned(pixels));
+        launchOffline(OSppmGrid,unsigned(W),unsigned(H));
+        offline.photons=std::min(pixels,1<<20);
+        chunks(OSppmPhoton,offline.photons);
+        offline.emitted+=float(offline.photons);
+        launchOffline(OSppmUpdate,unsigned(W),unsigned(H));
+    } else if (mode==6) {
+        const int groups=8, chains=8192, dims=256;
+        offline.groups=groups; offline.mltDims=dims;
+        if (!mltReady) {
+            const int boot=std::max(65536,std::min(pixels,1<<20));
+            bMltF.reserve(gpu,size_t(boot)*4);
+            offline.mltF=bMltF.as<float>(); offline.chains=boot;
+            chunks(OMltBootstrap,boot);
+            std::vector<float> f(static_cast<size_t>(boot));
+            CU(cuMemcpyDtoHAsync(f.data(),bMltF.get(),f.size()*4,gpu.stream)); CU(cuStreamSynchronize(gpu.stream));
+            double total=0; for (float v : f) total+=std::isfinite(v)?std::max(0.f,v):0.f;
+            offline.mltB=float(total/boot);
+            mltBootSum=total; mltBootCount=boot;
+            bMltLarge.reserve(gpu,size_t(chains)*8); CU(cuMemsetD8Async(bMltLarge.get(),0,size_t(chains)*8,gpu.stream));
+            std::vector<unsigned> seeds(static_cast<size_t>(chains));
+            std::vector<double> cdf(static_cast<size_t>(boot)); double acc=0;
+            for (int i=0;i<boot;++i) { acc+=std::isfinite(f[i])?std::max(0.f,f[i]):0.f; cdf[size_t(i)]=total>0?acc/total:double(i+1)/boot; }
+            auto mix=[](unsigned x) { x^=x>>16; x*=0x7feb352dU; x^=x>>15; x*=0x846ca68bU; return x^(x>>16); };   // = hash32
+            unsigned r=mix(offline.seed^0xb5297a4du);
+            for (int c=0;c<chains;++c) {
+                r=mix(r+0x9e3779b9u);
+                const double u=(c+(r&0xffffff)/16777216.0)/chains;
+                const int k=int(std::lower_bound(cdf.begin(),cdf.end(),u)-cdf.begin());
+                seeds[size_t(c)]=mix(offline.seed^unsigned(std::min(k,boot-1))*0x85ebca6bu);
+            }
+            const size_t cd=size_t(chains)*dims;
+            bMltX.reserve(gpu,cd*4); bMltMod.reserve(gpu,cd*4); bMltBackup.reserve(gpu,cd*4); bMltBackupMod.reserve(gpu,cd*4);
+            bMltCur.reserve(gpu,size_t(chains)*offline::splatListBytes());
+            for (Buffer* b : {&bMltFc,&bMltIter,&bMltLast,&bMltRng,&bMltSeed}) b->reserve(gpu,size_t(chains)*4);
+            std::vector<float> minus(size_t(chains),-1.f);
+            upload(bMltFc,minus.data(),minus.size()*4);
+            upload(bMltSeed,seeds.data(),seeds.size()*4);
+            CU(cuMemsetD8Async(bMltIter.get(),0,size_t(chains)*4,gpu.stream)); CU(cuMemsetD8Async(bMltLast.get(),0,size_t(chains)*4,gpu.stream));
+            bImage.reserve(gpu,f4*groups); CU(cuMemsetD8Async(bImage.get(),0,f4*groups,gpu.stream));
+            mltTotal=0; mltReady=true;
+        }
+        offline.chains=chains; offline.mutations=16; offline.image=bImage.as<F4>();
+        offline.mltX=bMltX.as<float>(); offline.mltMod=bMltMod.as<int>(); offline.mltBackup=bMltBackup.as<float>(); offline.mltBackupMod=bMltBackupMod.as<int>();
+        offline.mltCur=reinterpret_cast<void*>(bMltCur.get()); offline.mltFc=bMltFc.as<float>(); offline.mltIter=bMltIter.as<int>();
+        offline.mltLastLarge=bMltLast.as<int>(); offline.mltRng=bMltRng.as<unsigned>(); offline.mltSeed=bMltSeed.as<unsigned>();
+        offline.mltLarge=bMltLarge.as<float>();
+        chunks(OMltChain,chains);
+        mltTotal+=double(chains)*offline.mutations;
+        offline.mltTotal=float(mltTotal);
+        {   // b from the bootstrap and every large step so far (converges with the run)
+            std::vector<float> large(size_t(chains)*2);
+            CU(cuMemcpyDtoHAsync(large.data(),bMltLarge.get(),large.size()*4,gpu.stream)); CU(cuStreamSynchronize(gpu.stream));
+            double s=mltBootSum, n=mltBootCount;
+            for (int c=0;c<chains;++c) { s+=large[size_t(2*c)]; n+=large[size_t(2*c+1)]; }
+            offline.mltB=float(n>0?s/n:0.0);
+        }
+        launchOffline(OMltPublish,unsigned(W),unsigned(H));
+    }
+    ++bidirIterations;
+}
+// Denoiser AOVs and cinema flow for runs whose estimator is not the GPU path tracer (bidirectional integrators,
+// CPU-only renders): the path tracer's first-hit albedo, normal and motion (4 samples per pixel) are written to the
+// AOV buffers; its colour goes to scratch sums and never mixes with the image estimate.
+void Renderer::aovPass(bool setup) {
+    if (setup) {
+        Params p{};
+        p.scene=scene; p.sections=sectionTable.as<const Quad* const>();
+        p.atlas=atlas.as<unsigned char>(); p.atlasWidth=atlasWidth; p.atlasHeight=atlasHeight;
+        p.emitters=emitterTable.as<Emitter>(); p.emitterCount=emitterCount;
+        p.lightCells=lightCells.as<LightSlot>();
+        std::copy(lightOrigin,lightOrigin+3,p.lightOrigin);
+        if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) { p.specAtlas=specAtlas.as<unsigned>(); p.normalAtlas=normalAtlas.as<unsigned>(); }
+        p.env=env.as<F4>(); p.envCdf=envCdf.as<float>();
+        if (hdriWidth>0) { p.hdri=hdri.as<F4>(); p.hdriWidth=hdriWidth; p.hdriHeight=hdriHeight; }
+        p.width=offlineW; p.height=offlineH; p.flags=1|(offline.strict?32:0); p.bounces=12;
+        std::copy(offlineCamera.begin(),offlineCamera.end(),p.camera);
+        std::copy(offlineCamera.begin(),offlineCamera.end(),p.previous);
+        offlineBlock.reserve(gpu,sizeof(OfflineParams));
+        p.offline=offlineBlock.as<OfflineParams>();
+        upload(launchParams,&p,sizeof(p));
+    }
+    const size_t f4=size_t(offlineW)*offlineH*sizeof(F4);
+    F4* keepSum=offline.sum; F4* keepSq=offline.sumSq;
+    const unsigned keepPass=offline.pass;
+    bScratch.reserve(gpu,2*f4); CU(cuMemsetD8Async(bScratch.get(),0,2*f4,gpu.stream));
+    offline.sum=bScratch.as<F4>(); offline.sumSq=reinterpret_cast<F4*>(bScratch.get()+f4);
+    const int spl=offline.samplesPerLaunch; offline.samplesPerLaunch=4; offline.pass=0;
+    for (int ty=0;ty<offlineH;ty+=512) for (int tx=0;tx<offlineW;tx+=512) {
+        offline.tileX=tx; offline.tileY=ty;
+        launchOffline(OPath,unsigned(std::min(512,offlineW-tx)),unsigned(std::min(512,offlineH-ty)));
+    }
+    offline.samplesPerLaunch=spl; offline.sum=keepSum; offline.sumSq=keepSq; offline.pass=keepPass;
+    CU(cuStreamSynchronize(gpu.stream));
+}
+void Renderer::readOverflow(unsigned* out) {
+    for (int k=0;k<4;++k) out[k]=0;
+    if (bOverflow.get()) { CU(cuMemcpyDtoH(out,bOverflow.get(),16)); }
+}
+void Renderer::readOffline(float* sum,float* sumSq,float* albedo,float* normal,float* motion) {
+    const size_t bytes=size_t(offlineW)*offlineH*sizeof(F4);
+    if (sum) CU(cuMemcpyDtoH(sum,oSum.get(),bytes));
+    if (sumSq) CU(cuMemcpyDtoH(sumSq,oSumSq.get(),bytes));
+    if (albedo) CU(cuMemcpyDtoH(albedo,oAlbedo.get(),bytes));
+    if (normal) CU(cuMemcpyDtoH(normal,oNormal.get(),bytes));
+    if (motion) CU(cuMemcpyDtoH(motion,oMotion.get(),bytes));
+}
+void Renderer::denoiseTemporal(int w,int h,const float* color,const float* albedo,const float* normal,const float* motion,
+                               const float* previous,float* output,bool first) {
+    if (!cinemaDenoiser) {
+        OptixDenoiserOptions options{};
+        options.guideAlbedo=1; options.guideNormal=1;
+        OX(optixDenoiserCreate(optix,OPTIX_DENOISER_MODEL_KIND_TEMPORAL,&options,&cinemaDenoiser));
+    }
+    const size_t rgb=size_t(w)*h*3*sizeof(float);
+    if (w!=cinemaW || h!=cinemaH) {
+        OptixDenoiserSizes sizes{};
+        OX(optixDenoiserComputeMemoryResources(cinemaDenoiser,unsigned(w),unsigned(h),&sizes));
+        cState.reserve(gpu,sizes.stateSizeInBytes); cScratch.reserve(gpu,sizes.withoutOverlapScratchSizeInBytes);
+        for (Buffer* b : {&cColor,&cAlbedo,&cNormal,&cPrevious,&cOutput}) b->reserve(gpu,rgb);
+        cFlow.reserve(gpu,size_t(w)*h*2*sizeof(float));
+        cGuidePixel=sizes.internalGuideLayerPixelSizeInBytes;
+        for (auto& g : cGuide) { g.reserve(gpu,std::max<size_t>(1,size_t(w)*h*cGuidePixel)); CU(cuMemsetD8Async(g.get(),0,g.size(),gpu.stream)); }
+        OX(optixDenoiserSetup(cinemaDenoiser,gpu.stream,unsigned(w),unsigned(h),cState.get(),cState.size(),cScratch.get(),cScratch.size()));
+        cinemaW=w; cinemaH=h; first=true;
+    }
+    // flow = current pixel - previous position of the same surface (pixels); invalid -> 0
+    std::vector<float> flow(size_t(w)*h*2,0.f);
+    for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+        const size_t i=size_t(y)*w+x;
+        if (motion && motion[4*i+3]>0.f) { flow[2*i]=x+.5f-motion[4*i]; flow[2*i+1]=y+.5f-motion[4*i+1]; }
+    }
+    CU(cuMemcpyHtoDAsync(cColor.get(),color,rgb,gpu.stream));
+    CU(cuMemcpyHtoDAsync(cAlbedo.get(),albedo,rgb,gpu.stream));
+    CU(cuMemcpyHtoDAsync(cNormal.get(),normal,rgb,gpu.stream));
+    CU(cuMemcpyHtoDAsync(cFlow.get(),flow.data(),flow.size()*sizeof(float),gpu.stream));
+    CU(cuMemcpyHtoDAsync(cPrevious.get(),first || !previous ? color : previous,rgb,gpu.stream));
+    auto image=[&](const Buffer& b,unsigned pixel,OptixPixelFormat f) {
+        return OptixImage2D{b.get(),unsigned(w),unsigned(h),unsigned(w)*pixel,pixel,f};
+    };
+    OptixDenoiserLayer layer{};
+    layer.input=image(cColor,12,OPTIX_PIXEL_FORMAT_FLOAT3);
+    layer.previousOutput=image(cPrevious,12,OPTIX_PIXEL_FORMAT_FLOAT3);
+    layer.output=image(cOutput,12,OPTIX_PIXEL_FORMAT_FLOAT3);
+    OptixDenoiserGuideLayer guide{};
+    guide.albedo=image(cAlbedo,12,OPTIX_PIXEL_FORMAT_FLOAT3);
+    guide.normal=image(cNormal,12,OPTIX_PIXEL_FORMAT_FLOAT3);
+    guide.flow=image(cFlow,8,OPTIX_PIXEL_FORMAT_FLOAT2);
+    const unsigned cur=cFrame&1u, prev=1u-cur;
+    guide.previousOutputInternalGuideLayer=image(cGuide[prev],unsigned(cGuidePixel),OPTIX_PIXEL_FORMAT_INTERNAL_GUIDE_LAYER);
+    guide.outputInternalGuideLayer=image(cGuide[cur],unsigned(cGuidePixel),OPTIX_PIXEL_FORMAT_INTERNAL_GUIDE_LAYER);
+    OptixDenoiserParams settings{};
+    settings.temporalModeUsePreviousLayers=first?0u:1u;
+    OX(optixDenoiserInvoke(cinemaDenoiser,gpu.stream,&settings,cState.get(),cState.size(),&guide,&layer,1,0,0,cScratch.get(),cScratch.size()));
+    CU(cuMemcpyDtoHAsync(output,cOutput.get(),rgb,gpu.stream));
+    CU(cuStreamSynchronize(gpu.stream));
+    ++cFrame;
+}
+offline::CpuScene Renderer::exportCpuScene() {
+    offline::CpuScene c;
+    c.quads.resize(sections.size()); c.offsets.resize(sections.size());
+    for (const auto& [key, section] : sections) {
+        c.quads[section.instance]=section.host;
+        c.offsets[section.instance]={float(key[0]*16.0-originX),key[1]*16.0f,float(key[2]*16.0-originZ)};
+    }
+    c.atlas=cpuAtlas; c.atlasW=atlasWidth; c.atlasH=atlasHeight;
+    auto down=[&](auto& vec,const Buffer& b,size_t count) {
+        vec.resize(count);
+        if (count && b.get()) CU(cuMemcpyDtoH(vec.data(),b.get(),count*sizeof(vec[0])));
+    };
+    if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) {
+        down(c.spec,specAtlas,size_t(pbrWidth)*pbrHeight); down(c.normal,normalAtlas,size_t(pbrWidth)*pbrHeight);
+    }
+    c.emitters=emitterHost;
+    down(c.cells,lightCells,size_t(LIGHT_SLOTS)*LIGHT_GRID*LIGHT_GRID*LIGHT_GRID);
+    std::copy(lightOrigin,lightOrigin+3,c.lightOrigin);
+    down(c.env,env,size_t(ENV_W)*ENV_H); down(c.envCdf,envCdf,size_t(ENV_CDF));
+    down(c.rgbTable,rgbTable,size_t(32)*32*32*3);   // RGB_TABLE_RES^3 x 3 (spectrum.cuh)
+    if (emitterCount>0) { down(c.emitterCdf,emitterCdf,size_t(emitterCount)); down(c.emitterHash,emitterHash,size_t(3*(offline.hashMask+1))); }
+    c.hashMask=offline.hashMask;
+    std::copy(offlineCamera.begin(),offlineCamera.end(),c.camera);
+    c.width=offlineW; c.height=offlineH; c.flags=1|(offline.strict?32:0);
+    c.settings=offline;
+    return c;
+}
+// The display-size pass as a plain CUDA kernel (16x16 blocks); falls back to the OptiX raygen.
+struct DisplayArgs {
+    unsigned long long dlssTex; const F4* denoised; const F4* albedo; unsigned* histogram; const float* exposureState;
+    float manual; unsigned* output; float* outputDepth; const float* compositeDepth; int width,height,outW,outH;
+};
+void Renderer::runDisplay(const Params& p,int outW,int outH,bool dlssPath) {
+    if (!postDisplay) { launch(Display,unsigned(outW),unsigned(outH)); return; }
+    DisplayArgs a{dlssPath ? p.dlssOutput : 0ull,p.denoised,p.albedo,p.histogram,p.exposure,p.camera[27],
+                  p.output,p.outputDepth,p.compositeDepth,p.width,p.height,outW,outH};
+    void* args[]={&a};
+    CU(cuLaunchKernel(postDisplay,unsigned(outW+15)/16,unsigned(outH+15)/16,1,16,16,1,0,gpu.stream,args,nullptr));
 }
 void Renderer::collectReadbacks() {
     for (Readback& slot : exposureSlots) {
@@ -1438,6 +2017,7 @@ std::vector<float> readHdr(const std::wstring& path,int& width,int& height) {
 
 std::mutex apiMutex;
 Renderer* active{};
+std::string pipelinePtx;          // kept for the offline instance (same module)
 template<class Fn> void jniCall(JNIEnv* env, Fn&& f) noexcept {
     try {
         std::lock_guard<std::mutex> guard(apiMutex);
@@ -1469,6 +2049,97 @@ void* direct(JNIEnv* env,jobject buffer,size_t required) {
     require(data!=nullptr,"direct ByteBuffer has no address");
     return data;
 }
+
+
+// ---- Intel Open Image Denoise (photo mode), loaded at run time from the extracted natives directory.
+struct Oidn {
+    HMODULE dll{};
+    void* (*newDevice)(int){}; void (*commitDevice)(void*){}; void* (*newBuffer)(void*,size_t){};
+    void (*writeBuffer)(void*,size_t,size_t,const void*){}; void (*readBuffer)(void*,size_t,size_t,void*){};
+    void* (*newFilter)(void*,const char*){};
+    void (*setFilterImage)(void*,const char*,void*,int,size_t,size_t,size_t,size_t,size_t){};
+    void (*setFilterBool)(void*,const char*,bool){}; void (*commitFilter)(void*){}; void (*executeFilter)(void*){};
+    int (*getDeviceError)(void*,const char**){};
+    void (*releaseBuffer)(void*){}; void (*releaseFilter)(void*){}; void (*releaseDevice)(void*){};
+    void* device{};
+    void load() {
+        if (dll) return;
+        HMODULE self{};
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&Oidn::loadStatic),&self);
+        char path[MAX_PATH]{}; GetModuleFileNameA(self,path,MAX_PATH);
+        std::string dir(path); dir=dir.substr(0,dir.find_last_of("\\/")+1);
+        dll=LoadLibraryExA((dir+"OpenImageDenoise.dll").c_str(),nullptr,LOAD_WITH_ALTERED_SEARCH_PATH);
+        require(dll!=nullptr,"OpenImageDenoise.dll not found next to spectralgi.dll");
+        auto get=[&](auto& fn,const char* name) { fn=reinterpret_cast<std::remove_reference_t<decltype(fn)>>(GetProcAddress(dll,name)); require(fn!=nullptr,name); };
+        get(newDevice,"oidnNewDevice"); get(commitDevice,"oidnCommitDevice"); get(newBuffer,"oidnNewBuffer");
+        get(writeBuffer,"oidnWriteBuffer"); get(readBuffer,"oidnReadBuffer"); get(newFilter,"oidnNewFilter");
+        get(setFilterImage,"oidnSetFilterImage"); get(setFilterBool,"oidnSetFilterBool"); get(commitFilter,"oidnCommitFilter");
+        get(executeFilter,"oidnExecuteFilter"); get(getDeviceError,"oidnGetDeviceError");
+        get(releaseBuffer,"oidnReleaseBuffer"); get(releaseFilter,"oidnReleaseFilter"); get(releaseDevice,"oidnReleaseDevice");
+        device=newDevice(0);               // default: CUDA if available, else CPU
+        require(device!=nullptr,"OIDN device creation failed");
+        commitDevice(device);
+        check();
+    }
+    static void loadStatic() {}
+    void check() {
+        const char* message=nullptr;
+        if (getDeviceError(device,&message)) throw std::runtime_error(std::string("OIDN: ")+(message?message:"error"));
+    }
+    // color/albedo/normal/output: float RGB (3 floats per pixel); albedo/normal may be null.
+    void denoise(int w,int h,const float* color,const float* albedo,const float* normal,float* output) {
+        load();
+        const size_t bytes=size_t(w)*h*3*sizeof(float);
+        void* bc=newBuffer(device,bytes); void* bo=newBuffer(device,bytes);
+        void* ba=albedo?newBuffer(device,bytes):nullptr; void* bn=normal?newBuffer(device,bytes):nullptr;
+        writeBuffer(bc,0,bytes,color);
+        if (ba) writeBuffer(ba,0,bytes,albedo);
+        if (bn) writeBuffer(bn,0,bytes,normal);
+        void* filter=newFilter(device,"RT");
+        setFilterImage(filter,"color",bc,3,size_t(w),size_t(h),0,0,0);
+        if (ba) setFilterImage(filter,"albedo",ba,3,size_t(w),size_t(h),0,0,0);
+        if (ba && bn) setFilterImage(filter,"normal",bn,3,size_t(w),size_t(h),0,0,0);
+        setFilterImage(filter,"output",bo,3,size_t(w),size_t(h),0,0,0);
+        setFilterBool(filter,"hdr",true);
+        commitFilter(filter); executeFilter(filter);
+        check();
+        readBuffer(bo,0,bytes,output);
+        releaseFilter(filter);
+        for (void* b : {bc,bo,ba,bn}) if (b) releaseBuffer(b);
+    }
+};
+Oidn oidn;
+// ---- offline renderer JNI (own instance and lock, so a queue thread does not stall the game's frames)
+std::mutex offlineMutex;
+Renderer* offlineActive{};
+template<class Fn> void withOffline(JNIEnv* env, Fn&& f) noexcept {
+    try {
+        std::lock_guard<std::mutex> guard(offlineMutex);
+        if (!offlineActive) {
+            require(!pipelinePtx.empty(),"SpectralGI has not been initialized");
+            auto next=std::make_unique<Renderer>();
+            next->gpu.open();
+            CurrentContext current(next->gpu.context);
+            next->initialize(pipelinePtx.data(),pipelinePtx.size());
+            next->initializeOffline();
+            offlineActive=next.release();
+        }
+        CurrentContext current(offlineActive->gpu.context);
+        f(*offlineActive);
+    } catch (const std::exception& e) {
+        if (!env->ExceptionCheck()) { jclass type=env->FindClass("java/lang/IllegalStateException"); if (type) env->ThrowNew(type,e.what()); }
+    } catch (...) {
+        if (!env->ExceptionCheck()) { jclass type=env->FindClass("java/lang/IllegalStateException"); if (type) env->ThrowNew(type,"unknown offline failure"); }
+    }
+}
+CameraBlock readCamera(JNIEnv* env,jfloatArray values) {
+    CameraBlock c{};
+    if (!values) return c;
+    const jsize n=std::min<jsize>(env->GetArrayLength(values),CAMERA_FLOATS);
+    env->GetFloatArrayRegion(values,0,n,c.data());
+    return c;
+}
 } // namespace
 
 extern "C" {
@@ -1481,6 +2152,7 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_init(JNIEnv* env,jclass,
         std::string ptx(n,'\0');
         env->GetByteArrayRegion(code,0,n,reinterpret_cast<jbyte*>(ptx.data()));
         if (env->ExceptionCheck()) return;
+        pipelinePtx=ptx;
         auto next=std::make_unique<Renderer>();
         try {
             next->gpu.open();
@@ -1588,6 +2260,150 @@ JNIEXPORT jintArray JNICALL Java_dev_spectralgi_NativeBridge_dlss(JNIEnv* env,jc
         if (result) env->SetIntArrayRegion(result,0,6,values);
     });
     return result;
+}
+
+// Offline rendering without the real-time renderer (title screen): only the programs the offline instance compiles.
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineSetup(JNIEnv* env,jclass,jbyteArray pipeline,jbyteArray programs) {
+    if (!pipeline || !programs) return;
+    auto bytes=[&](jbyteArray a) {
+        const jsize n=env->GetArrayLength(a);
+        std::string s(size_t(n),'\0');
+        env->GetByteArrayRegion(a,0,n,reinterpret_cast<jbyte*>(s.data()));
+        return s;
+    };
+    std::string p=bytes(pipeline), o=bytes(programs);
+    std::lock_guard<std::mutex> guard(offlineMutex);
+    if (pipelinePtx.empty()) pipelinePtx=p;
+    offlinePtxCode=o;
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlinePtx(JNIEnv* env,jclass,jbyteArray code) {
+    if (!code) return;
+    const jsize n=env->GetArrayLength(code);
+    std::string ptx(size_t(n),'\0');
+    env->GetByteArrayRegion(code,0,n,reinterpret_cast<jbyte*>(ptx.data()));
+    std::lock_guard<std::mutex> guard(offlineMutex);
+    offlinePtxCode=ptx;
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineReset(JNIEnv* env,jclass) {
+    withOffline(env,[&](Renderer& r) { r.reset(); });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineSection(JNIEnv* env,jclass,jint x,jint y,jint z,jobject quads,jint count) {
+    withOffline(env,[&](Renderer& r) {
+        require(count>=0,"negative quad count");
+        const auto* data=static_cast<const Quad*>(direct(env,quads,size_t(count)*sizeof(Quad)));
+        r.setSection(Key{x,y,z},data,unsigned(count));
+    });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineAtlas(JNIEnv* env,jclass,jint w,jint h,jobject pixels) {
+    withOffline(env,[&](Renderer& r) { r.setAtlas(w,h,static_cast<const unsigned char*>(direct(env,pixels,size_t(w)*h*4))); });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlinePbr(JNIEnv* env,jclass,jint w,jint h,jobject spec,jobject normal) {
+    withOffline(env,[&](Renderer& r) {
+        r.setPbr(w,h,static_cast<const unsigned char*>(direct(env,spec,size_t(w)*h*4)),static_cast<const unsigned char*>(direct(env,normal,size_t(w)*h*4)));
+    });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineOrigin(JNIEnv* env,jclass,jdouble x,jdouble z) {
+    withOffline(env,[&](Renderer& r) { r.setOrigin(x,z); });
+}
+// settings: maxDepth, rrDepth, lightSamples, bsdfSplits, splitDepth, splitBudget, dispersion, waterDispersion,
+// volumes, strict, fogDensity, fogHeight, fogFalloff, fogAnisotropy, waterTurbidity, filterRadius, clampRadiance, seed
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineBegin(JNIEnv* env,jclass,jint w,jint h,jfloatArray settings,
+                                                                    jfloatArray camera,jfloatArray previous,jboolean reset) {
+    withOffline(env,[&](Renderer& r) {
+        require(w>0 && h>0 && w<=16384 && h<=16384,"invalid offline resolution");
+        float s[25]{};
+        if (settings) env->GetFloatArrayRegion(settings,0,std::min<jsize>(25,env->GetArrayLength(settings)),s);
+        OfflineParams o{};
+        o.maxDepth=int(s[0]); o.rrDepth=std::max(1,int(s[1])); o.lightSamples=std::max(1,int(s[2]));
+        o.bsdfSplits=std::max(1,int(s[3])); o.splitDepth=int(s[4]); o.splitBudget=std::max(0,int(s[5]));
+        o.dispersion=s[6]!=0; o.waterDispersion=s[7]!=0; o.volumes=s[8]!=0; o.strict=s[9]!=0;
+        o.fogDensity=s[10]; o.fogHeight=s[11]; o.fogFalloff=s[12]; o.fogAnisotropy=s[13];
+        o.waterTurbidity=s[14]; o.filterRadius=s[15]; o.clampRadiance=s[16]; o.seed=unsigned(s[17]);
+        o.integrator=int(s[18]); o.mergeRadius=s[19]>0?s[19]:.05f; o.mergeAlpha=s[20]>0?s[20]:.75f;
+        o.largeStep=s[21]>0?s[21]:.3f; o.manifold=s[22]!=0;
+        o.cameraMedium=unsigned(s[23])|(unsigned(s[24])<<16);
+        if (o.strict) o.maxDepth=0;              // strict: Russian roulette only, never a bounce cap
+        const CameraBlock c=readCamera(env,camera), p=previous?readCamera(env,previous):c;
+        r.prepareOffline(w,h,o,c,p,reset!=JNI_FALSE);
+    });
+}
+JNIEXPORT jdouble JNICALL Java_dev_spectralgi_NativeBridge_offlineRender(JNIEnv* env,jclass,jint samples,jint x,jint y,jint w,jint h) {
+    double ms=0;
+    withOffline(env,[&](Renderer& r) { ms=r.renderOffline(samples,x,y,w,h); });
+    return ms;
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineRead(JNIEnv* env,jclass,jobject sum,jobject sumSq,jobject albedo,
+                                                                   jobject normal,jobject motion) {
+    withOffline(env,[&](Renderer& r) {
+        auto ptr=[&](jobject b) { return b ? static_cast<float*>(env->GetDirectBufferAddress(b)) : nullptr; };
+        r.readOffline(ptr(sum),ptr(sumSq),ptr(albedo),ptr(normal),ptr(motion));
+    });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_denoiseOidn(JNIEnv* env,jclass,jint w,jint h,jobject color,
+                                                                   jobject albedo,jobject normal,jobject output) {
+    try {
+        std::lock_guard<std::mutex> guard(offlineMutex);
+        auto ptr=[&](jobject b) { return b ? static_cast<float*>(env->GetDirectBufferAddress(b)) : nullptr; };
+        require(ptr(color) && ptr(output),"OIDN needs colour and output buffers");
+        oidn.denoise(w,h,ptr(color),ptr(albedo),ptr(normal),ptr(output));
+    } catch (const std::exception& e) {
+        if (!env->ExceptionCheck()) { jclass type=env->FindClass("java/lang/IllegalStateException"); if (type) env->ThrowNew(type,e.what()); }
+    }
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_denoiseTemporal(JNIEnv* env,jclass,jint w,jint h,jobject color,jobject albedo,
+        jobject normal,jobject motion,jobject previous,jobject output,jboolean first) {
+    withOffline(env,[&](Renderer& r) {
+        auto ptr=[&](jobject b) { return b ? static_cast<float*>(env->GetDirectBufferAddress(b)) : nullptr; };
+        require(ptr(color) && ptr(albedo) && ptr(normal) && ptr(output),"temporal denoiser needs colour, albedo, normal, output");
+        r.denoiseTemporal(w,h,ptr(color),ptr(albedo),ptr(normal),ptr(motion),ptr(previous),ptr(output),first!=JNI_FALSE);
+    });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineCpuStart(JNIEnv* env,jclass,jint threads) {
+    withOffline(env,[&](Renderer& r) {
+        HMODULE self{};
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(&Oidn::loadStatic),&self);
+        char path[MAX_PATH]{}; GetModuleFileNameA(self,path,MAX_PATH);
+        std::string dir(path); dir=dir.substr(0,dir.find_last_of("\\/")+1);
+        offline::cpuStart(r.exportCpuScene(),threads,dir);
+    });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineCpuStop(JNIEnv*,jclass) { offline::cpuStop(); }
+JNIEXPORT jint JNICALL Java_dev_spectralgi_NativeBridge_offlineCpuPasses(JNIEnv*,jclass) { return offline::cpuPasses(); }
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineAov(JNIEnv* env,jclass) {
+    withOffline(env,[&](Renderer& r) { r.aovPass(true); });
+}
+JNIEXPORT jint JNICALL Java_dev_spectralgi_NativeBridge_offlinePasses(JNIEnv*,jclass) {
+    std::lock_guard<std::mutex> guard(offlineMutex);
+    return offlineActive?offlineActive->offlinePasses():0;
+}
+JNIEXPORT jintArray JNICALL Java_dev_spectralgi_NativeBridge_offlineOverflow(JNIEnv* env,jclass) {
+    unsigned v[4]{};
+    if (offlineActive) withOffline(env,[&](Renderer& r) { r.readOverflow(v); });      // context + exception handling
+    unsigned c[4]{}; offline::cpuOverflow(c);
+    jint out[4]; for (int k=0;k<4;++k) out[k]=jint(v[k]+c[k]);
+    jintArray a=env->NewIntArray(4); env->SetIntArrayRegion(a,0,4,out);
+    return a;
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineCpuRead(JNIEnv* env,jclass,jobject sum,jobject sumSq,jobject albedo,jobject normal) {
+    auto ptr=[&](jobject b) { return b ? static_cast<float*>(env->GetDirectBufferAddress(b)) : nullptr; };
+    offline::cpuRead(ptr(sum),ptr(sumSq),ptr(albedo),ptr(normal));
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineClose(JNIEnv* env,jclass) {
+    std::lock_guard<std::mutex> guard(offlineMutex);
+    if (!offlineActive) return;
+    { CurrentContext current(offlineActive->gpu.context); delete offlineActive; }
+    offlineActive=nullptr;
+    (void)env;
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_postModule(JNIEnv* env,jclass,jbyteArray code) {
+    withRenderer(env,[&](Renderer& r) {
+        require(code!=nullptr,"post PTX is null");
+        const jsize n=env->GetArrayLength(code);
+        std::string ptx(size_t(n),'\0');
+        env->GetByteArrayRegion(code,0,n,reinterpret_cast<jbyte*>(ptx.data()));
+        if (!env->ExceptionCheck()) r.loadPost(ptx.c_str());
+    });
 }
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_nrcModule(JNIEnv* env,jclass,jbyteArray code) {
     withRenderer(env,[&](Renderer& r) {

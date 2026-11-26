@@ -16,31 +16,86 @@ public final class NativeBridge {
     private static boolean libraryLoaded;
     private NativeBridge() {}
 
+    /**
+     * Offline rendering without a world (title screen queue): the native library and the programs the offline
+     * instance compiles, without creating the real-time renderer (load() does that when a world starts).
+     */
+    public static synchronized void loadOffline() {
+        try {
+            loadLibrary();
+            offlineSetup(resource("pathtrace.ptx"), resource("offline.ptx"));
+        } catch (IOException | NoSuchAlgorithmException e) {
+            throw new IllegalStateException("Could not load the SpectralGI native renderer", e);
+        }
+    }
+
+    private static native void offlineSetup(byte[] pipelinePtx, byte[] offlinePtx);
+
     public static synchronized void load() {
         try {
-            if (!libraryLoaded) {
-                byte[] library = resource("spectralgi.dll");
-                byte[] digest = MessageDigest.getInstance("SHA-256").digest(library);
-                Path cache = Path.of(".spectralgi", "native", HexFormat.of().formatHex(digest)).toAbsolutePath();
-                Files.createDirectories(cache);
-                Path dll = cache.resolve("spectralgi.dll");
-                if (!Files.isRegularFile(dll) || !MessageDigest.isEqual(digest,
-                        MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(dll)))) {
+            loadLibrary();
+            init(resource("pathtrace.ptx"));
+            try {
+                nrcModule(resource("nrc.ptx"));
+            } catch (RuntimeException | IOException e) {
+                SpectralClient.LOG.warn("Neural radiance cache unavailable", e);
+            }
+            try {
+                offlinePtx(resource("offline.ptx"));
+            } catch (RuntimeException | IOException e) {
+                SpectralClient.LOG.warn("Offline programs unavailable", e);
+            }
+            try {
+                postModule(resource("post.ptx"));
+            } catch (RuntimeException | IOException e) {
+                SpectralClient.LOG.warn("Display kernels unavailable, using the OptiX fallback", e);
+            }
+        } catch (IOException | NoSuchAlgorithmException e) {
+            throw new IllegalStateException("Could not load the SpectralGI native renderer", e);
+        }
+    }
+
+    /** Extracts (content-checked) and loads the native library and its companions, once per process. */
+    private static void loadLibrary() throws IOException, NoSuchAlgorithmException {
+        if (libraryLoaded) return;
+        byte[] library = resource("spectralgi.dll");
+        byte[] digest = MessageDigest.getInstance("SHA-256").digest(library);
+        Path cache = Path.of(".spectralgi", "native", HexFormat.of().formatHex(digest)).toAbsolutePath();
+        Files.createDirectories(cache);
+        Path dll = cache.resolve("spectralgi.dll");
+        if (!Files.isRegularFile(dll) || !MessageDigest.isEqual(digest,
+                MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(dll)))) {
+            Path stage = Files.createTempFile(cache, "staging-", ".dll");
+            try {
+                Files.write(stage, library);
+                Files.move(stage, dll, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(stage);
+            }
+        }
+        // DLSS Ray Reconstruction: MSVC bridge + NVIDIA feature library next to the renderer DLL.
+        for (String extra : new String[]{"ngxbridge.dll", "nvngx_dlssd.dll", "tbb12.dll", "OpenImageDenoise_core.dll",
+                                 "OpenImageDenoise_device_cpu.dll", "OpenImageDenoise_device_cuda.dll", "OpenImageDenoise.dll", "embree4.dll"}) {
+            try (InputStream in = NativeBridge.class.getResourceAsStream(RESOURCE + extra)) {
+                if (in == null) continue;
+                Path target = cache.resolve(extra);
+                byte[] bytes = in.readAllBytes();
+                // Compare contents, not sizes: rebuilt DLLs can have exactly the same length.
+                if (!Files.isRegularFile(target) || !MessageDigest.isEqual(
+                        MessageDigest.getInstance("SHA-256").digest(bytes),
+                        MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(target)))) {
                     Path stage = Files.createTempFile(cache, "staging-", ".dll");
                     try {
-                        Files.write(stage, library);
-                        Files.move(stage, dll, StandardCopyOption.REPLACE_EXISTING);
+                        Files.write(stage, bytes);
+                        Files.move(stage, target, StandardCopyOption.REPLACE_EXISTING);
                     } finally {
                         Files.deleteIfExists(stage);
                     }
                 }
-                System.load(dll.toString());
-                libraryLoaded = true;
             }
-            init(resource("pathtrace.ptx"));
-        } catch (IOException | NoSuchAlgorithmException e) {
-            throw new IllegalStateException("Could not load the SpectralGI native renderer", e);
         }
+        System.load(dll.toString());
+        libraryLoaded = true;
     }
 
     private static byte[] resource(String name) throws IOException {
@@ -52,13 +107,66 @@ public final class NativeBridge {
 
     public static native void init(byte[] ptx);
     public static native void atlas(int width, int height, ByteBuffer rgba);
+    /** LabPBR _s (spec) and _n (normal) RGBA8 atlases with the block atlas layout (row 0 = top). */
+    public static native void pbrAtlas(int width, int height, ByteBuffer spec, ByteBuffer normal);
     public static native void section(int sx, int sy, int sz, ByteBuffer quads, int count);
     public static native void remove(int sx, int sy, int sz);
     public static native void reset();
     public static native double render(int glPbo, int width, int height, float[] camera,
                                        int flags, int bounces, int photonGrid);
+    /** Loads an equirectangular Radiance .hdr environment (top row = zenith). */
+    public static native void hdri(String path);
+    /** Most recent adapted exposure multiplier (0 before the first frame completes). */
+    public static native float exposure();
+    /** Emitters in the light-sampling table after the last render (diagnostics and tests). */
+    public static native int lightCount();
+    /** Mean temporal history length (frames) of the last resolved frame, for QA. */
+    public static native float historyLength();
     public static native void readback(ByteBuffer rgba);
     public static native void readLinear(ByteBuffer linearRgba);
     public static native void releasePbo(int glPbo);
+    /** Configures DLSS Ray Reconstruction for an output size; returns {optimal w, h, min w, h, max w, h}, or null (see dlssStatus). */
+    public static native int[] dlss(int outWidth, int outHeight, int quality);
+    public static native String dlssStatus();
+    /** Floating origin (blocks, X/Z): camera positions passed to render are relative to it. */
+    public static native void origin(double x, double z);
+    /** False after DLSS failed at run time (the renderer then uses the OptiX denoiser). */
+    public static native boolean dlssActive();
+    /** Loads the neural radiance cache training kernels (experimental). */
+    public static native void nrcModule(byte[] ptx);
+    /** Display and exposure CUDA kernels; without them the OptiX raygen versions run. */
+    public static native void postModule(byte[] ptx);
+
+    // ---- offline renderer (second native instance holding a snapshot scene)
+    /** PTX of the offline module (path tracing + GPU BPT/VCM/PPM/SPPM/PSSMLT). */
+    public static native void offlinePtx(byte[] ptx);
+    public static native void offlineReset();
+    public static native void offlineSection(int x, int y, int z, ByteBuffer quads, int count);
+    public static native void offlineAtlas(int width, int height, ByteBuffer rgba);
+    public static native void offlinePbr(int width, int height, ByteBuffer spec, ByteBuffer normal);
+    public static native void offlineOrigin(double x, double z);
+    /** settings: see OfflineSettings.toNative(); camera blocks as CameraFrame (relative to the origin). */
+    public static native void offlineBegin(int width, int height, float[] settings, float[] camera, float[] previous, boolean reset);
+    public static native double offlineRender(int samples, int x, int y, int width, int height);
+    public static native void offlineRead(ByteBuffer sum, ByteBuffer sumSq, ByteBuffer albedo, ByteBuffer normal, ByteBuffer motion);
+    public static native void offlineClose();
+    /** CPU workers (Embree) running the same offline integrator on the prepared scene; read adds their sums. */
+    public static native void offlineCpuStart(int threads);
+    public static native void offlineCpuStop();
+    /** Completed CPU iterations (BPT/VCM/PPM/SPPM) or mutations per pixel (MLT); path tracing: passes. */
+    public static native int offlineCpuPasses();
+    /** GPU passes of the offline renderer: samples (PT), iterations (BPT/VCM/PPM/SPPM), mutations per pixel (MLT). */
+    public static native int offlinePasses();
+    /** Denoiser AOVs + motion from a separate GPU first-hit pass (CPU-only renders); the image is not touched. */
+    public static native void offlineAov();
+    /** Storage limits hit (GPU + CPU): light vertices beyond 16, VCM vertex buffer, MLT splats beyond 32, VCM copy beyond 16. */
+    public static native int[] offlineOverflow();
+    public static native void offlineCpuRead(ByteBuffer sum, ByteBuffer sumSq, ByteBuffer albedo, ByteBuffer normal);
+    /** Intel Open Image Denoise (RT filter, HDR); float RGB buffers, albedo/normal optional (null). */
+    public static native void denoiseOidn(int width, int height, ByteBuffer color, ByteBuffer albedo, ByteBuffer normal, ByteBuffer output);
+    /** OptiX TEMPORAL_AOV denoiser for cinema frames: float3 colour/albedo/normal, float4 motion (previous pixel x, y,
+     *  -, valid), previous denoised frame (null on the first frame), float3 output. */
+    public static native void denoiseTemporal(int width, int height, ByteBuffer color, ByteBuffer albedo, ByteBuffer normal,
+                                              ByteBuffer motion, ByteBuffer previous, ByteBuffer output, boolean first);
     public static native void close();
 }

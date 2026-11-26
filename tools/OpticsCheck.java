@@ -1,3 +1,4 @@
+import dev.spectralgi.Contacts;
 import dev.spectralgi.NativeBridge;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -15,7 +16,7 @@ public final class OpticsCheck {
     }
     // Horizontal or sloped XZ sheet. The two heights apply at the two X endpoints.
     static void sheet(ByteBuffer q,float x0,float x1,float y0,float y1,float z0,float z1,int m,boolean up) {
-        u=m==1?.25f:.75f;
+        u=(m&255)==1||(m&255)==2?.25f:.75f;
         vertex(q,x0,y0,z0);
         if(up) { vertex(q,x0,y0,z1); vertex(q,x1,y1,z1); vertex(q,x1,y1,z0); }
         else { vertex(q,x1,y1,z0); vertex(q,x1,y1,z1); vertex(q,x0,y0,z1); }
@@ -466,7 +467,125 @@ public final class OpticsCheck {
             double slabView=total(snapshots(slabCam,1,12,24),reference(slabCam,1,12,3000),1);
             System.out.printf("Floor seen through a glass slab, real time / reference: %.4f%n",slabView);
             check(Math.abs(slabView-1)<.05,"The closed-form slab must match the stochastic interfaces");
-            System.out.println("PASS: production OptiX path, photon energy, water caustics, prism dispersion, total internal reflection, MIS, last-bounce weights, slab and water connections, haze, motion sharpness, lamp occlusion, environment rotation, reference restart, band consistency, triangle emitters, far coordinates, underwater sun, shadow haze, terminal coverage, first-interface split.");
+            // An unmasked lamp emits from every texel a path can hit, also where the texture's alpha is
+            // low: light sampling must see the same radiance (left half: white texel with alpha 0).
+            NativeBridge.reset();
+            NativeBridge.atlas(2,1,white);
+            q=buffer(200);
+            sheet(q,-40,40,0,0,-40,40,0,true);
+            u=.25f; vertex(q,-1.5f,3,-1.5f); u=.75f; vertex(q,1.5f,3,-1.5f); vertex(q,1.5f,3,1.5f); u=.25f; vertex(q,-1.5f,3,1.5f);
+            q.putInt(5|(24<<8));
+            q.flip(); NativeBridge.section(0,0,0,q,2);
+            float[] alphaCam=camera(.6f,1.6f,.5f,false,-1);
+            alphaCam[17]=0;
+            double alphaLamp=total(reference(alphaCam,1,5,1500),reference(alphaCam,1|64,5,1500),1);
+            System.out.printf("Unmasked lamp with low-alpha texels: NEE+MIS / BSDF-only %.4f%n",alphaLamp);
+            check(Math.abs(alphaLamp-1)<.03,"Light sampling and hits must see the same emitted radiance");
+            // Inside glass, 41.258 degrees from the exit face's normal: past green's and blue's critical
+            // angles (41.188, 41.061) but not red's (41.328). Red must still leave: (1-F) n^2 of the lamp.
+            NativeBridge.reset();
+            q=buffer(300);
+            sheet(q,-40,40,0,0,-40,40,1,false);
+            sheet(q,-40,40,2,2,-40,40,1,true);
+            sheet(q,-40,40,2.5f,2.5f,-40,40,5|(4<<8),false);
+            q.flip(); NativeBridge.section(0,0,0,q,3);
+            double exitAngle=Math.toRadians(41.258), nRed=1.51432;
+            float[] inside=camera(0,1,.0002f,false,-1);
+            inside[3]=(float)Math.sin(exitAngle); inside[4]=(float)Math.cos(exitAngle);
+            inside[6]=0; inside[8]=1; inside[9]=-inside[4]; inside[10]=inside[3]; inside[11]=0; inside[17]=0;
+            float[] leaving=render(inside,4);
+            float[] bare=camera(0,2.2f,.0002f,false,-1);
+            bare[4]=1; bare[17]=0;
+            float[] bareLamp=render(bare,4);
+            double cosI=Math.cos(exitAngle), sinT=nRed*Math.sin(exitAngle), cosT=Math.sqrt(1-sinT*sinT);
+            double rs=(nRed*cosI-cosT)/(nRed*cosI+cosT), rp=(cosI-nRed*cosT)/(cosI+nRed*cosT);
+            double redExpected=(1-.5*(rs*rs+rp*rp))*nRed*nRed*Math.exp(-.008/cosI);
+            double red=total(leaving,bareLamp,0), stray=(total(leaving,bareLamp,1)+total(leaving,bareLamp,2))/Math.max(red,1e-9);
+            System.out.printf("Glass to air at 41.258 deg: red / lamp %.4f (Fresnel %.4f), green+blue / red %.4f%n",red,redExpected,stray);
+            check(Math.abs(red/redExpected-1)<.06 && stray<.02,"Total reflection must be decided per band");
+            // Night: the moon's mirror image in flat water, seen within 0.03 degrees of the mirror direction.
+            // The reflected camera path never sees the key light's disc itself (the glossy highlight replaces
+            // it), so the highlight must exist for the moon as it does for the sun.
+            scene(true,false);
+            double moonAngle=Math.toRadians(40);
+            float[] moonCam=camera(0,6,.0005f,false,-1);
+            moonCam[3]=(float)Math.sin(moonAngle); moonCam[4]=-(float)Math.cos(moonAngle);
+            moonCam[6]=0; moonCam[8]=1; moonCam[9]=(float)Math.cos(moonAngle); moonCam[10]=(float)Math.sin(moonAngle); moonCam[11]=0;
+            moonCam=wide(moonCam);
+            moonCam[14]=-(float)Math.sin(moonAngle); moonCam[15]=-(float)Math.cos(moonAngle); moonCam[17]=0; moonCam[24]=1;
+            float[] moonlit=frames(moonCam,0,5,64);
+            scene(true,false);      // a fresh scene: the temporal history of the moonlit frames must not leak in
+            moonCam[24]=0;
+            float[] moonless=frames(moonCam,0,5,64);
+            double mirrored=0,dark=0;
+            for(int y=H/5;y<H-H/5;y++) for(int x=W/5;x<W-W/5;x++) { mirrored+=moonlit[4*(y*W+x)+1]; dark+=moonless[4*(y*W+x)+1]; }
+            int roi=(H-2*(H/5))*(W-2*(W/5));
+            System.out.printf("Moon mirrored in flat water: mean green radiance with the moon %.5f, without %.5f%n",mirrored/roi,dark/roi);
+            check(mirrored>20*dark && mirrored>0,"The moon's reflection in water must not be dropped");
+            // Three different transmissive blocks stacked face to face (red glass, ice, blue glass). The
+            // game draws two coplanar quads on each shared face; Contacts marks them as the mod does.
+            // Seen straight through, the stack must transmit Fresnel x Beer of its real layers, whichever
+            // of the two quads comes first: no layer of air between them, no medium left behind in the air below.
+            NativeBridge.reset();
+            NativeBridge.atlas(2,1,white);
+            q=buffer(100);
+            sheet(q,-.5f,.5f,0,0,-.5f,.5f,5|(4<<8),true);
+            q.flip(); NativeBridge.section(0,0,0,q,1);
+            float[] stackCam=camera(0,6,.02f,false,-1);
+            stackCam[17]=0;
+            float[] stackLamp=render(stackCam,0);
+            final int redGlass=2|(0xd03030<<8), blueGlass=2|(0x3030d0<<8), iceBlock=6;
+            double nGlass=1.51852, nIce=1.3098, airGlass=Math.pow((nGlass-1)/(nGlass+1),2), glassIce=Math.pow((nGlass-nIce)/(nGlass+nIce),2);
+            double strong=-Math.log(.15+.845*0x30/255.0), weak=-Math.log(.15+.845*0xd0/255.0);
+            double[] layers={weak+.060+strong,strong+.025+strong,strong+.010+weak};
+            for(int order=0;order<2;order++) {
+                NativeBridge.reset();
+                q=buffer(700);
+                sheet(q,-.5f,.5f,0,0,-.5f,.5f,5|(4<<8),true);
+                sheet(q,-40,40,2,2,-40,40,redGlass,false);
+                if(order==0) sheet(q,-40,40,2.5f,2.5f,-40,40,redGlass,true);
+                sheet(q,-40,40,2.5f,2.5f,-40,40,iceBlock,false);
+                if(order==1) sheet(q,-40,40,2.5f,2.5f,-40,40,redGlass,true);
+                if(order==0) sheet(q,-40,40,3,3,-40,40,iceBlock,true);
+                sheet(q,-40,40,3,3,-40,40,blueGlass,false);
+                if(order==1) sheet(q,-40,40,3,3,-40,40,iceBlock,true);
+                sheet(q,-40,40,3.5f,3.5f,-40,40,blueGlass,true);
+                q.flip();
+                Contacts.Index faces=new Contacts.Index();
+                Contacts.add(faces,q,7,0);
+                Contacts.mark(q,faces,null);
+                NativeBridge.section(0,0,0,q,7);
+                float[] live=render(stackCam,0), exact=reference(stackCam,16,5,400);
+                double worst=0;
+                StringBuilder line=new StringBuilder();
+                for(int ch=0;ch<3;ch++) {
+                    double law=Math.pow(1-airGlass,2)*Math.pow(1-glassIce,2)*Math.exp(-.5*layers[ch]);
+                    double shown=total(live,stackLamp,ch), converged=total(exact,stackLamp,ch);
+                    worst=Math.max(worst,Math.max(Math.abs(shown/law-1),Math.abs(converged/law-1)));
+                    line.append(String.format(" %s %.4f / %.4f / %.4f",ch==0?"R":ch==1?"G":"B",shown,converged,law));
+                }
+                System.out.printf("Red glass, ice, blue glass in contact (quad order %d), real time / reference / Fresnel-Beer:%s%n",order,line);
+                check(worst<.03,"Adjacent transmissive blocks must act as one interface per shared face");
+            }
+            // A lamp seen obliquely through a thick glass slab, and a ceiling-wide lamp above one: light
+            // sampling must connect along the refracted path (the light crosses the slab 0.3 block away
+            // from the straight line at 55 degrees), with the matching density on both MIS sides.
+            for(int wide=0;wide<2;wide++) {
+                NativeBridge.reset();
+                q=buffer(400);
+                sheet(q,-60,60,0,0,-60,60,0,true);
+                sheet(q,-60,60,2.5f,2.5f,-60,60,1,true);
+                sheet(q,-60,60,1.5f,1.5f,-60,60,1,false);
+                if(wide==1) sheet(q,-40,40,4.5f,4.5f,-40,40,5|(24<<8),false);
+                else sheet(q,4.5f,7.5f,4.5f,4.5f,-1.5f,1.5f,5|(24<<8),false);
+                q.flip(); NativeBridge.section(0,0,0,q,4);
+                float[] oblique=camera(.6f,1.2f,.6f,false,-1);
+                oblique[17]=0;
+                double through=total(snapshots(oblique,0,5,24),snapshots(oblique,64,5,48),1);
+                System.out.printf("Floor under a 1-block glass slab, %s: light sampling+MIS / BSDF-only %.4f%n",wide==1?"lamp 80 blocks wide":"lamp 6 blocks to the side",through);
+                check(Math.abs(through-1)<.04,"Lamp connections through a slab must follow the refracted path");
+            }
+            System.out.println("PASS: production OptiX path, photon energy, water caustics, prism dispersion, total internal reflection, MIS, last-bounce weights, slab and water connections, haze, motion sharpness, lamp occlusion, environment rotation, reference restart, band consistency, triangle emitters, far coordinates, underwater sun, shadow haze, terminal coverage, first-interface split, lamp texels, per-band total reflection, moon glitter, shared faces, refracted lamp connections.");
         } finally { NativeBridge.close(); }
     }
 }

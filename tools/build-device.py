@@ -89,12 +89,14 @@ def compile_ptx(sdk):
         def checked(result):
             if result: raise RuntimeError(f"NVRTC error {result}")
         # pathtrace.cu: OptiX programs. nrc.cu: plain CUDA kernels (neural radiance cache training).
-        for source,extra in (("pathtrace.cu",["--device-as-default-execution-space"]),("nrc.cu",[])):
+        # compute_75 PTX: JIT-compiled by the driver for every RTX GPU (Turing and newer).
+        for source,extra,arch in (("pathtrace.cu",["--device-as-default-execution-space"],"compute_75"),("nrc.cu",[],"compute_75"),
+                                  ("post.cu",[],"compute_75"),("offline.cu",["--device-as-default-execution-space"],"compute_75")):
             p=ctypes.c_void_p()
             code=PROJECT/"native"/source
             checked(api.nvrtcCreateProgram(ctypes.byref(p),code.read_bytes(),source.encode(),0,None,None))
             try:
-                opts=["--std=c++17","--gpu-architecture=compute_86","--use_fast_math",*extra,
+                opts=["--std=c++17","--gpu-architecture="+arch,"--use_fast_math",*extra,
                       "-I"+str(PROJECT/"native"),"-I"+str(sdk/"optix"/"include"),"-I"+str(sdk/"cuda"/"include")]
                 args=(ctypes.c_char_p * len(opts))(*[str.encode(s) for s in opts])
                 result=api.nvrtcCompileProgram(p,len(opts),args)

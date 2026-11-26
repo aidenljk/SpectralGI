@@ -63,14 +63,17 @@ public final class SectionMesh {
                 int c = colors[brightest];
                 tint = channel(c & 255, shade) | channel((c >>> 8) & 255, shade) << 8 | channel((c >>> 16) & 255, shade) << 16;
             }
+            int material = atlas.at(sumU * .25f, sumV * .25f, ordinary);
+            // The vertex alpha of transmissive blocks is reserved for Contacts (255 = no shared face).
+            int kind = material & 255;
+            boolean medium = kind == 1 || kind == 2 || kind == 3 || kind == 6;
             for (int i = 0; i < 4; ++i) {
                 int at = base + i * stride;
                 out.putLong(in.getLong(at + pos));
                 out.putInt(in.getInt(at + pos + 8));
                 out.putFloat(in.getFloat(at + uv)).putFloat(in.getFloat(at + uv + 4));
-                out.putInt((colors[i] & 0xff000000) | tint);
+                out.putInt((medium ? 0xff000000 : colors[i] & 0xff000000) | tint);
             }
-            int material = atlas.at(sumU * .25f, sumV * .25f, ordinary);
             // Water media absorb according to their biome tint (sRGB, R in the high byte).
             if (material == 3 && chromatic)
                 material |= ((tint & 255) << 16 | (tint & 0xff00) | (tint >>> 16) & 255) << 8;
@@ -98,9 +101,26 @@ public final class SectionMesh {
         return Math.min(255, Math.round(value / shade));
     }
 
-    void write(ByteBuffer staging) {
+    private Contacts.Index faces;
+
+    /** Faces of transmissive blocks, indexed on first use (render thread only). */
+    Contacts.Index faces() {
+        if (faces == null) {
+            faces = new Contacts.Index();
+            int base = 0;
+            for (byte[] layer : layers) {
+                Contacts.add(faces, ByteBuffer.wrap(layer).order(ByteOrder.nativeOrder()), layer.length / QUAD_BYTES, base);
+                base += layer.length;
+            }
+        }
+        return faces;
+    }
+
+    /** neighbours: the face indices of the sections at -x, +x, -y, +y, -z, +z (null where unknown). */
+    void write(ByteBuffer staging, Contacts.Index[] neighbours) {
         staging.clear();
         for (byte[] layer : layers) staging.put(layer);
         staging.flip();
+        Contacts.mark(staging, faces(), neighbours);
     }
 }

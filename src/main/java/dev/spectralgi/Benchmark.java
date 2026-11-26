@@ -26,6 +26,8 @@ final class Benchmark {
     private final Path directory = Path.of(System.getProperty("spectralgi.qaDir", "spectralgi-qa")).toAbsolutePath();
     private final String view = System.getProperty("spectralgi.qaView", "");
     private final boolean flight = Boolean.getBoolean("spectralgi.qaFlight");
+    // Continuous yaw (degrees/second) during the measured frames: captures motion behaviour.
+    private final float pan = Settings.number("qaPan", 0, -360, 360);
     private boolean flying;
     private double initialZ;
     private int peakQuads;
@@ -47,6 +49,10 @@ final class Benchmark {
             if (flight && client.isInSingleplayer()) startForestFlight(client);
             String selectedView=suite?SHOTS[shotIndex].view():view;
             if (suite) SpectralClient.qaFlags(SHOTS[shotIndex].flags());
+            // Optional fixed world time (ticks) for night / dusk lighting captures.
+            int worldTime=Settings.integer("qaWorldTime", -1, -1, 23999);
+            if (worldTime >= 0 && client.isInSingleplayer())
+                client.player.networkHandler.sendChatCommand("time set " + worldTime);
             if (client.isInSingleplayer() && java.util.Set.of("overview", "water", "glass", "gallery", "underwater").contains(selectedView))
                 client.player.networkHandler.sendChatCommand("function spectral_atrium:" + selectedView);
         }
@@ -58,7 +64,7 @@ final class Benchmark {
             client.scheduleStop();
             return;
         }
-        if (!traced || client.currentScreen != null || previous == 0) return;
+        if (!traced || (client.currentScreen != null && !(client.currentScreen instanceof SettingsScreen) && !(client.currentScreen instanceof OfflineSettingsScreen) && !(client.currentScreen instanceof RenderQueueScreen) && !(client.currentScreen instanceof JobScreen)) || previous == 0) return;
         int count = Scene.count();
         if (count != lastCount || Scene.pending()) {
             stable = now;
@@ -72,6 +78,7 @@ final class Benchmark {
             initialZ = client.player.getZ();
         }
         if (flight && samples % 20 == 0) peakQuads=Math.max(peakQuads,Scene.quads());
+        if (pan != 0) client.player.setYaw(client.player.getYaw() + (float)(pan * (now - previous) * 1e-9));
         wall[samples] = (now - previous) * 1e-6;
         minWidth=Math.min(width,minWidth); maxWidth=Math.max(width,maxWidth);
         gpu[samples] = gpuMs;
@@ -94,9 +101,13 @@ final class Benchmark {
                     samples, client.getFramebuffer().viewportWidth, client.getFramebuffer().viewportHeight,
                     width, height, transfer, count, Scene.quads(), flags, bounces, photonGrid, percentile(wall,.50),
                     percentile(wall,.95), percentile(gpu,.50), percentile(gpu,.95), 1000.0/Arrays.stream(wall).average().orElseThrow());
+            long over=Arrays.stream(wall).filter(ms -> ms > 1000.0/60).count();
+            summary+=String.format(Locale.ROOT,"wall_p99_ms=%.3f optix_p99_ms=%.3f over_16.7ms_pct=%.1f%n",
+                                   percentile(wall,.99),percentile(gpu,.99),100.0*over/samples);
             if (flying) summary+=String.format(Locale.ROOT,"flight_distance_blocks=%.1f peak_resident_quads=%d%n",
                                                Math.abs(initialZ-client.player.getZ()),peakQuads);
             summary+=String.format(Locale.ROOT,"internal_width_range=%d..%d%n",minWidth,maxWidth);
+            summary+=String.format(Locale.ROOT,"exposure=%.4f history=%.2f%n",NativeBridge.exposure(),NativeBridge.historyLength());
             Files.writeString(target.resolve("summary.txt"), summary);
             saved=true;
             SpectralClient.LOG.info("QA COMPLETE {}", summary.trim());

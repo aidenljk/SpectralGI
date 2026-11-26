@@ -68,6 +68,13 @@ public final class Scene {
                 current.put(key, mesh);
                 pending.add(key);
             }
+            // Faces shared with a block of this section carry its medium (Contacts): refresh the
+            // resident neighbours that have transmissive faces on the common boundary.
+            for (int side = 0; side < 6; ++side) {
+                long next = neighbour(key, side);
+                SectionMesh other = gpu.get(next);
+                if (other != null && other.faces().touches(side ^ 1) && current.get(next) != null) pending.add(next);
+            }
         }
         int x = pos.getX() >> 4, y = pos.getY() >> 4, z = pos.getZ() >> 4;
         if (x != lastX || y != lastY || z != lastZ) {
@@ -89,15 +96,58 @@ public final class Scene {
                 if (staging != null) MemoryUtil.memFree(staging);
                 staging = MemoryUtil.memAlloc(bytes + bytes / 4).order(ByteOrder.nativeOrder());
             }
-            mesh.write(staging);
+            Contacts.Index[] around = new Contacts.Index[6];
+            for (int side = 0; side < 6; ++side) {
+                SectionMesh other = current.get(neighbour(k, side));
+                if (other != null) around[side] = other.faces();
+            }
+            mesh.write(staging, around);
             NativeBridge.section(ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k),
                     staging, mesh.quadCount);
+            if (Cinema.recording()) {
+                ByteBuffer copy = ByteBuffer.allocateDirect(mesh.quadCount * SectionMesh.QUAD_BYTES).order(ByteOrder.nativeOrder());
+                ByteBuffer src = staging.duplicate(); src.position(0).limit(copy.capacity()); copy.put(src).flip();
+                synchronized (Cinema.pendingChanges) {
+                    Cinema.pendingChanges.add(new SceneSnapshot.Section(ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k),
+                            ChunkSectionPos.unpackZ(k), mesh.quadCount, copy));
+                }
+            }
             SectionMesh prev = gpu.put(k, mesh);
             if (prev != null) prev.resident = false;
             mesh.resident = true;
             pending.remove(k);
             if (++n >= UPLOADS || System.nanoTime() - start > 2_000_000L) break;
         }
+    }
+
+    /** Packed copies (shared-face media included) of every built section within `radius` sections of the camera. */
+    static java.util.List<SceneSnapshot.Section> snapshot(int radius) {
+        var out = new ArrayList<SceneSnapshot.Section>();
+        for (var e : current.entrySet()) {
+            long k = e.getKey();
+            if (Math.abs(ChunkSectionPos.unpackX(k) - lastX) > radius || Math.abs(ChunkSectionPos.unpackZ(k) - lastZ) > radius
+                    || Math.abs(ChunkSectionPos.unpackY(k) - lastY) > Math.max(radius, Y_RADIUS)) continue;
+            SectionMesh mesh = e.getValue();
+            if (mesh == null || mesh.quadCount == 0) continue;
+            Contacts.Index[] around = new Contacts.Index[6];
+            for (int side = 0; side < 6; ++side) {
+                SectionMesh other = current.get(neighbour(k, side));
+                if (other != null) around[side] = other.faces();
+            }
+            ByteBuffer buffer = ByteBuffer.allocateDirect(mesh.quadCount * SectionMesh.QUAD_BYTES + 64).order(ByteOrder.nativeOrder());
+            mesh.write(buffer, around);
+            ByteBuffer exact = ByteBuffer.allocateDirect(mesh.quadCount * SectionMesh.QUAD_BYTES).order(ByteOrder.nativeOrder());
+            ByteBuffer src = buffer.duplicate(); src.position(0).limit(exact.capacity()); exact.put(src).flip();
+            out.add(new SceneSnapshot.Section(ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k), mesh.quadCount, exact));
+        }
+        return out;
+    }
+
+    /** side: 2*axis for the section before this one along x, y or z, 2*axis+1 for the one after it. */
+    private static long neighbour(long k, int side) {
+        int step = (side & 1) == 0 ? -1 : 1, axis = side >> 1;
+        return ChunkSectionPos.asLong(ChunkSectionPos.unpackX(k) + (axis == 0 ? step : 0),
+                ChunkSectionPos.unpackY(k) + (axis == 1 ? step : 0), ChunkSectionPos.unpackZ(k) + (axis == 2 ? step : 0));
     }
 
     private static void evict(long k) {

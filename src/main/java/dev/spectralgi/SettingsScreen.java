@@ -1,0 +1,127 @@
+package dev.spectralgi;
+
+import java.util.function.Supplier;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.widget.ButtonWidget;
+import net.minecraft.screen.ScreenTexts;
+import net.minecraft.text.Text;
+
+/**
+ * F7: renderer options. The panel is centred and sized from the current GUI scale, the game keeps running
+ * behind it (no pause, no blur) so every change is visible at once; saved when the screen closes.
+ */
+final class SettingsScreen extends Screen {
+    private static final int[] QUALITY = {-1, 0, 1, 2, 3, 5};
+    private static final String[] QUALITY_KEYS = {"performance", "balanced", "quality", "ultra_performance", "", "dlaa"};
+    private static final String[] DENOISERS = {"off", "optix", "dlss"};
+    private static final float[] HAZE = {0, .004f, .01f, .02f, .05f};
+    private static final int ROWS = 7, ROW = 24, TITLE = 22, STATUS = 16;
+    private final Screen parent;
+    private int panelLeft, panelTop, panelRight, panelBottom;
+
+    SettingsScreen(Screen parent) {
+        super(dev.spectralgi.Lang.text("spectralgi.settings.title"));
+        this.parent = parent;
+    }
+
+    @Override
+    protected void init() {
+        // Two columns of at most 180 px that always fit, the whole block centred vertically.
+        int column = Math.max(90, Math.min(180, (width - 24) / 2 - 4));
+        int content = TITLE + ROWS * ROW + STATUS + ROW;
+        int top = Math.max(4, (height - content) / 2);
+        int left = width / 2 - column - 4, right = width / 2 + 4;
+        panelLeft = left - 8; panelRight = right + column + 8;
+        panelTop = top - 6; panelBottom = top + content + 2;
+        int y = top + TITLE;
+        option(left, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.denoiser",
+                       dev.spectralgi.Lang.text("spectralgi.denoiser." + DENOISERS[SpectralClient.denoiser])),
+               () -> { SpectralClient.denoiser = (SpectralClient.denoiser + 1) % 3; Settings.put("denoiser", SpectralClient.denoiser); });
+        option(right, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.dlss_mode", SpectralClient.dlssQuality < 0
+                       ? dev.spectralgi.Lang.text("spectralgi.dlss.auto") : dev.spectralgi.Lang.text("spectralgi.dlss." + QUALITY_KEYS[SpectralClient.dlssQuality])),
+               () -> { SpectralClient.dlssQuality = next(QUALITY, SpectralClient.dlssQuality); Settings.put("dlssQuality", SpectralClient.dlssQuality); });
+        y += ROW;
+        option(left, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.bounces", SpectralClient.bounces),
+               () -> { SpectralClient.bounces = SpectralClient.bounces >= 12 ? 2 : SpectralClient.bounces + 1; Settings.put("bounces", SpectralClient.bounces); });
+        flag(right, y, column, "gi", 1);
+        y += ROW;
+        flag(left, y, column, "caustics", 2);
+        flag(right, y, column, "dispersion", 4);
+        y += ROW;
+        option(left, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.haze", CameraFrame.haze == 0 ? ScreenTexts.OFF
+                       : Text.literal(String.format("%.3f", CameraFrame.haze))),
+               () -> { CameraFrame.haze = next(HAZE, CameraFrame.haze); Settings.put("haze", CameraFrame.haze); });
+        option(right, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.exposure", String.format("%+.1f", CameraFrame.ev)),
+               () -> { CameraFrame.ev = CameraFrame.ev >= 2 ? -2 : CameraFrame.ev + .5f; Settings.put("exposure", CameraFrame.ev); });
+        y += ROW;
+        option(left, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.reference", ScreenTexts.onOrOff(SpectralClient.reference)),
+               () -> { SpectralClient.reference = !SpectralClient.reference; Settings.put("reference", SpectralClient.reference); });
+        option(right, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.neural_cache", ScreenTexts.onOrOff(SpectralClient.neuralCache)),
+               () -> { SpectralClient.neuralCache = !SpectralClient.neuralCache; Settings.put("neuralCache", SpectralClient.neuralCache); });
+        y += ROW;
+        addDrawableChild(ButtonWidget.builder(dev.spectralgi.Lang.text("spectralgi.settings.photo"), b -> PhotoMode.capture(client))
+                .dimensions(left, y, column, 20).build());
+        addDrawableChild(ButtonWidget.builder(dev.spectralgi.Lang.text("spectralgi.settings.queue"), b -> client.setScreen(new RenderQueueScreen(this)))
+                .dimensions(right, y, column, 20).build());
+        y += ROW;
+        addDrawableChild(ButtonWidget.builder(dev.spectralgi.Lang.text("spectralgi.settings.cinema"), b -> client.setScreen(new CinemaScreen(this)))
+                .dimensions(left, y, column, 20).build());
+        addDrawableChild(ButtonWidget.builder(dev.spectralgi.Lang.text("spectralgi.settings.offline"), b -> client.setScreen(new OfflineSettingsScreen(this, OfflineSettings.defaults())))
+                .dimensions(right, y, column, 20).build());
+        y += ROW + STATUS;
+        addDrawableChild(ButtonWidget.builder(dev.spectralgi.Lang.text("spectralgi.settings.reset"), b -> { resetDefaults(); clearAndInit(); })
+                .dimensions(left, y, column, 20).build());
+        addDrawableChild(ButtonWidget.builder(ScreenTexts.DONE, b -> close()).dimensions(right, y, column, 20).build());
+    }
+
+    private void resetDefaults() {
+        SpectralClient.denoiser = 2; SpectralClient.dlssQuality = -1; SpectralClient.bounces = 5; SpectralClient.flags = 7;
+        SpectralClient.reference = false; SpectralClient.neuralCache = false; CameraFrame.haze = 0; CameraFrame.ev = 0;
+        for (String key : new String[]{"denoiser", "dlssQuality", "bounces", "flags", "reference", "neuralCache", "haze", "exposure"})
+            Settings.remove(key);
+    }
+
+    private void option(int x, int y, int w, Supplier<Text> label, Runnable action) {
+        addDrawableChild(ButtonWidget.builder(label.get(), b -> { action.run(); b.setMessage(label.get()); })
+                .dimensions(x, y, w, 20).build());
+    }
+
+    private void flag(int x, int y, int w, String name, int bit) {
+        option(x, y, w, () -> dev.spectralgi.Lang.text("spectralgi.settings." + name, ScreenTexts.onOrOff((SpectralClient.flags & bit) != 0)),
+               () -> { SpectralClient.flags ^= bit; Settings.put("flags", SpectralClient.flags); });
+    }
+
+    private static int next(int[] values, int current) {
+        for (int i = 0; i < values.length; ++i) if (values[i] == current) return values[(i + 1) % values.length];
+        return values[0];
+    }
+
+    private static float next(float[] values, float current) {
+        for (int i = 0; i < values.length; ++i) if (Math.abs(values[i] - current) < 1e-6f) return values[(i + 1) % values.length];
+        return values[0];
+    }
+
+    @Override
+    public boolean shouldPause() { return false; }
+
+    /** Only a translucent panel behind the controls: the traced scene stays sharp and live. */
+    @Override
+    public void renderBackground(DrawContext context, int mouseX, int mouseY, float delta) {
+        context.fill(panelLeft, panelTop, panelRight, panelBottom, 0xA0101418);
+    }
+
+    @Override
+    public void render(DrawContext context, int mouseX, int mouseY, float delta) {
+        super.render(context, mouseX, mouseY, delta);
+        context.drawCenteredTextWithShadow(textRenderer, title, width / 2, panelTop + 10, 0xFFFFFF);
+        context.drawCenteredTextWithShadow(textRenderer, Text.literal(SpectralClient.statusLine()), width / 2,
+                panelBottom - ROW - STATUS + 2, 0xA0A0A0);
+    }
+
+    @Override
+    public void close() {
+        Settings.save();
+        if (client != null) client.setScreen(parent);
+    }
+}

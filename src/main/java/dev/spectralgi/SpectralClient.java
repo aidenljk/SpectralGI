@@ -1,7 +1,9 @@
 package dev.spectralgi;
 
 import java.nio.ByteBuffer;
+import java.nio.file.Path;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.render.Camera;
 import net.minecraft.client.render.RenderTickCounter;
 import net.minecraft.client.render.chunk.ChunkBuilder;
@@ -18,6 +20,7 @@ import static org.lwjgl.opengl.GL33C.*;
 public final class SpectralClient {
     static final Logger LOG = LoggerFactory.getLogger("SpectralGI");
     static volatile Materials materials;
+    private static volatile PbrAtlas pbr;
     private static SpriteAtlasTexture blockAtlas;
     private static int atlasWidth, atlasHeight;
     private static boolean atlasDirty;
@@ -26,10 +29,73 @@ public final class SpectralClient {
     private static final Resolution resolution = new Resolution();
     private static final float scale = Settings.number("scale", .80f, .2f, 1);
     private static final int maxWidth = Settings.integer("maxWidth", 1280, 160, 7680);
-    private static int flags = Settings.integer("flags", 7, 0, 7);
-    private static final int bounces = Settings.integer("bounces", 5, 2, 12);
+    static int flags = Settings.integer("flags", 7, 0, 31);
+    static int bounces = Settings.integer("bounces", 5, 2, 12);
+    // 0 = no denoiser, 1 = OptiX HDR denoiser, 2 = DLSS Ray Reconstruction (falls back to OptiX).
+    static int denoiser = Settings.integer("denoiser", Boolean.parseBoolean(System.getProperty("spectralgi.denoise", "true")) ? 2 : 0, 0, 2);
+    // NVSDK_NGX_PerfQuality_Value: 0 performance, 1 balanced, 2 quality, 3 ultra performance, 5 DLAA;
+    // -1 = automatic: the mode follows the GPU frame-time budget.
+    static int dlssQuality = Settings.integer("dlssQuality", -1, -1, 5);
+    private static final int[] AUTO_MODES = {2, 1, 0, 3};   // quality ... ultra performance
+    private static final double[] UPSCALE = {1.5, 1.724, 2.0, 3.0};   // output / render size per auto mode
+    private static final String[] AUTO_NAMES = {"Quality", "Balanced", "Performance", "Ultra Performance"};
+    private static final double budget = Settings.number("budgetMs", 15, 4, 50);
+    private static int autoLevel = 2, autoSamples;
+    private static double autoAverage;
+    private static long autoChanged;
+    static boolean neuralCache = Settings.flag("neuralCache", false);
+    static String dlssStatus = "DLSS not requested";
+    private static int dlssW, dlssH, dlssQ = -1;
+    private static int[] dlssSizes;   // optimal w, h, min w, h, max w, h
+    private static boolean dlssOn, settingsDown;
+    private static final boolean QA_SETTINGS = Boolean.getBoolean("spectralgi.qaSettings");
+    private static int qaSettingsFrames;
+    private static final boolean QA_OFFLINE = Boolean.getBoolean("spectralgi.qaOffline");
+    private static final boolean QA_PHOTO = Boolean.getBoolean("spectralgi.qaPhoto");
+    private static final boolean QA_QUEUE = Boolean.getBoolean("spectralgi.qaQueue");
+    private static final boolean QA_CINEMA = Boolean.getBoolean("spectralgi.qaCinema");
+    private static int qaCinemaFrames;
+    private static int qaQueueFrames;
+    private static int qaPhotoFrames;
+    private static int qaOfflineFrames;
+
+    /** QA: opens the offline settings, clicks options, scrolls the list, closes (saves) and logs each step. */
+    private static void qaOffline(MinecraftClient client) {
+        int f = ++qaOfflineFrames;
+        if (f == 120) client.setScreen(new OfflineSettingsScreen(null, (RenderQueue.Job)null));
+        if (!(client.currentScreen instanceof OfflineSettingsScreen screen)) return;
+        java.util.List<net.minecraft.client.gui.widget.ButtonWidget> buttons = new java.util.ArrayList<>();
+        for (var child : screen.children()) collect(child, buttons);
+        if (f == 140 || f == 180) {
+            LOG.info("QA offline: {} buttons, integrator={}, strict={}, samples={}", buttons.size(), screen.s.integrator, screen.s.strict, screen.s.samples);
+            for (int i = 0; i < Math.min(4, buttons.size()); ++i) LOG.info("QA offline: button {} '{}' at {},{}", i, buttons.get(i).getMessage().getString(), buttons.get(i).getX(), buttons.get(i).getY());
+        }
+        if (f == 150 || f == 155 || f == 160) for (int i = 0; i < Math.min(3, buttons.size()); ++i) {
+            var b = buttons.get(i);
+            double x = b.getX() + b.getWidth() / 2.0, y = b.getY() + b.getHeight() / 2.0;
+            boolean hit = screen.mouseClicked(x, y, 0);
+            screen.mouseReleased(x, y, 0);
+            LOG.info("QA offline: click {} -> handled={} label='{}'", i, hit, b.getMessage().getString());
+        }
+        if (f == 190) {
+            boolean scrolled = screen.mouseScrolled(screen.width / 2.0, screen.height / 2.0, 0, -10);
+            LOG.info("QA offline: scrolled={} first button now at y={}", scrolled, buttons.isEmpty() ? -1 : buttons.get(0).getY());
+        }
+        if (f == 230) {
+            if (Boolean.getBoolean("spectralgi.qaOfflineClose")) screen.close(); else Settings.saveOfflineDefaults(screen.s);
+            LOG.info("QA offline: saved defaults integrator={} strict={} samples={}", Settings.offlineDefaults().integrator,
+                    Settings.offlineDefaults().strict, Settings.offlineDefaults().samples);
+        }
+    }
+
+    private static void collect(net.minecraft.client.gui.Element e, java.util.List<net.minecraft.client.gui.widget.ButtonWidget> out) {
+        if (e instanceof net.minecraft.client.gui.widget.ButtonWidget b) { out.add(b); return; }
+        if (e instanceof net.minecraft.client.gui.ParentElement p) for (var c : p.children()) collect(c, out);
+    }
     private static final int photons = Settings.integer("photonGrid", 320, 16, 1024);
-    private static final boolean denoise = Boolean.parseBoolean(System.getProperty("spectralgi.denoise", "true"));
+
+    // Progressive unbiased accumulation while the camera is still (no denoiser, no filters).
+    static boolean reference = Settings.flag("reference", false);
     private static boolean initialized, enabled = true, failed, toggleDown, presented, logged;
     private static boolean fillingTranslucency;
     private static int width, height;
@@ -38,6 +104,10 @@ public final class SpectralClient {
 
     public static void atlasReady(SpriteAtlasTexture atlas, SpriteLoader.StitchResult layout) {
         materials = new Materials(layout);
+        PbrAtlas next = null, old;
+        try { next = new PbrAtlas(layout); } catch (RuntimeException e) { LOG.warn("PBR atlas could not be built", e); }
+        synchronized (SpectralClient.class) { old = pbr; pbr = next; }
+        if (old != null) old.free();
         blockAtlas = atlas;
         atlasWidth = layout.width(); atlasHeight = layout.height();
         atlasDirty = true;
@@ -59,6 +129,45 @@ public final class SpectralClient {
             if (client.player != null) client.player.sendMessage(Text.literal("Spectral GI " + (enabled ? "ON" : "OFF")), true);
         }
         toggleDown = f8;
+        boolean f9 = GLFW.glfwGetKey(client.getWindow().getHandle(), GLFW.GLFW_KEY_F9) == GLFW.GLFW_PRESS;
+        if (f9 && !photoDown && client.currentScreen == null && lastLens != null) PhotoMode.capture(client);
+        photoDown = f9;
+        boolean f10 = GLFW.glfwGetKey(client.getWindow().getHandle(), GLFW.GLFW_KEY_F10) == GLFW.GLFW_PRESS;
+        if (f10 && !recordDown && client.currentScreen == null && lastLens != null) CinemaScreen.toggleRecording(client);
+        recordDown = f10;
+        // While the render queue works in game, the GPU belongs to it: vanilla draws the world meanwhile.
+        if (RenderQueue.running()) return;
+        boolean f7 = GLFW.glfwGetKey(client.getWindow().getHandle(), GLFW.GLFW_KEY_F7) == GLFW.GLFW_PRESS;
+        if (f7 && !settingsDown && client.currentScreen == null) client.setScreen(new SettingsScreen(null));
+        settingsDown = f7;
+        // QA only: show the settings screen once so captures can verify it.
+        if (QA_SETTINGS && client.currentScreen == null && ++qaSettingsFrames == 150) client.setScreen(new SettingsScreen(null));
+        if (QA_OFFLINE) qaOffline(client);
+        if (QA_PHOTO && client.currentScreen == null && ++qaPhotoFrames == 200) PhotoMode.capture(client);
+        if (QA_CINEMA) {
+            // QA: record ~1.5 s, then queue a small cinema job (rendered later, e.g. from the title screen)
+            int f = ++qaCinemaFrames;
+            if (f == 60 || f == 150) CinemaScreen.toggleRecording(client);
+            if (f == 152) {
+                java.nio.file.Path rec = CinemaScreen.latestRecording();
+                if (rec != null) {
+                    RenderQueue.Job job = new RenderQueue.Job();
+                    job.id = "qa-cinema-" + rec.getFileName(); job.type = "cinema"; job.scene = rec;
+                    job.settings = Settings.offlineDefaults();
+                    job.settings.width = 320; job.settings.height = 200; job.settings.samples = 16; job.settings.fps = 12;
+                    job.settings.denoiser = OfflineSettings.Denoiser.OPTIX_TEMPORAL;
+                    RenderQueue.add(job);
+                    LOG.info("QA cinema: queued {} from {}", job.id, rec);
+                }
+            }
+        }
+        if (QA_QUEUE) {
+            // QA: render queue list, then the first job's screen (screenshot at the end of the run)
+            int f = ++qaQueueFrames;
+            if (f == 120) client.setScreen(new RenderQueueScreen(null));
+            if (f == 170 && client.currentScreen instanceof RenderQueueScreen q && Boolean.getBoolean("spectralgi.qaQueueOpen"))
+                q.mouseClicked(q.width / 2.0, 32 + 13, 0);
+        }
         if (!enabled || failed) return;
         try {
             if (!initialized) {
@@ -66,16 +175,26 @@ public final class SpectralClient {
                 initialized = true;
                 presenter.initialize();
                 LOG.info("OptiX JNI initialized | OpenGL {}", glGetString(GL_RENDERER));
+                loadHdri();
             }
             if (atlasDirty) uploadAtlas();
             Scene.sync(camera.getBlockPos());
             if (Scene.count() == 0) return;
             int displayW = client.getFramebuffer().viewportWidth, displayH = client.getFramebuffer().viewportHeight;
             if (displayW < 1 || displayH < 1) return;
-            width = resolution.width(Math.max(1, Math.min(maxWidth, Math.round(displayW * scale))), lastGpu);
-            height = Math.max(1, Math.round((float)width * displayH / displayW));
+            int outW, outH;
+            if (useDlss(displayW, displayH)) {
+                width = dlssSizes[0]; height = dlssSizes[1]; outW = displayW; outH = displayH;
+            } else {
+                width = resolution.width(Math.max(1, Math.min(maxWidth, Math.round(displayW * scale))), lastGpu);
+                height = Math.max(1, Math.round((float)width * displayH / displayW));
+                outW = width; outH = height;
+            }
             float dt = tick.getTickDelta(false);
             float[] lens = cameraFrame.read(camera, client.world, view, projection, dt);
+            lastLens = lens.clone(); lastOriginX = cameraFrame.originX(); lastOriginZ = cameraFrame.originZ();
+            lastExposure = NativeBridge.exposure();
+            if (Cinema.recording()) Cinema.recordFrame(lens, lastOriginX, lastOriginZ, lastExposure);
             // Draw the vanilla base for resident water before blending the outer
             // tracing ring. Far translucent sections still draw at their normal stage.
             boolean depthMask = glGetBoolean(GL_DEPTH_WRITEMASK);
@@ -87,17 +206,96 @@ public final class SpectralClient {
                 glDepthMask(depthMask);
                 fillingTranslucency = false;
             }
-            lastGpu = presenter.frame(width, height, lens, flags | (denoise ? 8 : 0), bounces, photons);
+            lastGpu = presenter.frame(width, height, outW, outH, lens, flags | (reference ? 32 : denoiser > 0 ? 8 : 0) | (neuralCache && !reference ? 128 : 0), bounces, photons,
+                                      projection.m22(), projection.m32());
             presented = true;
+            if (dlssOn && !NativeBridge.dlssActive()) {
+                // DLSS failed inside the renderer: stay on the OptiX path (no retry every frame).
+                dlssOn = false;
+                dlssStatus = NativeBridge.dlssStatus();
+                denoiser = 1;
+                LOG.warn("{}", dlssStatus);
+            }
             if (!logged) {
-                LOG.info("First traced terrain frame | {}x{} -> {}x{} | {} | flags {} bounces {} photon grid {} OptiX HDR denoiser {}",
-                        width, height, displayW, displayH, presenter.mode(), flags, bounces, photons, denoise);
+                LOG.info("First traced terrain frame | {}x{} -> {}x{} | {} | flags {} bounces {} photon grid {} denoiser: {}",
+                        width, height, displayW, displayH, presenter.mode(), flags, bounces, photons, dlssStatus);
                 logged = true;
             }
         } catch (LinkageError | RuntimeException e) {
             failed = true;
             LOG.error("Spectral GI failed. Vanilla rendering remains available.", e);
             if (client.player != null) client.player.sendMessage(Text.literal("Spectral GI: " + e.getMessage()), false);
+        }
+    }
+
+    /** DLSS Ray Reconstruction renders at its own size and outputs at display size (CUDA-GL interop only). */
+    // Snapshot state (render thread): last camera block, origin, exposure, and copies of the atlases.
+    static volatile float[] lastLens;
+    static volatile double lastOriginX, lastOriginZ;
+    static volatile float lastExposure;
+    static ByteBuffer atlasCopy, specCopy, normalCopy;
+    static int atlasCopyW, atlasCopyH;
+    private static boolean photoDown, recordDown;
+
+    /** Title screen button: the render queue (the screen classes are package private). */
+    public static void openRenderQueue(Screen parent) { MinecraftClient.getInstance().setScreen(new RenderQueueScreen(parent)); }
+
+    /** Whether the world is currently being path traced (last frame was presented). */
+    public static boolean tracing() { return enabled && initialized && !failed && presented; }
+
+    /** Status shown in the settings screen: the active reconstruction and, in Auto, the chosen mode. */
+    static String statusLine() {
+        if (!dlssOn || dlssQuality >= 0) return dlssStatus;
+        return dlssStatus + " [Auto: " + AUTO_NAMES[autoLevel] + "]";
+    }
+
+    private static boolean useDlss(int displayW, int displayH) {
+        boolean wanted = denoiser == 2 && !reference && presenter.interop();
+        if (!wanted) {
+            if (dlssOn) { NativeBridge.dlss(0, 0, 0); dlssOn = false; dlssStatus = "DLSS off"; }
+            dlssQ = -1;
+            return false;
+        }
+        int mode = dlssQuality >= 0 ? dlssQuality : autoMode();
+        if (displayW != dlssW || displayH != dlssH || mode != dlssQ) {
+            dlssW = displayW; dlssH = displayH; dlssQ = mode;
+            dlssSizes = NativeBridge.dlss(displayW, displayH, mode);
+            dlssOn = dlssSizes != null;
+            dlssStatus = NativeBridge.dlssStatus();
+            LOG.info("{}", dlssStatus);
+        }
+        return dlssOn;
+    }
+
+    /** Automatic DLSS mode: one step cheaper when the GPU time stays above the budget, one step better well below it. */
+    private static int autoMode() {
+        long now = System.nanoTime();
+        if (lastGpu > 0 && lastGpu < 200) {
+            autoAverage = autoSamples++ < 8 ? lastGpu : autoAverage * .94 + lastGpu * .06;
+            if (autoSamples > 45 && now - autoChanged > 2_000_000_000L) {
+                // Step up only when the better mode's predicted cost (render pixels scale with
+                // 1/upscale^2) still fits; otherwise modes would alternate, each switch resetting DLSS.
+                double up = autoLevel > 0 ? autoAverage * Math.pow(UPSCALE[autoLevel] / UPSCALE[autoLevel - 1], 2) : Double.MAX_VALUE;
+                // The budget bounds the native (CUDA) time with no slack: section uploads, the GL composite
+                // and the CPU come on top of it in the whole frame.
+                int next = autoAverage > budget ? Math.min(AUTO_MODES.length - 1, autoLevel + 1)
+                         : up < budget * .85 ? autoLevel - 1 : autoLevel;
+                if (next != autoLevel) { autoLevel = next; autoChanged = now; autoSamples = 0; }
+            }
+        }
+        return AUTO_MODES[autoLevel];
+    }
+
+    /** -Dspectralgi.hdri=path.hdr replaces the procedural daytime sky (relative to the game directory). */
+    private static void loadHdri() {
+        String path = System.getProperty("spectralgi.hdri", "").trim();
+        if (path.isEmpty()) return;
+        Path file = Path.of(path).toAbsolutePath();
+        try {
+            NativeBridge.hdri(file.toString());
+            LOG.info("HDRI environment loaded from {}", file);
+        } catch (RuntimeException e) {
+            LOG.warn("HDRI {} could not be loaded; using the procedural sky", file, e);
         }
     }
 
@@ -113,6 +311,29 @@ public final class SpectralClient {
             glPixelStorei(GL_PACK_SKIP_ROWS, 0); glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
             glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
             NativeBridge.atlas(atlasWidth, atlasHeight, rgba);
+            synchronized (SpectralClient.class) {
+                atlasCopy = ByteBuffer.allocateDirect(rgba.capacity()).order(java.nio.ByteOrder.nativeOrder());
+                atlasCopy.put(rgba.duplicate().clear()).flip();
+                atlasCopyW = atlasWidth; atlasCopyH = atlasHeight;
+            }
+            PbrAtlas p;
+            synchronized (SpectralClient.class) { p = pbr; pbr = null; }
+            if (p != null) try {
+                if (p.width() == atlasWidth && p.height() == atlasHeight) {
+                    p.generate(rgba);
+                    NativeBridge.pbrAtlas(atlasWidth, atlasHeight, p.spec(), p.normal());
+                    synchronized (SpectralClient.class) {
+                        specCopy = ByteBuffer.allocateDirect(p.spec().capacity()).order(java.nio.ByteOrder.nativeOrder());
+                        specCopy.put(p.spec().duplicate().clear()).flip();
+                        normalCopy = ByteBuffer.allocateDirect(p.normal().capacity()).order(java.nio.ByteOrder.nativeOrder());
+                        normalCopy.put(p.normal().duplicate().clear()).flip();
+                    }
+                    LOG.info("PBR atlas: {} sprites with resource-pack _s/_n, {} generated from the material database",
+                             PbrAtlas.packSprites, PbrAtlas.generatedSprites);
+                }
+            } catch (UnsatisfiedLinkError e) {
+                LOG.warn("Native renderer has no PBR atlas entry point; using flat materials");
+            } finally { p.free(); }
             atlasDirty = false;
         } finally {
             MemoryUtil.memFree(rgba);

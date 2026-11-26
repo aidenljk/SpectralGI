@@ -13,10 +13,25 @@ final class CameraFrame {
     private final Matrix4f inverse = new Matrix4f();
     private final Vector4f eye = new Vector4f();
     private final Vector3f center = new Vector3f(), right = new Vector3f(), up = new Vector3f();
-    private final float[] result = new float[24];
+    private final float[] result = new float[32];
     private int calls;
     private static final float qaTime = Boolean.getBoolean("spectralgi.qa")
             ? Settings.number("qaTime", -1, -1, 86400) : -1;
+    // Exposure compensation in EV, a fixed exposure multiplier (0 = automatic eye
+    // adaptation), the minimum ambient floor and the optional HDRI gain/rotation.
+    static float ev = Settings.number("exposure", 0, -8, 8);
+    private static final float manual = Settings.number("manualExposure", 0, 0, 4096);
+    private static final float ambient = Settings.number("ambient", .0008f, 0, .25f);
+    private static final float hdriGain = Settings.number("hdriIntensity", 1, 0, 64);
+    private static final float hdriTurn = (float)Math.toRadians(Settings.number("hdriRotation", 0, -360, 360));
+    // Air haze scattering coefficient per block (0 = clear air, e.g. .002 for visible god rays).
+    static float haze = Settings.number("haze", 0, 0, .05f);
+    private float frozenTime = -1;
+    private double originX, originZ;
+    double originX() { return originX; }
+    double originZ() { return originZ; }
+    private boolean originSet;
+    private float[] frozenSky;
     private Vec3d sky = new Vec3d(.4, .6, .95);
 
     float[] read(Camera cam, ClientWorld world, Matrix4f view, Matrix4f projection, float tick) {
@@ -29,19 +44,53 @@ final class CameraFrame {
         center.sub(eye.x, eye.y, eye.z);
         float vlen = up.length(), flen = center.length();
         Vec3d pos = cam.getPos();
-        result[0] = (float)(pos.x + eye.x); result[1] = (float)(pos.y + eye.y); result[2] = (float)(pos.z + eye.z);
+        // Floating origin: positions go to the GPU relative to a 1024-block-aligned origin near the
+        // camera (re-centred past 1536 blocks), so far worlds keep float precision and ray offsets.
+        double wx = pos.x + eye.x, wz = pos.z + eye.z;
+        if (!originSet || Math.abs(wx - originX) > 1536 || Math.abs(wz - originZ) > 1536) {
+            originX = Math.round(wx / 1024) * 1024.0;
+            originZ = Math.round(wz / 1024) * 1024.0;
+            originSet = true;
+            NativeBridge.origin(originX, originZ);
+        }
+        result[0] = (float)(wx - originX); result[1] = (float)(pos.y + eye.y); result[2] = (float)(wz - originZ);
         result[12] = vlen / flen; result[13] = right.length() / vlen;
         vector(3, center.normalize()); vector(6, right.normalize()); vector(9, up.normalize());
         float angle = world.getSkyAngleRadians(tick);
         result[14] = -(float)Math.sin(angle); result[15] = (float)Math.cos(angle); result[16] = 0;
-        result[17] = world.getDimension().hasSkyLight()
-                ? Math.clamp(result[15] * 5, 0, 1) * (1 - .86f * world.getRainGradient(tick)) : 0;
+        float rain = world.getRainGradient(tick);
+        boolean skyLight = world.getDimension().hasSkyLight();
+        result[17] = skyLight ? Math.clamp(result[15] * 5, 0, 1) * (1 - .86f * rain) : 0;
+        // Moonlight follows the lunar phase; a new moon still leaves faint skyglow.
+        result[24] = skyLight ? Math.clamp(-result[15] * 5, 0, 1) * (.15f + .85f * world.getMoonSize()) * (1 - .86f * rain) : 0;
+        result[25] = rain;
+        result[26] = ev;
+        result[27] = manual;
+        result[28] = ambient;
+        result[29] = hdriGain;
+        result[30] = hdriTurn;
+        result[31] = haze;
         result[18] = (world.getTime() % 1_728_000L + tick) * .05f;
         if (qaTime >= 0) result[18] = qaTime;
+        // Reference accumulation averages one frozen scene: the snapshot (wave phase, sky) is taken
+        // when reference mode is switched on (also from F7) and released when it is switched off.
+        boolean reference = SpectralClient.reference;
+        if (!reference) { frozenTime = -1; frozenSky = null; }
+        if (reference) result[18] = frozenTime < 0 ? (frozenTime = result[18]) : frozenTime;
         result[19] = cam.getSubmersionType() == CameraSubmersionType.WATER ? 1 : 0;
         if ((calls++ & 7) == 0) sky = world.getSkyColor(pos, tick);
         result[20] = linear(sky.x); result[21] = linear(sky.y); result[22] = linear(sky.z);
         result[23] = Scene.coverageRadius();
+        // Reference accumulation also needs a static sky: freeze sun, daylight, sky colour,
+        // moon and weather at the first frame (the day cycle would otherwise reset it every tick).
+        if (reference) {
+            int[] frozen = {14, 15, 16, 17, 20, 21, 22, 24, 25};
+            if (frozenSky == null) {
+                frozenSky = new float[frozen.length];
+                for (int i = 0; i < frozen.length; ++i) frozenSky[i] = result[frozen[i]];
+            }
+            for (int i = 0; i < frozen.length; ++i) result[frozen[i]] = frozenSky[i];
+        }
         return result;
     }
 

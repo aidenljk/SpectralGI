@@ -99,7 +99,7 @@ extern "C" __global__ void nrcTrain(const float* P, float* G, const NrcRecord* r
 // The camera pass queues at most one query per pixel, so no two threads touch the same pixel.
 struct Rgba { float x, y, z, w; };
 extern "C" __global__ void nrcInfer(const float* P, const NrcQuery* queries, const unsigned* count, Rgba* sample,
-                                    unsigned long long color, int width, float limit) {
+                                    unsigned long long color, int width, int height, float limit) {
     const unsigned total = min(*count, NRC_QUERY_CAPACITY);
     if (blockIdx.x * blockDim.x >= total) return;
     __shared__ float m[NRC_MLP];
@@ -114,7 +114,8 @@ extern "C" __global__ void nrcInfer(const float* P, const NrcQuery* queries, con
     for (int k = 0; k < 3; ++k) { float v = q.weight[k] * fmaxf(out[k], 0.f); c[k] = isfinite(v) ? v : 0.f; }
     if (sample) { Rgba& s = sample[q.pixel]; s.x += c[0]; s.y += c[1]; s.z += c[2]; }
     if (color) {
-        const int x = int(q.pixel % unsigned(width)), y = int(q.pixel / unsigned(width));
+        // The DLSS colour surface is stored top down (NGX convention).
+        const int x = int(q.pixel % unsigned(width)), y = height - 1 - int(q.pixel / unsigned(width));
         float4 v = surf2Dread<float4>(color, x * 16, y);
         v.x = fminf(v.x + c[0], limit); v.y = fminf(v.y + c[1], limit); v.z = fminf(v.z + c[2], limit);
         surf2Dwrite(v, color, x * 16, y);

@@ -15,21 +15,39 @@ final class Presenter {
                 gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
             }
             """;
+    // The traced image is depth-tested against vanilla's depth buffer (no depth writes): its first-hit
+    // view depth goes through vanilla's projection, slightly towards the camera so identical surfaces
+    // keep the traced colour, while nearer vanilla geometry the tracer has not received yet stays visible.
     private static final String FRAGMENT = """
             #version 150
             uniform sampler2D traced;
+            uniform sampler2D tracedDepth;
+            uniform vec2 depthTerms;
+            uniform int useDepth;
             in vec2 uv;
             out vec4 result;
             void main() {
                 vec4 color = texture(traced, uv);
                 if (color.a < 0.003) discard;
+                float depth = 0.0;
+                if (useDepth != 0) {
+                    float z = texture(tracedDepth, uv).r;
+                    if (z > 0.0) {
+                        z = max(z * 0.998 - 0.02, 0.06);
+                        depth = clamp(0.5 * (depthTerms.x * -z + depthTerms.y) / z + 0.5, 0.0, 1.0);
+                    }
+                }
+                gl_FragDepth = depth;
                 result = color;
             }
             """;
 
-    private int program, vao, texture, pbo, w, h;
+    private int program, vao, texture, depthTexture, pbo, w, h;
+    private int depthTermsUniform, useDepthUniform;
     private ByteBuffer readback;
     private boolean interop = !Boolean.getBoolean("spectralgi.hostCopy");
+    // -Dspectralgi.compositeDepth=false falls back to the plain alpha composite (no depth test).
+    private final boolean depthTested = !"false".equals(System.getProperty("spectralgi.compositeDepth"));
 
     void initialize() {
         int vs = shader(GL_VERTEX_SHADER, VERTEX), fs = shader(GL_FRAGMENT_SHADER, FRAGMENT);
@@ -42,6 +60,12 @@ final class Presenter {
         if (glGetProgrami(program, GL_LINK_STATUS) == GL_FALSE)
             throw new IllegalStateException(glGetProgramInfoLog(program));
         vao = glGenVertexArrays();
+        glUseProgram(program);
+        glUniform1i(glGetUniformLocation(program, "traced"), 0);
+        glUniform1i(glGetUniformLocation(program, "tracedDepth"), 1);
+        glUseProgram(0);
+        depthTermsUniform = glGetUniformLocation(program, "depthTerms");
+        useDepthUniform = glGetUniformLocation(program, "useDepth");
     }
 
     private static int shader(int stage, String source) {
@@ -53,11 +77,17 @@ final class Presenter {
         return shader;
     }
 
-    double frame(int width, int height, float[] camera, int flags, int bounces, int photons) {
+    /** depthM22/M32: vanilla projection terms (view z -> clip z) for the depth-tested composite. */
+    double frame(int renderW, int renderH, int width, int height, float[] camera, int flags, int bounces, int photons,
+                 float depthM22, float depthM32) {
         // Raw GL calls are bracketed by exact restoration so Mojang's cached state stays valid.
         int oldUnit = glGetInteger(GL_ACTIVE_TEXTURE);
         glActiveTexture(GL_TEXTURE0);
         int oldTex = glGetInteger(GL_TEXTURE_BINDING_2D), oldPbo = glGetInteger(GL_PIXEL_UNPACK_BUFFER_BINDING);
+        glActiveTexture(GL_TEXTURE1);
+        int oldTex1 = glGetInteger(GL_TEXTURE_BINDING_2D);
+        glActiveTexture(GL_TEXTURE0);
+        int depthFunc = glGetInteger(GL_DEPTH_FUNC);
         int oldProgram = glGetInteger(GL_CURRENT_PROGRAM), oldVao = glGetInteger(GL_VERTEX_ARRAY_BINDING);
         boolean depth = glIsEnabled(GL_DEPTH_TEST), blend = glIsEnabled(GL_BLEND), cull = glIsEnabled(GL_CULL_FACE);
         boolean scissor = glIsEnabled(GL_SCISSOR_TEST);
@@ -74,7 +104,7 @@ final class Presenter {
             double milliseconds;
             if (interop) {
                 try {
-                    milliseconds = NativeBridge.render(pbo, w, h, camera, flags, bounces, photons);
+                    milliseconds = NativeBridge.render(pbo, renderW, renderH, camera, flags, bounces, photons);
                 } catch (RuntimeException failure) {
                     // A purely compute-capable NVIDIA device can still trace on a hybrid graphics machine.
                     String message = String.valueOf(failure.getMessage()).toLowerCase(java.util.Locale.ROOT);
@@ -91,18 +121,31 @@ final class Presenter {
             if (interop) {
                 glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, 0L);
+                // First-hit depth plane right after the colour image in the same buffer.
+                glActiveTexture(GL_TEXTURE1);
+                glBindTexture(GL_TEXTURE_2D, depthTexture);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RED, GL_FLOAT, (long)w*h*4);
+                glActiveTexture(GL_TEXTURE0);
             } else {
                 glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, readback);
             }
-            glDisable(GL_DEPTH_TEST);
+            boolean useDepth = interop && depthTested;
+            if (useDepth) {
+                glEnable(GL_DEPTH_TEST);
+                glDepthFunc(GL_LEQUAL);
+            } else glDisable(GL_DEPTH_TEST);
+            // Traced surfaces (water and glass included) write their depth, so vanilla particles drawn
+            // later behind a traced water surface are hidden instead of painted over it.
+            glDepthMask(useDepth);
             glEnable(GL_BLEND);
             glBlendEquation(GL_FUNC_ADD);
             glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ZERO,GL_ONE);
             glDisable(GL_CULL_FACE);
             glDisable(GL_SCISSOR_TEST);
-            glDepthMask(false);
             glUseProgram(program);
+            glUniform2f(depthTermsUniform, depthM22, depthM32);
+            glUniform1i(useDepthUniform, useDepth ? 1 : 0);
             glBindVertexArray(vao);
             glDrawArrays(GL_TRIANGLES, 0, 3);
             return milliseconds;
@@ -113,7 +156,10 @@ final class Presenter {
             glBindVertexArray(oldVao);
             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, oldPbo);
             glBindTexture(GL_TEXTURE_2D, oldTex);
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, oldTex1);
             glActiveTexture(oldUnit);
+            glDepthFunc(depthFunc);
             glDepthMask(mask);
             glBlendFuncSeparate(srcRGB,dstRGB,srcA,dstA);
             glBlendEquationSeparate(eqRGB,eqA);
@@ -140,15 +186,24 @@ final class Presenter {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        depthTexture = glGenTextures();
+        glBindTexture(GL_TEXTURE_2D, depthTexture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, w, h, 0, GL_RED, GL_FLOAT, 0L);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         if (interop) {
+            // RGBA8 image followed by the float first-hit depth plane.
             pbo = glGenBuffers();
             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
-            glBufferData(GL_PIXEL_UNPACK_BUFFER, (long)w*h*4, GL_STREAM_DRAW);
+            glBufferData(GL_PIXEL_UNPACK_BUFFER, (long)w*h*8, GL_STREAM_DRAW);
         }
     }
 
     private static void restore(int cap, boolean enabled) { if (enabled) glEnable(cap); else glDisable(cap); }
     String mode() { return interop ? "cuda-gl" : "host-copy"; }
+    boolean interop() { return interop; }
     private void clearTarget() {
         if (pbo != 0) {
             NativeBridge.releasePbo(pbo);
@@ -156,6 +211,7 @@ final class Presenter {
             pbo = 0;
         }
         if (texture != 0) { glDeleteTextures(texture); texture = 0; }
+        if (depthTexture != 0) { glDeleteTextures(depthTexture); depthTexture = 0; }
         if (readback != null) { MemoryUtil.memFree(readback); readback = null; }
     }
     void close() {

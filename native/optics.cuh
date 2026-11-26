@@ -1,8 +1,12 @@
 #pragma once
+#if defined(__CUDACC__) || defined(__CUDACC_RTC__)
 #include <cuda_runtime.h>
-#include "shared.h"
-
 #define SG static __forceinline__ __device__
+#else
+#include "cuda_host.h"      // CPU build of the shared headers (offline renderer workers)
+#define SG static inline
+#endif
+#include "shared.h"
 constexpr float PI = 3.14159265358979323846f;
 using V = float3;
 SG V vec(float x,float y,float z) { return make_float3(x,y,z); }
@@ -48,6 +52,12 @@ SG V offsetPoint(V p,V ng,V out) {
     // The sign always follows the outgoing geometric hemisphere, including TIR.
     float e=fmaxf(.00045f,1.8e-7f*fmaxf(fabsf(p.x),fmaxf(fabsf(p.y),fabsf(p.z))));
     return p+ng*(dot3(out,ng)>=0.f?e:-e);
+}
+// Past a surface along the ray itself, so the next segment stays on the same line: a connection
+// to a point must end at that point (an offset along the normal moves the line sideways).
+SG V stepAlong(V p,V ng,V dir) {
+    float e=fmaxf(.00045f,1.8e-7f*fmaxf(fabsf(p.x),fmaxf(fabsf(p.y),fabsf(p.z))));
+    return p+dir*(e/fmaxf(fabsf(dot3(dir,ng)),.05f));
 }
 SG unsigned kind(unsigned material) { return material&255u; }
 // Kinds: 0 opaque, 1 glass, 2 stained glass, 3 water, 4 cutout, 5 emissive, 6 ice, 7 thin film.
@@ -95,16 +105,52 @@ SG V beer(unsigned medium,float distance) {
 }
 struct Media { unsigned current, outer; };
 struct Boundary { unsigned from,to; Media next; };
-SG Boundary boundary(Media m,unsigned material,bool geometricFront) {
+// One optical medium: the kinds match and, for stained glass, the colour too (water of two biomes is one medium).
+SG bool sameMedium(unsigned a,unsigned b) { return kind(a)==kind(b) && (kind(a)!=2 || a==b); }
+// contact: the medium on the other side of a face shared by two adjacent volumes, or 0.
+SG Boundary boundary(Media m,unsigned material,bool geometricFront,unsigned contact=0) {
     // Do not pop for a reflection. Recover an unmatched back face on camera rays
     // born inside a volume; an opaque attachment simply terminates the segment.
     if(kind(material)==1 || kind(material)==6) material=kind(material);
+    // Two different transmissive blocks side by side (stained glass of two colours, glass against
+    // ice): the game draws one quad per block on the same plane and a ray meets either of them.
+    // Both describe the same interface, own medium <-> contact medium. Nothing is nested, so nothing
+    // is kept as the outer medium. Read as a nested volume, the ray either left into a layer of air
+    // that is not there, or kept the first block's medium as "outer" and fell back into it in open air.
+    if(contact) {
+        unsigned from=material,to=contact;
+        if(m.current && sameMedium(m.current,contact)) { from=m.current; to=material; }
+        else if(m.current && sameMedium(m.current,material)) from=m.current;
+        else if(geometricFront) { from=contact; to=material; }   // state unknown (camera born inside): trust the face
+        return {from,to,{to,0}};
+    }
     // Adjacent water quads from different biomes are one medium.
     if(m.current && kind(m.current)==kind(material) && (kind(material)!=2 || m.current==material))
         return {m.current,m.outer,{m.outer,0}};
     if(!geometricFront && !m.current && kind(material)!=3)
         return {material,0,{0,0}};
     return {m.current,material,{material,m.current}};
+}
+// ---- A light path through one parallel slab (pane, glass wall, ice sheet) between two points.
+// It leaves at an angle theta to the slab normal, crosses `air` blocks outside the slab and `thick`
+// blocks inside it (relative index n) and has then moved sideways by
+//   reach = air tan(theta) + thick tan(theta'),   sin(theta) = n sin(theta').
+// slabTangent returns tan(theta) for a given reach. reach is increasing and concave in tan(theta),
+// so Newton's method from the chord converges monotonically.
+SG float slabTangent(float reach,float air,float thick,float n) {
+    float t=reach/fmaxf(air+thick,1e-6f);
+    #pragma unroll 1
+    for(int i=0;i<6;++i) {
+        float q=n*n+(n*n-1.f)*t*t, r=sqrtf(q);
+        t=fmaxf(0.f,t-(air*t+thick*t/r-reach)/(air+thick*n*n/(q*r)));
+    }
+    return t;
+}
+// Solid angle at the start of that path per unit area facing it at its end: what 1/distance^2 is
+// for a straight connection (thick = 0 gives exactly that).
+SG float slabSpread(float tangent,float air,float thick,float n) {
+    float q=n*n+(n*n-1.f)*tangent*tangent, r=sqrtf(q);
+    return 1.f/(fmaxf((air+thick/r)*(air+thick*n*n/(q*r)),1e-12f)*(1.f+tangent*tangent));
 }
 SG V waterNormal(V n,V p,float time) {
     if(fabsf(n.y)<.92f || time<0.f) return n;

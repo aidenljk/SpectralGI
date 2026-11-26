@@ -1,0 +1,506 @@
+#pragma once
+// Scene access shared by the GPU programs (pathtrace.cu) and the CPU workers of the offline renderer:
+// `params` is the OptiX launch parameter block on the GPU and a host Params with host pointers on the CPU.
+// OptiX-only programs (trace, hit programs, table builders) are compiled with SPECTRALGI_OPTIX.
+#include "bsdf.cuh"
+// SUN_ONLY: analytic optics tests. REFERENCE: progressive unbiased accumulation.
+// NO_NEE: emitters and sky reached by BSDF sampling only (MIS consistency test).
+constexpr int GI=1, CAUSTICS=2, DISPERSION=4, DENOISE=8, SUN_ONLY=16, REFERENCE=32, NO_NEE=64, NRC=128;
+constexpr float FAR_RAY=320.f;
+constexpr float PHOTON_SPAN=36.f;
+constexpr float ALBEDO_CAP=.90f;
+constexpr float SUN_COS=.99998895f, MOON_COS=.99998970f;   // 0.27 / 0.26 degree angular radius
+constexpr float FILM_IOR=1.45f;
+
+// Camera block layout written by CameraFrame.java.
+constexpr int C_SUN=14, C_DAYLIGHT=17, C_TIME=18, C_UNDERWATER=19, C_SKY=20, C_RADIUS=23,
+              C_MOON=24, C_RAIN=25, C_EV=26, C_MANUAL=27, C_AMBIENT=28, C_HDRI_GAIN=29, C_HDRI_TURN=30,
+              C_HAZE=31;
+
+struct Hit { float t; unsigned primitive,instance,uv; };
+// ng: geometric normal by winding. ns: shading normal on the same side. albedo is the
+// diffuse colour for opaque surfaces and the transmission filter for thin films.
+struct Surface {
+    V point,ng,ns,albedo,f0,emission;
+    float alpha,translucency,coverage,area;
+    unsigned material,instance,quad,contact;
+};
+#ifdef SPECTRALGI_OPTIX
+SG Hit trace(V o,V d,float limit=FAR_RAY,unsigned flags=OPTIX_RAY_FLAG_NONE) {
+    unsigned t=__float_as_uint(-1.f),prim=0,inst=0,uv=0;
+    if(params.scene) optixTrace(params.scene,o,d,.00015f,limit,0.f,255,flags,0,1,0,t,prim,inst,uv);
+    return {__uint_as_float(t),prim,inst,uv};
+}
+extern "C" __global__ void __miss__trace() { optixSetPayload_0(__float_as_uint(-1.f)); }
+extern "C" __global__ void __closesthit__trace() {
+    float2 b=optixGetTriangleBarycentrics();
+    optixSetPayload_0(__float_as_uint(optixGetRayTmax()));
+    optixSetPayload_1(optixGetPrimitiveIndex());
+    optixSetPayload_2(optixGetInstanceId());
+    optixSetPayload_3(__float2uint_rn(sat(b.x)*65535.f) |
+                     (__float2uint_rn(sat(b.y)*65535.f)<<16));
+}
+#endif
+SG int atlasIndex(float u,float v) {
+    int x=min(params.atlasWidth-1,max(0,int(u*params.atlasWidth)));
+    int y=min(params.atlasHeight-1,max(0,int(v*params.atlasHeight)));
+    return y*params.atlasWidth+x;
+}
+SG unsigned texel(float u,float v) {
+    if(!params.atlas || params.atlasWidth<=0) return 0xffffffffu;
+    return reinterpret_cast<const unsigned*>(params.atlas)[atlasIndex(u,v)];
+}
+SG void quadUv(const Quad& q,unsigned tri,float b,float c,float& u,float& v) {
+    const Vertex &a=q.v[0], &p=q.v[1+tri], &w=q.v[2+tri];
+    u=a.u+b*(p.u-a.u)+c*(w.u-a.u);
+    v=a.v+b*(p.v-a.v)+c*(w.v-a.v);
+}
+SG unsigned textureAt(const Quad& q,unsigned tri,float b,float c) {
+    float u,v; quadUv(q,tri,b,c,u,v);
+    return texel(u,v);
+}
+SG bool maskedEmitter(unsigned m) { return kind(m)==5 && ((m>>16)&1u); }
+#ifdef SPECTRALGI_OPTIX
+extern "C" __global__ void __anyhit__trace() {
+    unsigned i=optixGetPrimitiveIndex();
+    const Quad& q=params.sections[optixGetInstanceId()][i>>1];
+    if(kind(q.material)!=4 && !maskedEmitter(q.material)) return;
+    float2 b=optixGetTriangleBarycentrics();
+    if((textureAt(q,i&1,b.x,b.y)>>24)<96) optixIgnoreIntersection();
+}
+#endif
+// Emissive materials: bits 8..15 = radiance scale in quarter units, bit 16 = only the
+// bright texels emit (torch flames, lantern glass) instead of the whole sprite.
+SG float emissionScale(unsigned m) { float s=((m>>8)&255u)*.25f; return s>0.f?s:5.f; }
+SG float emissionMask(V srgb,bool masked) {
+    if(!masked) return 1.f;
+    float t=sat((maximum(srgb)-.55f)*(1.f/.3f));
+    return t*t*(3.f-2.f*t);
+}
+// LabPBR specular texel -> BSDF parameters. Default (no atlas): rough dielectric.
+SG void decodeSpec(unsigned s,V albedo,V& diffuse,V& f0,float& alpha,float& translucency) {
+    float rough=1.f-(s&255u)*(1.f/255.f);
+    alpha=fmaxf(rough,.045f); alpha*=alpha;
+    int g=(s>>8)&255, b=(s>>16)&255;
+    if(g<230) { f0=gray(g*(1.f/255.f)); diffuse=albedo; }
+    else { f0=g<=237?labMetal(g):albedo; diffuse=gray(0.f); }
+    translucency=b>=65?.5f*(b-65)*(1.f/190.f):0.f;
+}
+// Medium beyond a face shared by two adjacent transmissive blocks (see boundary()). The mod writes it
+// into the four vertex alpha bytes: the kind, then the three colour bytes of a material word. Vanilla's
+// alpha (255) is not a medium kind, so unmarked quads read as 0.
+SG unsigned contactOf(const Quad& q) {
+    unsigned k=q.v[0].rgba>>24;
+    if(!(k==1u || k==2u || k==3u || k==6u)) return 0u;
+    return k|((q.v[1].rgba>>24)<<8)|((q.v[2].rgba>>24)<<16)|((q.v[3].rgba>>24)<<24);
+}
+SG Surface unpack(Hit h,V origin,V dir) {
+    const Quad& q=params.sections[h.instance][h.primitive>>1];
+    unsigned tri=h.primitive&1, m=q.material, k=kind(m);
+    const Vertex &a=q.v[0],&b=q.v[1+tri],&c=q.v[2+tri];
+    float v=(h.uv&65535u)*(1.f/65535.f),w=(h.uv>>16)*(1.f/65535.f);
+    V e1=position(b)-position(a), e2=position(c)-position(a);
+    V n=unit(cross3(e1,e2));
+    Surface s{};
+    s.point=origin+dir*h.t; s.ng=n; s.ns=n; s.material=m; s.instance=h.instance; s.quad=h.primitive>>1;
+    s.albedo=gray(1.f); s.f0=gray(.04f); s.alpha=.25f;
+    if(dielectric(m)) s.contact=contactOf(q);
+    if(k==3 || k==6) return s;
+    float u,t;
+    quadUv(q,tri,v,w,u,t);
+    unsigned tex=texel(u,t);
+    V tint=rgbaVertex(a.rgba)*(1.f-v-w)+rgbaVertex(b.rgba)*v+rgbaVertex(c.rgba)*w;
+    V srgb=rgbaVertex(tex)*tint;
+    V albedo=linear(srgb);
+    float texAlpha=(tex>>24)*(1.f/255.f);
+    if(k==7) {
+        // Vanilla alpha blending of a constant-alpha sprite, read as a thin colour filter.
+        s.albedo=mix3(gray(1.f),albedo,texAlpha);
+        return s;
+    }
+    if(k==1 || k==2) {
+        // Glass frame/streak texels (alpha 255) are an opaque film; stained glass
+        // interiors (alpha ~0.4-0.64) stay dielectric and tint by absorption instead.
+        s.coverage=sat((texAlpha-.7f)*(1.f/.3f));
+        if(s.coverage<=0.f) return s;
+    }
+    if(k==5) {
+        s.emission=albedo*(emissionScale(m)*emissionMask(srgb,maskedEmitter(m)));
+        V area=cross3(position(q.v[1])-position(q.v[0]),position(q.v[3])-position(q.v[0]));
+        s.area=sqrtf(dot3(area,area));
+    }
+    albedo=vec(fminf(albedo.x,ALBEDO_CAP),fminf(albedo.y,ALBEDO_CAP),fminf(albedo.z,ALBEDO_CAP));
+    int at=atlasIndex(u,t);
+    unsigned spec=params.specAtlas?params.specAtlas[at]:0x00000a28u;
+    decodeSpec(spec,albedo,s.albedo,s.f0,s.alpha,s.translucency);
+    if(params.normalAtlas) {
+        unsigned nt=params.normalAtlas[at];
+        float x=(nt&255u)*(2.f/255.f)-1.f, y=((nt>>8)&255u)*(2.f/255.f)-1.f;
+        s.albedo=s.albedo*(((nt>>16)&255u)*(1.f/255.f));   // material AO
+        if(fabsf(x)+fabsf(y)>.02f) {
+            // Tangent frame from the quad UVs; LabPBR normals are DirectX (+y = +v, image down).
+            float du1=b.u-a.u,dv1=b.v-a.v,du2=c.u-a.u,dv2=c.v-a.v, det=du1*dv2-du2*dv1;
+            if(fabsf(det)>1e-12f) {
+                V T=(e1*dv2-e2*dv1)*(1.f/det), B=(e2*du1-e1*du2)*(1.f/det);
+                T=unit(T-n*dot3(n,T));
+                V Bo=cross3(n,T);
+                if(dot3(Bo,B)<0.f) Bo=-Bo;
+                s.ns=unit(T*x+Bo*y+n*sqrtf(sat(1.f-x*x-y*y)));
+            }
+        }
+    }
+    return s;
+}
+SG unsigned materialOf(Hit h) { return params.sections[h.instance][h.primitive>>1].material; }
+SG V cameraOrigin() { return read3(params.camera); }
+SG V sun() { return unit(read3(params.camera+C_SUN)); }
+SG float daylight() { return sat(params.camera[C_DAYLIGHT]); }
+
+// ---------------------------------------------------------------- Sky and key light
+// Kasten-Young air mass reddens the sun near the horizon (Rayleigh-dominated optical depth).
+SG V sunTransmittance(float y) {
+    float c=sat(y), zenith=acosf(c)*(180.f/PI);
+    float m=1.f/(c+.50572f*powf(fmaxf(96.07995f-zenith,.1f),-1.6364f));
+    float k=fmaxf(m-1.f,0.f);
+    return vec(expf(-.032f*k),expf(-.075f*k),expf(-.17f*k));
+}
+SG V sunIrradiance() { return vec(4.5f,4.2f,3.8f)*sunTransmittance(sun().y)*daylight(); }
+SG V moonIrradiance() { return vec(.70f,.82f,1.10f)*(.022f*params.camera[C_MOON]); }
+// The sun (or the moon at night) is a small cone light: E = perpendicular irradiance,
+// radiance E/solid over the cone. `bend` is the air-side direction when the cone was
+// refracted into water through a flat surface (zero otherwise).
+struct KeyLight { V dir,E,bend; float cosMax,solid; bool sun; };
+SG KeyLight keyLight() {
+    V s=sun();
+    if(s.y>0.f) return {s,sunIrradiance(),gray(0.f),SUN_COS,2.f*PI*(1.f-SUN_COS),true};
+    return {-s,moonIrradiance(),gray(0.f),MOON_COS,2.f*PI*(1.f-MOON_COS),false};
+}
+// Inside water, the cone enters through a flat surface: refracted direction, Fresnel
+// transmission and beam compression E_w = E (1-F) cos(i)/cos(t); radiance gains n^2.
+SG KeyLight keyLightIn(Media media) {
+    KeyLight k=keyLight();
+    if(kind(media.current)!=3) return k;
+    float ci=k.dir.y;
+    if(ci<=.001f) { k.E=gray(0.f); return k; }
+    const float n=1.3335f, eta=1.f/n;
+    float ct=sqrtf(fmaxf(0.f,1.f-eta*eta*(1.f-ci*ci)));
+    Interface f=solveInterface(-k.dir,vec(0,1,0),1.f,n);
+    k.bend=k.dir;
+    k.dir=unit(vec(k.dir.x*eta,ct,k.dir.z*eta));
+    k.E=k.E*((1.f-f.fresnel)*ci/ct);
+    k.solid*=ci/(n*n*ct);
+    k.cosMax=1.f-k.solid*(.5f/PI);
+    return k;
+}
+SG V nightSky(V d) {
+    float up=sat(d.y), rain=sat(params.camera[C_RAIN]);
+    V base=vec(.0030f,.0042f,.0080f)*((.35f+.65f*sqrtf(up))*(1.f-.6f*rain));
+    float mu=sat(dot3(d,-sun()));
+    V halo=vec(.60f,.70f,.90f)*(params.camera[C_MOON]*(.004f*powf(mu,12.f)+.02f*powf(mu,180.f)));
+    return (base+halo)*(1.f-daylight());
+}
+SG V daySky(V d) {
+    float day=daylight(), altitude=sat(d.y);
+    V world=read3(params.camera+C_SKY);
+    if(maximum(world)<.0001f) world=vec(.34f,.54f,.92f);
+    V s=sun(), T=sunTransmittance(fmaxf(s.y,0.f));
+    // Sunset glow: the horizon toward the sun takes the sun's transmitted colour.
+    float flat=sat(.5f+.5f*(d.x*s.x+d.z*s.z)*rsqrtf(fmaxf(1e-6f,(d.x*d.x+d.z*d.z)*(s.x*s.x+s.z*s.z))));
+    float glow=(1.f-sat(s.y*3.f))*flat*flat*powf(1.f-altitude,3.f);
+    V horizon=mix3(vec(.66f,.76f,.92f),T*(1.f/fmaxf(T.x,1e-3f))*.95f,glow);
+    V base=mix3(horizon,world*.90f+gray(.10f),sqrtf(altitude));
+    if(d.y<0.f) base=base*mix3(gray(1.f),gray(.35f),sat(-d.y*4.f)).x;
+    V radiance=base*(.030f+.94f*day);
+    float mu=sat(dot3(d,s));
+    if(d.y>-.015f && day>0.f)
+        radiance=radiance+vec(1.f,.83f,.62f)*T*((.12f*powf(mu,52.f)+.025f*powf(mu,6.f))*day);
+    float rain=sat(params.camera[C_RAIN]);
+    return mix3(radiance,gray(luminance(radiance)),.7f*rain);
+}
+SG V hdriLookup(V d) {
+    float u=atan2f(d.z,d.x)*(.5f/PI)+params.camera[C_HDRI_TURN]*(.5f/PI);
+    u-=floorf(u);
+    float v=acosf(clampf(d.y,-1.f,1.f))*(1.f/PI);
+    int w=params.hdriWidth,h=params.hdriHeight;
+    float x=u*w-.5f,y=fminf(fmaxf(v*h-.5f,0.f),h-1.f);
+    int x0=__float2int_rd(x),y0=min(h-1,__float2int_rd(y)),y1=min(h-1,y0+1);
+    float fx=x-x0,fy=y-y0;
+    int xa=(x0%w+w)%w,xb=(xa+1)%w;
+    const F4* t=params.hdri;
+    V top=mix3(color3(t[y0*w+xa]),color3(t[y0*w+xb]),fx);
+    V bottom=mix3(color3(t[y1*w+xa]),color3(t[y1*w+xb]),fx);
+    return mix3(top,bottom,fy);
+}
+// Diffuse sky only; the key light cone is added separately (keyRadiance).
+SG V skyRadiance(V d) {
+    V radiance=nightSky(d);
+    if(params.hdri) return radiance+hdriLookup(d)*(params.camera[C_HDRI_GAIN]*(.030f+.94f*daylight()));
+    return radiance+daySky(d);
+}
+SG V keyRadiance(const KeyLight& k,V d) {
+    if(dot3(d,k.dir)<k.cosMax || (k.sun && d.y<-.015f)) return gray(0.f);
+    return k.E*(1.f/k.solid);
+}
+SG V sampleCone(V axis,float cosMax,unsigned& seed) {
+    float c=1.f-random01(seed)*(1.f-cosMax), s=sqrtf(fmaxf(0.f,1.f-c*c)), phi=2.f*PI*random01(seed), sp,cp;
+    sincosf(phi,&sp,&cp);
+    Frame f=frameOf(axis);
+    return toWorld(f,vec(s*cp,s*sp,c));
+}
+
+// -------------------------------------------------- Importance-sampled environment
+SG V envDirection(float u,float v) {
+    float st,ct,sp,cp;
+    sincosf(PI*v,&st,&ct);
+    sincosf(2.f*PI*u,&sp,&cp);
+    return vec(st*cp,ct,st*sp);
+}
+SG int envIndex(V d) {
+    float u=atan2f(d.z,d.x)*(.5f/PI);
+    u-=floorf(u);
+    float v=acosf(clampf(d.y,-1.f,1.f))*(1.f/PI);
+    return min(ENV_H-1,int(v*ENV_H))*ENV_W+min(ENV_W-1,int(u*ENV_W));
+}
+SG float envTotal() { return params.envCdf?params.envCdf[ENV_W*ENV_H+2*ENV_H]:0.f; }
+// The baked table only decides where to sample (and its pdf); the light that arrives is always
+// the actual sky in that direction, so features smaller than a table cell keep their energy.
+SG V envRadiance(V d) { return skyRadiance(d); }
+SG float envPdf(V d) {
+    float total=envTotal(), s=sqrtf(fmaxf(0.f,1.f-d.y*d.y));
+    if(total<=0.f || s<1e-4f) return 0.f;
+    return params.env[envIndex(d)].w/total*(ENV_W*ENV_H/(2.f*PI*PI))/s;
+}
+SG int upperBound(const float* cdf,int n,float target) {
+    int lo=0,hi=n-1;
+    while(lo<hi) { int mid=(lo+hi)>>1; if(cdf[mid]>target) hi=mid; else lo=mid+1; }
+    return lo;
+}
+SG bool sampleEnv(unsigned& seed,V& dir,V& radiance,float& pdf) {
+    float total=envTotal();
+    if(total<=0.f) return false;
+    const float* cdf=params.envCdf;
+    int y=upperBound(cdf+ENV_W*ENV_H+ENV_H,ENV_H,random01(seed)*total);
+    int x=upperBound(cdf+y*ENV_W,ENV_W,random01(seed)*cdf[ENV_W*ENV_H+y]);
+    float v=(y+random01(seed))*(1.f/ENV_H);
+    dir=envDirection((x+random01(seed))*(1.f/ENV_W),v);
+    F4 e=params.env[y*ENV_W+x];
+    float s=sinf(PI*v);
+    if(e.w<=0.f || s<1e-4f) return false;
+    radiance=skyRadiance(dir);
+    pdf=e.w/total*(ENV_W*ENV_H/(2.f*PI*PI))/s;
+    return true;
+}
+#ifdef SPECTRALGI_OPTIX
+extern "C" __global__ void __raygen__envBake() {
+    uint3 id=optixGetLaunchIndex();
+    V sum=gray(0.f);
+    for(int j=0;j<2;++j) for(int i=0;i<2;++i)
+        sum=sum+skyRadiance(envDirection((id.x+.25f+.5f*i)*(1.f/ENV_W),(id.y+.25f+.5f*j)*(1.f/ENV_H)));
+    sum=sum*.25f;
+    float s=sinf(PI*(id.y+.5f)*(1.f/ENV_H));
+    params.env[id.y*ENV_W+id.x]=four(sum,luminance(sum)*s+1e-9f);
+}
+extern "C" __global__ void __raygen__envRows() {
+    int y=optixGetLaunchIndex().x;
+    float sum=0.f;
+    for(int x=0;x<ENV_W;++x) { sum+=params.env[y*ENV_W+x].w; params.envCdf[y*ENV_W+x]=sum; }
+    params.envCdf[ENV_W*ENV_H+y]=sum;
+}
+extern "C" __global__ void __raygen__envMarginal() {
+    float sum=0.f;
+    for(int y=0;y<ENV_H;++y) { sum+=params.envCdf[ENV_W*ENV_H+y]; params.envCdf[ENV_W*ENV_H+ENV_H+y]=sum; }
+    params.envCdf[ENV_W*ENV_H+2*ENV_H]=sum;
+}
+#endif
+
+// ------------------------------------------------------------------- Area lights
+SG V emitterCenter(const Emitter& e) { return color3(e.corner)+(color3(e.edgeU)+color3(e.diag)+color3(e.edgeV))*.25f; }
+// Uniform point on the face's two triangles (r0 picks the triangle by area), with its atlas
+// coordinates and the triangle's unit normal: the same geometry the BVH traces.
+SG void emitterPoint(const Emitter& e,float r0,float r1,float r2,V& point,float& u,float& v,V& normal) {
+    const bool first=r0<e.diag.w;
+    const V ea=first?color3(e.edgeU):color3(e.diag), eb=first?color3(e.diag):color3(e.edgeV);
+    const float s=sqrtf(r1), a=s*(1.f-r2), b=s*r2;
+    point=color3(e.corner)+ea*a+eb*b;
+    u=e.edgeU.w+(first?e.uv.x:e.uv2.x)*a+(first?e.uv2.x:e.uv.z)*b;
+    v=e.edgeV.w+(first?e.uv.y:e.uv2.y)*a+(first?e.uv2.y:e.uv.w)*b;
+    normal=unit(cross3(ea,eb));
+}
+// Emitted radiance at atlas coordinates (u,v) on the face, identical to what a camera hit sees.
+SG V emitterRadiance(const Emitter& e,float u,float v) {
+    unsigned t=texel(u,v);
+    // Only texel-masked lamps have holes (the any-hit program removes the same texels from hits);
+    // every texel of an unmasked lamp emits when a path hits it, so it must emit here as well.
+    if(e.info.y>.5f && (t>>24)<96) return gray(0.f);
+    V srgb=rgbaVertex(t)*rgbaVertex(__float_as_uint(e.info.z));
+    return linear(srgb)*(e.info.x*emissionMask(srgb,e.info.y>.5f));
+}
+SG int lightCellOf(V p) {
+    int x=__float2int_rd(p.x*(1.f/LIGHT_CELL))-params.lightOrigin[0];
+    int y=__float2int_rd(p.y*(1.f/LIGHT_CELL))-params.lightOrigin[1];
+    int z=__float2int_rd(p.z*(1.f/LIGHT_CELL))-params.lightOrigin[2];
+    if(!params.lightCells || unsigned(x)>=LIGHT_GRID || unsigned(y)>=LIGHT_GRID || unsigned(z)>=LIGHT_GRID) return -1;
+    return (z*LIGHT_GRID+y)*LIGHT_GRID+x;
+}
+#ifdef SPECTRALGI_OPTIX
+// Each grid cell keeps the LIGHT_SLOTS emitters with the largest power / distance^2
+// from its centre (cells entirely behind a one-sided face skip it). Emitters outside a
+// cell's list are reached only by BSDF sampling there, which MIS accounts for exactly.
+extern "C" __global__ void __raygen__lightGrid() {
+    uint3 id=optixGetLaunchIndex();   // launched as LIGHT_GRID x LIGHT_GRID^2
+    int x=id.x, y=id.y%LIGHT_GRID, z=id.y/LIGHT_GRID;
+    int cell=(z*LIGHT_GRID+y)*LIGHT_GRID+x;
+    V c=vec(params.lightOrigin[0]+x+.5f,params.lightOrigin[1]+y+.5f,params.lightOrigin[2]+z+.5f)*LIGHT_CELL;
+    float weight[LIGHT_SLOTS]; unsigned index[LIGHT_SLOTS];
+    int count=0;
+    for(int i=0;i<params.emitterCount;++i) {
+        const Emitter& e=params.emitters[i];
+        V n=cross3(color3(e.edgeU),color3(e.edgeV)), d=c-emitterCenter(e);
+        if(dot3(n,d)<-.5f*sqrtf(3.f)*LIGHT_CELL*sqrtf(dot3(n,n))) continue;
+        float w=e.info.w/fmaxf(dot3(d,d),LIGHT_CELL);
+        if(!(w>0.f)) continue;
+        if(count<LIGHT_SLOTS) { weight[count]=w; index[count++]=i; continue; }
+        int low=0;
+        for(int k=1;k<LIGHT_SLOTS;++k) if(weight[k]<weight[low]) low=k;
+        if(w>weight[low]) { weight[low]=w; index[low]=i; }
+    }
+    float total=0.f;
+    for(int k=0;k<count;++k) total+=weight[k];
+    LightSlot* out=const_cast<LightSlot*>(params.lightCells)+cell*LIGHT_SLOTS;
+    float sum=0.f;
+    for(int k=0;k<LIGHT_SLOTS;++k) {
+        if(k<count) { sum+=weight[k]; out[k]={index[k],k+1==count?1.f:sum/total}; }
+        else out[k]={0xffffffffu,2.f};
+    }
+}
+#endif
+SG float slotProbability(const LightSlot* slots,int k) { return slots[k].cdf-(k?slots[k-1].cdf:0.f); }
+// Density per unit area with which light sampling from a point of that light-grid cell picks a
+// point of the emitter face a BSDF path hit; 0 if the cell cannot select the face. Faces are
+// matched by integer (instance, quad) identity, exact at any world coordinate.
+SG float emitterAreaPdf(int cell,const Surface& hit) {
+    if(cell<0) return 0.f;
+    const LightSlot* slots=params.lightCells+cell*LIGHT_SLOTS;
+    for(int k=0;k<LIGHT_SLOTS && slots[k].index!=0xffffffffu;++k) {
+        const Emitter& e=params.emitters[slots[k].index];
+        if(__float_as_uint(e.ident.x)==hit.instance && __float_as_uint(e.ident.y)==hit.quad)
+            return e.corner.w>0.f?slotProbability(slots,k)/e.corner.w:0.f;
+    }
+    return 0.f;
+}
+// target/targetNg: the sampled point on the emitter and its unit normal (for the shadow-ray endpoint).
+SG bool sampleEmitter(V p,unsigned& seed,V& dir,float& distance,V& radiance,float& pdf,V& target,V& targetNg) {
+    int cell=lightCellOf(p);
+    if(cell<0) return false;
+    const LightSlot* slots=params.lightCells+cell*LIGHT_SLOTS;
+    float u=random01(seed);
+    int k=0;
+    while(k<LIGHT_SLOTS-1 && slots[k].cdf<=u) ++k;
+    if(slots[k].index==0xffffffffu) return false;
+    const Emitter& e=params.emitters[slots[k].index];
+    const float r0=random01(seed),r1=random01(seed),r2=random01(seed), area=e.corner.w;
+    float tu,tv;
+    emitterPoint(e,r0,r1,r2,target,tu,tv,targetNg);
+    V delta=target-p;
+    float d2=dot3(delta,delta);
+    if(d2<1e-6f || area<=0.f) return false;
+    distance=sqrtf(d2);
+    dir=delta*(1.f/distance);
+    float cosB=-dot3(targetNg,dir);
+    if(cosB<=0.f) return false;
+    radiance=emitterRadiance(e,tu,tv);
+    if(maximum(radiance)<=0.f) return false;
+    pdf=slotProbability(slots,k)*d2/(area*cosB);
+    return true;
+}
+
+SG V rayDirectionSized(const float* cam,float px,float py,int width,int height) {
+    float x=(2.f*px/width-1.f)*cam[12]*cam[13],y=(2.f*py/height-1.f)*cam[12];
+    return unit(read3(cam+3)+read3(cam+6)*x+read3(cam+9)*y);
+}
+SG V rayDirection(const float* cam,float px,float py) { return rayDirectionSized(cam,px,py,params.width,params.height); }
+
+
+// ---- helpers shared by the real-time walk and the offline integrators
+SG Interface filmInterface(V dir,V ng) { return solveInterface(dir,dot3(dir,ng)<0.f?ng:-ng,1.f,FILM_IOR); }
+
+// ------------------------------------------------------------------ Shadow rays
+SG V hazeSigma() { return vec(.60f,.80f,1.f)*params.camera[C_HAZE]; }
+
+// Extinction along a segment of the medium it travels in, including optional air haze.
+SG V mediumTransmittance(unsigned m,float d) {
+    V a=m?extinction(m):(params.flags&SUN_ONLY)?gray(0.f):hazeSigma();
+    return vec(expf(-a.x*d),expf(-a.y*d),expf(-a.z*d));
+}
+
+// Rays that leave the traced geometry inside a medium: water and glass continue for 16
+// blocks, the air haze layer for 96. Camera paths and shadow rays use the same depth.
+SG float openDepth(unsigned m) { return m?16.f:96.f; }
+
+SG float currentExposure() {
+    if(params.camera[C_MANUAL]>0.f) return params.camera[C_MANUAL];
+    float e=params.exposure?params.exposure[0]:0.f;
+    return e>0.f?e:.83f;
+}
+
+SG float powerHeuristic(float a,float b) { a*=a; b*=b; return a/fmaxf(a+b,1e-30f); }
+
+SG V ratio3(V a,V b) {
+    return vec(b.x>1e-20f?sat(a.x/b.x):0.f,b.y>1e-20f?sat(a.y/b.y):0.f,b.z>1e-20f?sat(a.z/b.z):0.f);
+}
+
+SG float finite1(float x) { return (__float_as_uint(x)&0x7f800000u)!=0x7f800000u?x:0.f; }
+
+SG V finite3(V v) { return vec(finite1(v.x),finite1(v.y),finite1(v.z)); }
+
+// --------------------------------------------------------- Participating media
+// Homogeneous media with scattering: water (biome-tinted absorption) and optional air haze.
+SG bool scatteringMedium(unsigned m,V& sigmaS,V& sigmaT,float& g) {
+    if(params.flags&SUN_ONLY) return false;
+    if(kind(m)==3) { sigmaS=waterScattering(); sigmaT=extinction(m); g=.6f; return true; }
+    if(!m && params.camera[C_HAZE]>0.f) { sigmaS=hazeSigma(); sigmaT=sigmaS; g=.7f; return true; }
+    return false;
+}
+
+SG float henyeyGreenstein(float mu,float g) {
+    float d=fmaxf(1.f+g*g-2.f*g*mu,1e-6f);
+    return (1.f-g*g)/(4.f*PI*d*sqrtf(d));
+}
+
+SG V sampleHenyeyGreenstein(V dir,float g,unsigned& seed) {
+    float s=2.f*random01(seed)-1.f;
+    float c=s;                                    // isotropic for g ~ 0 (the inversion below divides by g)
+    if(fabsf(g)>1e-3f) { const float t=(1.f-g*g)/(1.f+g*s); c=clampf((1.f+g*g-t*t)/(2.f*g),-1.f,1.f); }
+    float r=sqrtf(fmaxf(0.f,1.f-c*c));
+    float phi=2.f*PI*random01(seed),sp,cp;
+    sincosf(phi,&sp,&cp);
+    Frame f=frameOf(dir);
+    return toWorld(f,vec(r*cp,r*sp,c));
+}
+
+// A scattering vertex: surface BSDF or medium phase function.
+struct Scatter { Bsdf bsdf; V wo; float g; bool medium; };
+
+SG BsdfEval evalScatter(const Scatter& v,V wi) {
+    if(v.medium) { float p=henyeyGreenstein(-dot3(v.wo,wi),v.g); return {gray(p),p,gray(0.f)}; }
+    return evalBsdf(v.bsdf,v.wo,wi);
+}
+
+SG Bsdf makeBsdf(const Surface& s,V wo) {
+    Bsdf m;
+    float side=dot3(wo,s.ng)>=0.f?1.f:-1.f;
+    m.ng=s.ng*side; m.ns=s.ns*side;
+    // A shading normal facing away from the viewer would leak light: fall back to ng.
+    if(dot3(m.ns,wo)<=1e-4f) m.ns=m.ng;
+    m.diffuse=s.albedo; m.f0=s.f0; m.alpha=s.alpha; m.translucency=s.translucency;
+    m.pSpec=specularProbability(m.diffuse,m.f0,dot3(m.ns,wo));
+    return m;
+}
+
+// Karis' analytic fit of the split-sum specular albedo (DLSS guide input, NRC factorization).
+SG V specularAlbedo(V f0,float roughness,float nv) {
+    float r0=1.f-roughness, r1=.0425f-.0275f*roughness, r2=1.04f-.572f*roughness, r3=.022f*roughness-.04f;
+    float a004=fminf(r0*r0,exp2f(-9.28f*nv))*r0+r1;
+    return f0*(r2-1.04f*a004)+gray(fmaxf(0.f,1.04f*a004+r3));
+}
+
