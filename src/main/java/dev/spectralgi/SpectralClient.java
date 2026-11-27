@@ -39,7 +39,7 @@ public final class SpectralClient {
     private static final int[] AUTO_MODES = {2, 1, 0, 3};   // quality ... ultra performance
     private static final double[] UPSCALE = {1.5, 1.724, 2.0, 3.0};   // output / render size per auto mode
     private static final String[] AUTO_NAMES = {"Quality", "Balanced", "Performance", "Ultra Performance"};
-    private static final double budget = Settings.number("budgetMs", 15, 4, 50);
+    static final double budget = Settings.number("budgetMs", 15, 4, 50);
     private static int autoLevel = 2, autoSamples;
     private static double autoAverage;
     private static long autoChanged;
@@ -67,8 +67,8 @@ public final class SpectralClient {
         java.util.List<net.minecraft.client.gui.widget.ButtonWidget> buttons = new java.util.ArrayList<>();
         for (var child : screen.children()) collect(child, buttons);
         if (f == 140 || f == 180) {
-            LOG.info("QA offline: {} buttons, integrator={}, strict={}, samples={}", buttons.size(), screen.s.integrator, screen.s.strict, screen.s.samples);
-            for (int i = 0; i < Math.min(4, buttons.size()); ++i) LOG.info("QA offline: button {} '{}' at {},{}", i, buttons.get(i).getMessage().getString(), buttons.get(i).getX(), buttons.get(i).getY());
+            LOG.info("QA offline: {} buttons, adaptive={} merging={} integrator={}, strict={}, samples={}", buttons.size(), screen.s.adaptive, screen.s.adaptiveMerging, screen.s.integrator, screen.s.strict, screen.s.samples);
+            for (int i = 0; i < Math.min(8, buttons.size()); ++i) LOG.info("QA offline: button {} '{}' at {},{}", i, buttons.get(i).getMessage().getString(), buttons.get(i).getX(), buttons.get(i).getY());
         }
         if (f == 150 || f == 155 || f == 160) for (int i = 0; i < Math.min(3, buttons.size()); ++i) {
             var b = buttons.get(i);
@@ -83,7 +83,7 @@ public final class SpectralClient {
         }
         if (f == 230) {
             if (Boolean.getBoolean("spectralgi.qaOfflineClose")) screen.close(); else Settings.saveOfflineDefaults(screen.s);
-            LOG.info("QA offline: saved defaults integrator={} strict={} samples={}", Settings.offlineDefaults().integrator,
+            LOG.info("QA offline: saved defaults adaptive={} integrator={} strict={} samples={}", Settings.offlineDefaults().adaptive, Settings.offlineDefaults().integrator,
                     Settings.offlineDefaults().strict, Settings.offlineDefaults().samples);
         }
     }
@@ -144,6 +144,7 @@ public final class SpectralClient {
         if (QA_SETTINGS && client.currentScreen == null && ++qaSettingsFrames == 150) client.setScreen(new SettingsScreen(null));
         if (QA_OFFLINE) qaOffline(client);
         if (QA_PHOTO && client.currentScreen == null && ++qaPhotoFrames == 200) PhotoMode.capture(client);
+        if (EntityQa.ENABLED && lastLens != null) EntityQa.frame(client);
         if (QA_CINEMA) {
             // QA: record ~1.5 s, then queue a small cinema job (rendered later, e.g. from the title screen)
             int f = ++qaCinemaFrames;
@@ -176,10 +177,14 @@ public final class SpectralClient {
                 presenter.initialize();
                 LOG.info("OptiX JNI initialized | OpenGL {}", glGetString(GL_RENDERER));
                 loadHdri();
+                if (Presets.preset != Presets.Preset.CUSTOM) Presets.apply(Presets.preset);
             }
             if (atlasDirty) uploadAtlas();
+            SunTexture.ensure(client);
             Scene.sync(camera.getBlockPos());
             if (Scene.count() == 0) return;
+            LiveEntities.frame();                     // entities: shadows, reflections, moving held lights
+            Presets.frame(client, camera, lastGpu, budget);   // Adaptive picture preset (no-op for the others)
             int displayW = client.getFramebuffer().viewportWidth, displayH = client.getFramebuffer().viewportHeight;
             if (displayW < 1 || displayH < 1) return;
             int outW, outH;
@@ -245,6 +250,8 @@ public final class SpectralClient {
 
     /** Status shown in the settings screen: the active reconstruction and, in Auto, the chosen mode. */
     static String statusLine() {
+        String preset = Presets.status();
+        if (!preset.isEmpty()) return dlssStatus + " [Adaptive: " + preset + "]";
         if (!dlssOn || dlssQuality >= 0) return dlssStatus;
         return dlssStatus + " [Auto: " + AUTO_NAMES[autoLevel] + "]";
     }
@@ -311,6 +318,8 @@ public final class SpectralClient {
             glPixelStorei(GL_PACK_SKIP_ROWS, 0); glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
             glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
             NativeBridge.atlas(atlasWidth, atlasHeight, rgba);
+            NativeBridge.atlasRows(0);
+            LiveEntities.atlasReset();
             synchronized (SpectralClient.class) {
                 atlasCopy = ByteBuffer.allocateDirect(rgba.capacity()).order(java.nio.ByteOrder.nativeOrder());
                 atlasCopy.put(rgba.duplicate().clear()).flip();

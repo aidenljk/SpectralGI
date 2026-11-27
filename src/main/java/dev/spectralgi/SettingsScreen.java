@@ -16,7 +16,9 @@ final class SettingsScreen extends Screen {
     private static final String[] QUALITY_KEYS = {"performance", "balanced", "quality", "ultra_performance", "", "dlaa"};
     private static final String[] DENOISERS = {"off", "optix", "dlss"};
     private static final float[] HAZE = {0, .004f, .01f, .02f, .05f};
-    private static final int ROWS = 7, ROW = 24, TITLE = 22, STATUS = 16;
+    private static final int ROWS = 8, TITLE = 22, STATUS = 16;
+    private int ROW = 24;                     // shrinks to 21 on short screens (720p at GUI scale 3)
+    private final java.util.List<Runnable> refresh = new java.util.ArrayList<>();
     private final Screen parent;
     private int panelLeft, panelTop, panelRight, panelBottom;
 
@@ -28,6 +30,8 @@ final class SettingsScreen extends Screen {
     @Override
     protected void init() {
         // Two columns of at most 180 px that always fit, the whole block centred vertically.
+        refresh.clear();
+        ROW = Math.max(21, Math.min(24, (height - 8 - TITLE - STATUS) / (ROWS + 1)));
         int column = Math.max(90, Math.min(180, (width - 24) / 2 - 4));
         int content = TITLE + ROWS * ROW + STATUS + ROW;
         int top = Math.max(4, (height - content) / 2);
@@ -35,6 +39,18 @@ final class SettingsScreen extends Screen {
         panelLeft = left - 8; panelRight = right + column + 8;
         panelTop = top - 6; panelBottom = top + content + 2;
         int y = top + TITLE;
+        // Picture preset: fixes the integrator configuration (Adaptive keeps adjusting it); any manual change -> Custom.
+        addDrawableChild(ButtonWidget.builder(presetLabel(), b -> {
+            Presets.Preset[] all = Presets.Preset.values();
+            Presets.Preset p = all[(Presets.preset.ordinal() + 1) % all.length];
+            Presets.apply(p);
+            Settings.put("bounces", SpectralClient.bounces); Settings.put("flags", SpectralClient.flags);
+            Settings.put("dlssQuality", SpectralClient.dlssQuality); Settings.put("neuralCache", SpectralClient.neuralCache);
+            Settings.put("denoiser", SpectralClient.denoiser); Settings.put("reference", SpectralClient.reference);
+            clearAndInit();
+        }).dimensions(left, y, right + column - left, 20).tooltip(net.minecraft.client.gui.tooltip.Tooltip.of(
+                dev.spectralgi.Lang.text("spectralgi.preset." + Presets.preset.name() + ".tip"))).build());
+        y += ROW;
         option(left, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.denoiser",
                        dev.spectralgi.Lang.text("spectralgi.denoiser." + DENOISERS[SpectralClient.denoiser])),
                () -> { SpectralClient.denoiser = (SpectralClient.denoiser + 1) % 3; Settings.put("denoiser", SpectralClient.denoiser); });
@@ -49,10 +65,10 @@ final class SettingsScreen extends Screen {
         flag(left, y, column, "caustics", 2);
         flag(right, y, column, "dispersion", 4);
         y += ROW;
-        option(left, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.haze", CameraFrame.haze == 0 ? ScreenTexts.OFF
+        free(left, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.haze", CameraFrame.haze == 0 ? ScreenTexts.OFF
                        : Text.literal(String.format("%.3f", CameraFrame.haze))),
                () -> { CameraFrame.haze = next(HAZE, CameraFrame.haze); Settings.put("haze", CameraFrame.haze); });
-        option(right, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.exposure", String.format("%+.1f", CameraFrame.ev)),
+        free(right, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.exposure", String.format("%+.1f", CameraFrame.ev)),
                () -> { CameraFrame.ev = CameraFrame.ev >= 2 ? -2 : CameraFrame.ev + .5f; Settings.put("exposure", CameraFrame.ev); });
         y += ROW;
         option(left, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.reference", ScreenTexts.onOrOff(SpectralClient.reference)),
@@ -75,7 +91,12 @@ final class SettingsScreen extends Screen {
         addDrawableChild(ButtonWidget.builder(ScreenTexts.DONE, b -> close()).dimensions(right, y, column, 20).build());
     }
 
+    private static Text presetLabel() {
+        return dev.spectralgi.Lang.text("spectralgi.settings.preset", dev.spectralgi.Lang.text("spectralgi.preset." + Presets.preset.name()));
+    }
+
     private void resetDefaults() {
+        Presets.preset = Presets.Preset.BALANCED; Settings.remove("preset");
         SpectralClient.denoiser = 2; SpectralClient.dlssQuality = -1; SpectralClient.bounces = 5; SpectralClient.flags = 7;
         SpectralClient.reference = false; SpectralClient.neuralCache = false; CameraFrame.haze = 0; CameraFrame.ev = 0;
         for (String key : new String[]{"denoiser", "dlssQuality", "bounces", "flags", "reference", "neuralCache", "haze", "exposure"})
@@ -83,8 +104,16 @@ final class SettingsScreen extends Screen {
     }
 
     private void option(int x, int y, int w, Supplier<Text> label, Runnable action) {
-        addDrawableChild(ButtonWidget.builder(label.get(), b -> { action.run(); b.setMessage(label.get()); })
-                .dimensions(x, y, w, 20).build());
+        ButtonWidget button = addDrawableChild(ButtonWidget.builder(label.get(), b -> {
+            action.run(); b.setMessage(label.get());
+            if (Presets.preset != Presets.Preset.CUSTOM) { Presets.manual(); clearAndInit(); }
+        }).dimensions(x, y, w, 20).build());
+        refresh.add(() -> button.setMessage(label.get()));   // the Adaptive preset changes options while the screen is open
+    }
+
+    /** Options outside the presets (haze, exposure). */
+    private void free(int x, int y, int w, Supplier<Text> label, Runnable action) {
+        addDrawableChild(ButtonWidget.builder(label.get(), b -> { action.run(); b.setMessage(label.get()); }).dimensions(x, y, w, 20).build());
     }
 
     private void flag(int x, int y, int w, String name, int bit) {
@@ -103,6 +132,9 @@ final class SettingsScreen extends Screen {
     }
 
     @Override
+    public void tick() { for (Runnable r : refresh) r.run(); }
+
+    @Override
     public boolean shouldPause() { return false; }
 
     /** Only a translucent panel behind the controls: the traced scene stays sharp and live. */
@@ -115,7 +147,7 @@ final class SettingsScreen extends Screen {
     public void render(DrawContext context, int mouseX, int mouseY, float delta) {
         super.render(context, mouseX, mouseY, delta);
         context.drawCenteredTextWithShadow(textRenderer, title, width / 2, panelTop + 10, 0xFFFFFF);
-        context.drawCenteredTextWithShadow(textRenderer, Text.literal(SpectralClient.statusLine()), width / 2,
+        context.drawCenteredTextWithShadow(textRenderer, Text.literal(textRenderer.trimToWidth(SpectralClient.statusLine(), panelRight - panelLeft - 8)), width / 2,
                 panelBottom - ROW - STATUS + 2, 0xA0A0A0);
     }
 

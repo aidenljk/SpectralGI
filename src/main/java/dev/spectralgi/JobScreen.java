@@ -46,7 +46,7 @@ final class JobScreen extends Screen {
         String[] rows = {
             job.id,
             Lang.get("spectralgi.job.status", Lang.get("spectralgi.queue.status." + job.status), job.samples, String.format("%.0f%%", job.progress * 100)),
-            Lang.get("spectralgi.job.integrator", Lang.get("spectralgi.integrator." + job.settings.integrator.name()),
+            Lang.get("spectralgi.job.integrator", OfflineSettingsScreen.integratorLabel(job.settings),
                      Lang.get("spectralgi.devices." + job.settings.devices.name()), Lang.get("spectralgi.class." + job.settings.estimatorKey())),
             Lang.get("spectralgi.job.scene", String.valueOf(job.scene)),
             Lang.get("spectralgi.job.output", job.output().toString()),

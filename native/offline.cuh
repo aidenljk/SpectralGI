@@ -23,6 +23,7 @@
 #include "spectrum.cuh"
 
 #define OFF (*params.offline)
+#include "guide.cuh"
 
 SG float spectralIndex(unsigned m,float lambda) {
     const unsigned k=kind(m);
@@ -38,18 +39,30 @@ SG bool dispersive(unsigned from,unsigned to) {
     const bool solid=OFF.dispersion && (a==1 || a==2 || a==6 || b==1 || b==2 || b==6);
     return water || solid;
 }
-SG Interface interfaceSpectral(V dir,V ng,V point,unsigned material,Boundary b,float lambda,float time) {
+// used: the normal the interface was actually solved with (the wave normal, or the face where it fell back).
+SG Interface interfaceSpectralN(V dir,V ng,V point,unsigned material,Boundary b,float lambda,float time,V& used) {
     V face=dot3(dir,ng)<0.f?ng:-ng;
-    V optical=kind(material)==3?waterNormal(face,point,time):face;
+    V optical=kind(material)==3?waterNormalAt(face,point,time):face;
     const float ni=b.from?spectralIndex(b.from,lambda):1.f, nt=b.to?spectralIndex(b.to,lambda):1.f;
     Interface f=solveInterface(dir,optical,ni,nt);
-    if(dot3(dir,optical)>-.001f || dot3(f.reflected,face)<=0.f || (f.fresnel<1.f && dot3(f.refracted,face)>=0.f))
-        f=solveInterface(dir,face,ni,nt);
+    used=optical;
+    if(dot3(dir,optical)>-.001f || dot3(f.reflected,face)<=0.f || (f.fresnel<1.f && dot3(f.refracted,face)>=0.f)) {
+        f=solveInterface(dir,face,ni,nt); used=face;
+    }
     return f;
+}
+SG Interface interfaceSpectral(V dir,V ng,V point,unsigned material,Boundary b,float lambda,float time) {
+    V used; return interfaceSpectralN(dir,ng,point,material,b,lambda,time,used);
 }
 
 // ---- spectral media
+// Absorption coefficient spectrum of an RGB extinction (per block). Weak absorbers (clear glass, ice, pool water:
+// transmission per block close to 1) upsample the coefficient itself: its RGB is mid-cube after normalisation,
+// where the sigmoid table is accurate. Upsampling the near-white transmission and taking -log there amplified the
+// table's interpolation error near white several-fold in the small coefficient. Strong absorbers (stained glass)
+// keep the transmission upsampling, which bounds the per-block transmission to [0,1] for any colour.
 SG SP spectralTransmissionPerBlock(V extinctionRgb,const Wavelengths& w) {
+    if(maximum(extinctionRgb)<=.5f) return unboundedSpectrum(OFF.rgbTable,extinctionRgb,w);
     const V T=vec(expf(-extinctionRgb.x),expf(-extinctionRgb.y),expf(-extinctionRgb.z));
     const SP t=albedoSpectrum(OFF.rgbTable,T,w);
     SP s; for(int i=0;i<NW;++i) s.v[i]=-logf(fmaxf(t.v[i],1e-7f));
@@ -75,28 +88,81 @@ SG MediumSpec mediumSpectral(unsigned m,const Wavelengths& w) {
     }
     return r;
 }
+// ---- The atmosphere as a region of space (the same for camera paths, light paths and shadow rays):
+//  - air haze: a sphere of HAZE_RANGE blocks around the camera (camera rays see it over that distance, as before);
+//  - height fog: below its top (base density down to 1e-4) inside a sphere of FOG_RANGE blocks around the camera;
+//  - water / glass escaping the traced geometry: openDepth() blocks along the ray (as before; only camera-side
+//    strategies reach those vertices, see the escape weights).
+// Light paths of the sun and sky start on a disc that covers the scene AND these spheres (bidir::makeLights), so
+// every medium vertex a camera path can produce is also reachable from the lights.
+constexpr float HAZE_RANGE=96.f, FOG_RANGE=512.f;
+SG bool sphereSpan(V o,V d,V c,float r,float& t0,float& t1) {
+    const V oc=o-c; const float b=dot3(oc,d), q=dot3(oc,oc)-r*r, disc=b*b-q;
+    if(disc<=0.f) return false;
+    const float h=sqrtf(disc); t0=-b-h; t1=-b+h;
+    return t1>0.f;
+}
+SG bool hazeActive() { return OFF.volumes && params.camera[C_HAZE]>0.f && !(params.flags&SUN_ONLY); }
+SG bool fogActive() { return OFF.volumes && OFF.fogDensity>0.f; }
+SG float atmosphereRadius() { return fogActive()?FOG_RANGE:hazeActive()?HAZE_RANGE:0.f; }
+// Water or glass a ray is in when it leaves the traced geometry (an ocean beyond the loaded sections) continues to
+// the boundary of the snapshot's bounding sphere: a region of space as well (the same for every strategy), not a
+// fixed depth along each ray.
+SG float openWaterEnd(V o,V d) {
+    float t0,t1;
+    const V c=vec(OFF.sceneCenter[0],OFF.sceneCenter[1],OFF.sceneCenter[2]);
+    return sphereSpan(o,d,c,OFF.sceneRadius,t0,t1)?fmaxf(t1,0.f):0.f;
+}
+// Interval [a,b] of the ray o + t d, t in [0,tEnd], in which the homogeneous medium m has its coefficients
+// (escaped: the ray left the geometry, tEnd = infinity).
+SG void mediumSpan(unsigned m,V o,V d,float tEnd,bool escaped,float& a,float& b) {
+    if(m) { a=0.f; b=escaped?openWaterEnd(o,d):tEnd; return; }
+    float t0,t1;
+    if(!sphereSpan(o,d,cameraOrigin(),HAZE_RANGE,t0,t1)) { a=b=0.f; return; }
+    a=fmaxf(t0,0.f); b=fmaxf(a,fminf(t1,tEnd));
+}
 SG float fogAt(V p) {
-    if(!OFF.volumes || OFF.fogDensity<=0.f) return 0.f;
+    if(!fogActive()) return 0.f;
     return OFF.fogDensity*expf(-fmaxf(0.f,p.y-OFF.fogHeight)/fmaxf(OFF.fogFalloff,.01f));
 }
-// Distance along a ray (from p, direction d) beyond which the height fog is negligible (1e-4 of the base).
-SG float fogReach(V p,V d,float tmax) {
-    if(!OFF.volumes || OFF.fogDensity<=0.f) return 0.f;
+// Interval of the ray inside the fog region (in air): below the fog top and inside the fog sphere.
+SG bool fogSpan(V p,V d,float tEnd,float& a,float& b) {
+    if(!fogActive()) return false;
+    float t0,t1;
+    if(!sphereSpan(p,d,cameraOrigin(),FOG_RANGE,t0,t1)) return false;
+    a=fmaxf(t0,0.f); b=fminf(t1,tEnd);
     const float top=OFF.fogHeight+9.2f*fmaxf(OFF.fogFalloff,.01f);
-    if(p.y>=top && d.y>=0.f) return 0.f;
-    if(d.y>1e-4f) return fminf(tmax,(top-p.y)/d.y);
-    return tmax;
+    if(fabsf(d.y)>1e-6f) {
+        const float tt=(top-p.y)/d.y;
+        if(d.y>0.f) b=fminf(b,tt); else a=fmaxf(a,tt);
+    } else if(p.y>=top) return false;
+    return b>a;
 }
-// Ratio tracking of the grey fog between p and p + d*t (majorant = fogDensity, an upper bound).
-SG float fogTransmittance(V p,V d,float t,unsigned& seed) {
-    const float reach=fogReach(p,d,t);
-    if(reach<=0.f) return 1.f;
+// Random numbers for the shared media code: a plain seed (path tracer) or the bidirectional samplers (Rng, primary
+// sample space), all with next().
+struct SeedRng { unsigned& s; float next() { return random01(s); } };
+// Delta tracking of the fog collision in its span (majorant = fogDensity, an upper bound): no iteration cap, the
+// expected number of steps is the optical depth of the majorant over the bounded span.
+template<class R> SG float fogCollision(V p,V d,float tEnd,R& rng) {
+    float a,b;
+    if(!fogSpan(p,d,tEnd,a,b)) return 1e30f;
     const float maj=OFF.fogDensity;
-    float T=1.f, s=0.f;
-    for(int i=0;i<4096;++i) {
-        s-=logf(1.f-random01(seed))/maj;
-        if(s>=reach) break;
-        T*=1.f-fogAt(p+d*s)/maj;
+    for(float t=a;;) {
+        t-=logf(fmaxf(1.f-rng.next(),1e-12f))/maj;
+        if(t>=b) return 1e30f;
+        if(rng.next()*maj<fogAt(p+d*t)) return t;
+    }
+}
+// Ratio tracking of the fog between p and p + d*tEnd (compensated roulette on small weights, no cap).
+SG float fogTransmittance(V p,V d,float tEnd,unsigned& seed) {
+    float a,b;
+    if(!fogSpan(p,d,tEnd,a,b)) return 1.f;
+    const float maj=OFF.fogDensity;
+    float T=1.f;
+    for(float t=a;;) {
+        t-=logf(fmaxf(1.f-random01(seed),1e-12f))/maj;
+        if(t>=b) break;
+        T*=1.f-fogAt(p+d*t)/maj;
         if(T<1e-3f) { if(random01(seed)>.5f) return 0.f; T*=2.f; }   // roulette, compensated
     }
     return T;
@@ -144,11 +210,17 @@ SG LightPick lightStrategies() {
 }
 
 struct OfflineAov { V albedo, normal, position; bool valid; };
+// Water plane that manifold sampling solves on for one vertex (deterministic in the vertex, see mneePlane), and the
+// disc of surface points it accepts roots in: the support of mneeSun(). A BSDF path is owned by it exactly when it
+// leaves the water through this plane inside this disc.
+struct MneePlane { float y, x0, z0, r0; };
 struct PathState {
     V o,d; SP beta; Wavelengths w; Media media;
     V prevPos; float prevPdf, prevCount; int prevCell, depth;
     unsigned flags;       // 1 bent since the last vertex (light sampling cannot produce it), 2 camera path,
                           // 4 last segment (collect only), 8 delta since the camera (AOV not yet taken)
+    MneePlane mnee;       // with PATH_MNEE: the last vertex's manifold support
+    V exit;               // with PATH_REFRACT1: where the path left the water
 };
 constexpr unsigned PATH_BENT=1u, PATH_CAMERA=2u, PATH_LAST=4u, PATH_SPECULAR=8u;
 // Manifold sampling ownership: the last vertex was under water with manifold NEE on (16), and since then exactly
@@ -160,9 +232,46 @@ SG float misWeight(float a,float b) { a*=a; b*=b; return a+b>0.f?a/(a+b):0.f; }
 // Offline rays reach across the whole snapshot (the real-time FAR_RAY = 320 would cut off light paths from the
 // infinite-light disc and distant geometry); RAY_INFINITE marks connections to the sun / sky.
 constexpr float RAY_INFINITE=1e20f;
-SG float offlineFar() { return fmaxf(FAR_RAY,2.f*OFF.sceneRadius+32.f); }
+// (Medium vertices of the atmosphere can lie outside the scene's bounding sphere, so offline rays are unbounded.)
+SG float offlineFar() { return 1e19f; }
 // Medium the camera starts in: the snapshot's material word (biome-tinted water, glass, ice), else the flag.
 SG unsigned cameraMediumOf() { return OFF.cameraMedium?OFF.cameraMedium:(params.camera[C_UNDERWATER]>.5f?3u:0u); }
+
+// Medium around a point from the geometry alone (older snapshots without the medium outside each emitter face,
+// keyframed cinema cameras): six rays along the axes; the first dielectric face each one meets decides (seen from
+// behind: inside that block's medium; from the front: the medium beyond a shared face, or air). Opaque faces, films
+// and cutouts are stepped through, so the lamp itself or a pool wall does not hide the water around the point. The
+// majority of the rays that decided wins, ties go to the upward ray. Rays that leave the world do not vote.
+constexpr unsigned EMITTER_MEDIUM_UNKNOWN=0xffffffffu;
+template<class T> SG unsigned mediumAt(const T& tracer,V p) {
+    unsigned vote[6]; int n=0, upIndex=-1;
+    for(int r=0;r<6;++r) {
+        const V d=vec(r==2?1.f:r==3?-1.f:0.f,r==0?1.f:r==1?-1.f:0.f,r==4?1.f:r==5?-1.f:0.f);
+        V o=p;
+        for(int k=0;k<32;++k) {
+            const Hit h=tracer.closest(o,d,offlineFar());
+            if(h.t<0.f) break;
+            const Surface s=unpack(h,o,d);
+            if(dielectric(s.material)) {
+                unsigned own=kind(s.material)==1 || kind(s.material)==6?kind(s.material):s.material;
+                unsigned m=dot3(d,s.ng)>0.f?own:(s.contact?s.contact:0u);
+                if(kind(m)==1 || kind(m)==6) m=kind(m);
+                if(r==0) upIndex=n;
+                vote[n++]=m;
+                break;
+            }
+            o=stepAlong(s.point,s.ng,d);
+        }
+    }
+    if(n==0) return 0u;
+    int best=-1, bestCount=0;
+    for(int i=0;i<n;++i) {
+        int c=0;
+        for(int j=0;j<n;++j) c+=sameMedium(vote[i],vote[j])?1:0;
+        if(c>bestCount || (c==bestCount && i==upIndex)) { best=i; bestCount=c; }
+    }
+    return vote[best];
+}
 
 // Transmittance of a shadow segment (light sampling): media along the way, thin films pass, dielectrics
 // stop it (their light belongs to BSDF paths).
@@ -171,12 +280,16 @@ SG SP shadowSpectral(const T& tracer,V o,V d,float limit,Media media,const Wavel
     SP Tr=sp(1.f);
     const bool finite=limit<RAY_INFINITE;
     const V end=o+d*limit;                 // fixed end point: film offsets must not push it onto the light
-    for(int i=0;i<64;++i) {
+    for(int i=0;;++i) {
+        // no crossing cap: long chains of films end by compensated roulette (unbiased)
+        if(i>=64) { if(random01(seed)>=.9f) return sp(0.f); Tr=Tr*(1.f/.9f); }
         Hit h=tracer.closest(o,d,limit);
-        const float seg=h.t>=0.f?h.t:(finite?limit:openDepth(media.current));
+        const bool escaped=h.t<0.f;
+        const float tEnd=escaped?(finite?limit:1e30f):h.t;
+        float a,b; mediumSpan(media.current,o,d,tEnd,escaped && !finite,a,b);
         const MediumSpec m=mediumSpectral(media.current,w);
-        Tr=Tr*spExp((m.sigmaA+m.sigmaS)*(-seg));
-        if(!media.current) Tr=Tr*fogTransmittance(o,d,h.t>=0.f?h.t:(finite?limit:1e4f),seed);
+        Tr=Tr*spExp((m.sigmaA+m.sigmaS)*(-(b-a)));
+        if(!media.current) Tr=Tr*fogTransmittance(o,d,tEnd,seed);
         if(h.t<0.f) return Tr;
         Surface s=unpack(h,o,d);
         if(!transmissive(s.material) || dielectric(s.material)) return sp(0.f);
@@ -188,100 +301,169 @@ SG SP shadowSpectral(const T& tracer,V o,V d,float limit,Media media,const Wavel
         else limit-=h.t;
         if(limit<=0.f) return Tr;
     }
-    return sp(0.f);
 }
 
 
+// ---- Spectral BSDF: the reflectance parameters are upsampled as reflectance spectra and the BSDF is evaluated per
+// wavelength (passive at every wavelength whenever the RGB model is passive for reflectances in [0,1]). Upsampling the
+// finished RGB BSDF value as an unbounded spectrum instead scaled a bounded shape by 2 max(rgb): a passive red
+// material reflected more than it received at long wavelengths (hemispherical albedo 1.7 at 700 nm, review 1).
+SG SP bsdfSpectrum(const Bsdf& m,const BsdfParts& p,const Wavelengths& w) {
+    if(p.spec<=0.f && p.diff<=0.f) return sp(0.f);
+    const SP d=albedoSpectrum(OFF.rgbTable,m.diffuse,w), f=albedoSpectrum(OFF.rgbTable,m.f0,w);
+    SP r; for(int i=0;i<NW;++i) r.v[i]=p.spec*(p.fres+(1.f-p.fres)*f.v[i])+p.diff*d.v[i]*(1.f-f.v[i]);
+    return r;
+}
+struct SpecEval { SP value; float pdf; };
+// value = f(wo,wi) |ns.wi| per wavelength (medium: the phase function), pdf: density of sampling wi from wo.
+SG SpecEval evalScatterSpectral(const Scatter& v,V wi,const Wavelengths& w) {
+    if(v.medium) { const float ph=henyeyGreenstein(-dot3(v.wo,wi),v.g); return {sp(ph),ph}; }
+    const BsdfParts p=evalBsdfParts(v.bsdf,v.wo,wi);
+    return {bsdfSpectrum(v.bsdf,p,w),p.pdf};
+}
+
 // ---- Specular manifold sampling of sunlight through the (wavy) water surface into a vertex under water.
 // Unbiased SMS (Zeltner, Georgiev, Jakob 2020): Newton's method on the surface point X where the refracted sun ray
-// passes through p, started from random points around the flat-water solution; 1/p(X) is estimated by Bernoulli
-// trials (independent restarts until X is found again; capped at 64 trials). The irradiance of the refracted beam
-// at p follows from the area ratio between the water plane and the receiver plane (finite differences of the
-// mapping X -> landing point), so focusing by the waves (caustics, god rays in the volume) is exact per solution.
+// passes through p, started from random points of a disc around the flat-water solution; 1/p(X) is estimated by
+// Bernoulli trials (restarts until X is found again). The irradiance of the refracted beam at p follows from the area
+// ratio between the water plane and the receiver plane (finite differences of the mapping X -> landing point), so
+// focusing by the waves (caustics, god rays in the volume) is exact per solution.
+// Support: the plane and the start disc are a deterministic function of the vertex (mneePlane, along the key light's
+// axis), and only roots inside the disc are accepted. Every such root is reached with p > 0 (Newton converges from
+// a neighbourhood of a regular root), so BSDF paths that leave through the plane inside the disc are exactly the
+// paths mneeSun() can produce; they are owned by it, all others stay with BSDF sampling (weight 1, PATH_BENT).
 // Returns the radiance factor value(wo,wi) * E / |N.wi| * (trials); the caller divides by the strategy pdf.
-constexpr float MNEE_MIN_SUN=.05f;      // sun elevation (sin) below which BSDF sampling keeps these paths
-SG bool mneeResidual(V p,V toSun,float yw,float x,float z,float n,float time,V& t,float& F) {
+constexpr float MNEE_MIN_SUN=.05f;
+#ifndef MNEE_SAME_ROOT2
+#define MNEE_SAME_ROOT2 1e-8f
+#endif      // sun elevation (sin) below which BSDF sampling keeps these paths
+SG bool mneeResidual(V toSun,float yw,float x,float z,float n,float time,V& t,float& F) {
     const V X=vec(x,yw,z);
-    const V nrm=waterNormal(vec(0.f,1.f,0.f),X,time);
+    const V nrm=waterNormalAt(vec(0.f,1.f,0.f),X,time);
     const Interface f=solveInterface(-toSun,nrm,1.f,n);
     if(f.fresnel>=1.f) return false;
     t=f.refracted; F=f.fresnel;
     return true;
 }
+// Squared residual (refracted sun direction minus the direction to p) at the surface point (x, yw, z); 1e30 when the
+// sun cannot refract there.
+SG float mneeResidual2(V p,V toSun,float yw,float x,float z,float n,float time) {
+    V t; float F;
+    if(!mneeResidual(toSun,yw,x,z,n,time,t,F)) return 1e30f;
+    const V r=t-unit(p-vec(x,yw,z));
+    return dot3(r,r);
+}
 SG bool mneeSolve(V p,V toSun,float yw,float n,float time,float& x,float& z) {
-    for(int it=0;it<24;++it) {
+    int polish=-1;
+    for(int it=0;it<32;++it) {
         V t; float F;
-        if(!mneeResidual(p,toSun,yw,x,z,n,time,t,F)) return false;
+        if(!mneeResidual(toSun,yw,x,z,n,time,t,F)) return false;
         const V d=unit(p-vec(x,yw,z)), r=t-d;
-        if(r.x*r.x+r.y*r.y+r.z*r.z<1e-11f) return true;
+        const float r2=r.x*r.x+r.y*r.y+r.z*r.z;
+        // Converged: polish with up to 3 more Newton steps, each kept only if it lowers the residual, so the root's
+        // position is as precise as float allows. The Bernoulli trials of mneeSun identify "the same root" by position:
+        // an imprecise root made the 1/p estimate depend on that tolerance (a loose one merged neighbouring roots near
+        // caustic folds: ~4% too dark on a real pool; a tight one split one root: too bright).
+        if(r2<1e-11f && polish<0) polish=0;
+        if(polish>=3) return true;
         const float h=1e-3f;
         V tx,tz; float Fx,Fz;
-        if(!mneeResidual(p,toSun,yw,x+h,z,n,time,tx,Fx) || !mneeResidual(p,toSun,yw,x,z+h,n,time,tz,Fz)) return false;
+        if(!mneeResidual(toSun,yw,x+h,z,n,time,tx,Fx) || !mneeResidual(toSun,yw,x,z+h,n,time,tz,Fz)) return false;
         const V rx=tx-unit(p-vec(x+h,yw,z)), rz=tz-unit(p-vec(x,yw,z+h));
         const float a=(rx.x-r.x)/h, b=(rz.x-r.x)/h, c=(rx.z-r.z)/h, e=(rz.z-r.z)/h, det=a*e-b*c;
-        if(fabsf(det)<1e-14f) return false;
+        if(fabsf(det)<1e-14f) return polish>=0;
         float dx=(e*r.x-b*r.z)/det, dz=(-c*r.x+a*r.z)/det;
         const float len=sqrtf(dx*dx+dz*dz);
         if(len>.5f) { dx*=.5f/len; dz*=.5f/len; }
+        if(polish>=0) {
+            if(!(mneeResidual2(p,toSun,yw,x-dx,z-dz,n,time)<r2)) return true;   // no further improvement
+            ++polish;
+        }
         x-=dx; z-=dz;
     }
-    return false;
+    return polish>=0;
 }
 // Landing point on the plane (p, N) of the refracted sun ray through the surface point (x, yw, z).
 SG bool mneeLanding(V p,V N,V toSun,float yw,float x,float z,float n,float time,V& q) {
     V t; float F;
-    if(!mneeResidual(p,toSun,yw,x,z,n,time,t,F)) return false;
+    if(!mneeResidual(toSun,yw,x,z,n,time,t,F)) return false;
     const V X=vec(x,yw,z);
     const float den=dot3(N,t);
     if(fabsf(den)<1e-6f) return false;
     q=X+t*(dot3(N,p-X)/den);
     return true;
 }
+// Landing offset D (landing point minus surface point) for the surface point shifted by (dx, 0, dz) from X, with
+// pX = p - X: relative vectors only, so finite differences of D keep float precision at any world coordinate.
+SG bool mneeOffset(V pX,V N,V toSun,float yw,float x,float z,float dx,float dz,float n,float time,V& D) {
+    V t; float F;
+    if(!mneeResidual(toSun,yw,x+dx,z+dz,n,time,t,F)) return false;
+    const float den=dot3(N,t);
+    if(fabsf(den)<1e-6f) return false;
+    D=t*((dot3(N,pX)-N.x*dx-N.z*dz)/den);
+    return true;
+}
+SG bool waterTop(Hit h,V o,V d) {
+    if(h.t<0.f || kind(materialOf(h))!=3) return false;
+    return fabsf(unpack(h,o,d).ng.y)>.92f;
+}
+// The water plane above the vertex along the flat refraction of the key light's axis (or straight up when that is
+// blocked) and the disc of start points / accepted roots around the flat solution. False: no manifold support.
 template<class T>
-SG SP mneeSun(const T& tracer,V p,const Scatter& vertex,V ng,const Wavelengths& w,const KeyLight& key,unsigned& seed,unsigned waterMedium) {
-    if(!key.sun || key.dir.y<MNEE_MIN_SUN) return sp(0.f);
-    const V toSun=sampleCone(key.dir,key.cosMax,seed);
-    const float n=spectralIndex(3u,w.l[0]), time=params.camera[C_TIME];
-    const Interface flat=solveInterface(-toSun,vec(0.f,1.f,0.f),1.f,n);
-    if(flat.fresnel>=1.f) return sp(0.f);
+SG bool mneePlane(const T& tracer,V p,bool medium,V ng,const KeyLight& key,float n,MneePlane& out) {
+    if(!key.sun || key.dir.y<MNEE_MIN_SUN) return false;
+    const Interface flat=solveInterface(-key.dir,vec(0.f,1.f,0.f),1.f,n);
+    if(flat.fresnel>=1.f) return false;
     const V t0=flat.refracted;
-    // The water surface above p along the flat refraction (back toward the sun).
-    const V up0=vertex.medium?p:offsetPoint(p,ng,-t0);
+    const V up0=medium?p:offsetPoint(p,ng,-t0);
     Hit hs=tracer.closest(up0,-t0,offlineFar());
     float yw=up0.y-t0.y*hs.t;
-    if(hs.t<0.f || kind(materialOf(hs))!=3) {
-        // the flat-water guess is blocked: find the surface straight above (waves may still connect)
-        const V upV=vertex.medium?p:offsetPoint(p,ng,vec(0.f,1.f,0.f));
+    if(!waterTop(hs,up0,-t0)) {
+        const V upV=medium?p:offsetPoint(p,ng,vec(0.f,1.f,0.f));
         hs=tracer.closest(upV,vec(0.f,1.f,0.f),offlineFar());
-        if(hs.t<0.f || kind(materialOf(hs))!=3) return sp(0.f);
+        if(!waterTop(hs,upV,vec(0.f,1.f,0.f))) return false;
         yw=upV.y+hs.t;
     }
-    if(yw<=p.y) return sp(0.f);
+    if(yw<=p.y) return false;
     const float s0=(p.y-yw)/t0.y;
     const V X0=p-t0*s0;
-    const float R0=.3f+.1f*(yw-p.y);
-    float x=X0.x, z=X0.z;
+    out={yw,X0.x,X0.z,.3f+.1f*(yw-p.y)};
+    return true;
+}
+SG bool mneeOwns(const MneePlane& m,V exit) {
+    const float dx=exit.x-m.x0, dz=exit.z-m.z0;
+    return fabsf(exit.y-m.y)<2e-3f*fmaxf(1.f,fabsf(m.y)) && dx*dx+dz*dz<m.r0*m.r0;
+}
+template<class T>
+SG SP mneeSun(const T& tracer,V p,const Scatter& vertex,V ng,const Wavelengths& w,const KeyLight& key,unsigned& seed,
+              unsigned waterMedium,const MneePlane& plane) {
+    const V toSun=sampleKeyCone(key,seed);
+    const float n=spectralIndex(3u,w.l[0]), time=params.camera[C_TIME];
+    const float yw=plane.y, R0=plane.r0;
+    float x=plane.x0, z=plane.z0;
     {
         const float r=R0*sqrtf(random01(seed)), phi=2.f*PI*random01(seed);
         x+=r*cosf(phi); z+=r*sinf(phi);
     }
     if(!mneeSolve(p,toSun,yw,n,time,x,z)) return sp(0.f);
-    // Bernoulli trials: restarts until the same solution is found again (E[k] = 1/p).
-    float k=1.f;
-    // Untruncated geometric trials (a cap K would keep only 1-(1-p)^K of the root's contribution); the bound below
-    // is a runaway guard far beyond any practical root probability.
-    for(int trial=0;trial<65535;++trial) {
+    if((x-plane.x0)*(x-plane.x0)+(z-plane.z0)*(z-plane.z0)>=R0*R0) return sp(0.f);   // outside the support
+    // Bernoulli trials: restarts until the same solution is found again, E[k] = 1/p. k = sum over j >= 0 of
+    // 1[the first j restarts fail]; terms beyond 256 restarts are kept by compensated roulette, so the estimate of
+    // 1/p stays unbiased without a trial cap and its expected cost stays bounded.
+    float k=1.f, weight=1.f;
+    for(int trial=1;;++trial) {
+        if(trial>256) { if(random01(seed)>=.95f) break; weight*=1.f/.95f; }
         const float r=R0*sqrtf(random01(seed)), phi=2.f*PI*random01(seed);
-        float x2=X0.x+r*cosf(phi), z2=X0.z+r*sinf(phi);
-        if(mneeSolve(p,toSun,yw,n,time,x2,z2) && (x2-x)*(x2-x)+(z2-z)*(z2-z)<1e-6f) break;
-        k+=1.f;
+        float x2=plane.x0+r*cosf(phi), z2=plane.z0+r*sinf(phi);
+        if(mneeSolve(p,toSun,yw,n,time,x2,z2) && (x2-x)*(x2-x)+(z2-z)*(z2-z)<MNEE_SAME_ROOT2) break;
+        k+=weight;
     }
     const V X=vec(x,yw,z);
     V wi=X-p; const float dist=sqrtf(dot3(wi,wi));
     if(!(dist>1e-5f)) return sp(0.f);
     wi=wi*(1.f/dist);
-    const BsdfEval e=evalScatter(vertex,wi);
-    if(maximum(e.value)<=0.f) return sp(0.f);
+    const SpecEval e=evalScatterSpectral(vertex,wi,w);
+    if(spMax(e.value)<=0.f) return sp(0.f);
     // p sees the water surface at X (nothing in between)
     const V from=vertex.medium?p:offsetPoint(p,ng,wi);
     const Hit hx=tracer.closest(from,wi,dist*1.01f+1e-3f);
@@ -290,24 +472,65 @@ SG SP mneeSun(const T& tracer,V p,const Scatter& vertex,V ng,const Wavelengths& 
     const SP Tair=shadowSpectral(tracer,X+vec(0.f,2e-3f,0.f),toSun,RAY_INFINITE,Media{0u,0u},w,seed);
     if(spZero(Tair)) return sp(0.f);
     V tX; float F;
-    if(!mneeResidual(p,toSun,yw,x,z,n,time,tX,F)) return sp(0.f);
+    if(!mneeResidual(toSun,yw,x,z,n,time,tX,F)) return sp(0.f);
     // beam compression: receiver plane through p (surface: geometric normal; medium: across the beam)
     const V N=vertex.medium?wi:ng;
-    const float h=1e-3f;
-    V q0,qx,qz;
-    if(!mneeLanding(p,N,toSun,yw,x,z,n,time,q0) || !mneeLanding(p,N,toSun,yw,x+h,z,n,time,qx) ||
-       !mneeLanding(p,N,toSun,yw,x,z+h,n,time,qz)) return sp(0.f);
-    const float area=fabsf(dot3(cross3((qx-q0)*(1.f/h),(qz-q0)*(1.f/h)),N));
+    // Beam compression |dA_receiver / dA_plane| by CENTRAL differences of the landing map (relative offsets): the
+    // one-sided difference's first-order error, divided into 1/area (convex) near the focusing folds of the waves,
+    // made the caustics systematically too bright (+3..4% on a real pool, +15% in its brightest regions).
+    const float h=5e-4f;
+    const V pX=p-vec(x,yw,z);
+    V Dxp,Dxm,Dzp,Dzm;
+    if(!mneeOffset(pX,N,toSun,yw,x,z,h,0.f,n,time,Dxp) || !mneeOffset(pX,N,toSun,yw,x,z,-h,0.f,n,time,Dxm) ||
+       !mneeOffset(pX,N,toSun,yw,x,z,0.f,h,n,time,Dzp) || !mneeOffset(pX,N,toSun,yw,x,z,0.f,-h,n,time,Dzm)) return sp(0.f);
+    const V qx=vec(1.f,0.f,0.f)+(Dxp-Dxm)*(.5f/h), qz=vec(0.f,0.f,1.f)+(Dzp-Dzm)*(.5f/h);
+    const float area=fabsf(dot3(cross3(qx,qz),N));
     if(!(area>1e-8f)) return sp(0.f);
     const MediumSpec water=mediumSpectral(waterMedium,w);      // the actual (biome-tinted) water of this vertex
     const SP Tw=spExp((water.sigmaA+water.sigmaS)*(-dist));
     const float cosN=fmaxf(fabsf(dot3(N,wi)),1e-4f);
-    SP c=unboundedSpectrum(OFF.rgbTable,e.value,w)*unboundedSpectrum(OFF.rgbTable,key.E,w)*Tw*Tair*
-         (toSun.y*(1.f-F)/area/cosN*k);
+    SP c=e.value*unboundedSpectrum(OFF.rgbTable,key.E,w)*Tw*Tair*(toSun.y*(1.f-F)/area/cosN*k);
     // The root depends on the wavelength with water dispersion: only the hero is valid. Applied once: a packet
     // that already collapsed (secondary pdf 0) carries the hero weight through its pdf.
     if(OFF.waterDispersion && !singleWavelength(w)) { for(int i=1;i<NW;++i) c.v[i]=0.f; c.v[0]*=float(NW); }
     return c;
+}
+
+// Free flight through the current medium of one segment (shared by the path tracer and, through the same rules, the
+// bidirectional core): scattering in the medium's span (water, glass, haze sphere) by spectral tracking (absorption
+// analytic), the grey height fog by delta tracking in its region. Invalid candidates (beyond their own region) are
+// discarded before the earliest valid event is chosen: an expired haze candidate must not hide a fog collision.
+struct FreeFlight { float t; bool medium, fog; };
+template<class R> SG FreeFlight freeFlight(const MediumSpec& ms,unsigned medium,V o,V d,bool hit,float tHit,SP& beta,
+                                           const Wavelengths& w,R& rng) {
+    const float rnd0=rng.next(), rnd1=rng.next();
+    float a,b; mediumSpan(medium,o,d,hit?tHit:1e30f,!hit,a,b);
+    float tScatter=1e30f; int c=0;
+    SP pick; float mass=0.f;
+    for(int i=0;i<NW;++i) { pick.v[i]=w.pdf[i]>0.f?fmaxf(beta.v[i],0.f):0.f; mass+=pick.v[i]; }
+    if(mass>0.f) {
+        for(int i=0;i<NW;++i) pick.v[i]/=mass;
+        float acc=0.f; c=NW-1;
+        for(int i=0;i<NW;++i) { acc+=pick.v[i]; if(rnd0<acc) { c=i; break; } }
+        if(ms.sigmaS.v[c]>0.f) tScatter=a-logf(fmaxf(1.f-rnd1,1e-12f))/ms.sigmaS.v[c];
+        if(tScatter>=b) tScatter=1e30f;
+    }
+    const float tFog=medium?1e30f:fogCollision(o,d,hit?tHit:1e30f,rng);
+    const bool inMedium=fminf(tScatter,tFog)<1e30f;
+    const bool fog=inMedium && tFog<tScatter;
+    const float travel=inMedium?fminf(tScatter,tFog):(hit?tHit:1e30f);
+    const float span=fmaxf(0.f,fminf(travel,b)-a);
+    // weight: analytic absorption, and the scattering survival / collision density over its pdf
+    const SP Ta=spExp(ms.sigmaA*(-span)), S=spExp(ms.sigmaS*(-span));
+    float pdf=0.f;
+    if(inMedium && !fog) {
+        for(int i=0;i<NW;++i) pdf+=pick.v[i]*ms.sigmaS.v[i]*S.v[i];
+        beta=beta*ms.sigmaS*Ta*S*(1.f/fmaxf(pdf,1e-30f));
+    } else if(mass>0.f && spMax(ms.sigmaS)>0.f) {
+        for(int i=0;i<NW;++i) pdf+=pick.v[i]*S.v[i];
+        beta=beta*Ta*S*(1.f/fmaxf(pdf,1e-30f));
+    } else beta=beta*Ta;
+    return {travel,inMedium,fog};
 }
 
 // One camera sample: RGB estimate of the radiance arriving along (o, d).
@@ -315,12 +538,30 @@ template<class T>
 SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov* aov) {
     const LightPick lights=lightStrategies();
     const int nl=max(1,OFF.lightSamples);
-    const bool bsdfOnly=OFF.clampRadiance==-1.f, lightOnly=OFF.clampRadiance==-2.f;   // MIS checks
+    const bool bsdfOnly=OFF.clampRadiance==-1.f, lightOnly=OFF.clampRadiance==-2.f || OFF.clampRadiance==-8.f || OFF.clampRadiance==-9.f;   // MIS checks
+    // manifold diagnostics (non-strict only): -3 keeps the BSDF paths mneeSun owns (double count), -4 drops mneeSun
+    const bool keepOwned=OFF.clampRadiance==-3.f, dropMnee=OFF.clampRadiance==-4.f;
     const KeyLight key=keyLight();
     PathState stack[OFFLINE_STACK];
     int top=0, budget=OFF.splitBudget;
-    stack[top++]={o,d,sp(1.f),sampleWavelengths(random01(seed)),media,o,0.f,1.f,-1,0,PATH_CAMERA|PATH_SPECULAR};
+    {
+        PathState first{};
+        first.o=o; first.d=d; first.beta=sp(1.f); first.w=sampleWavelengths(random01(seed)); first.media=media;
+        first.prevPos=o; first.prevPdf=0.f; first.prevCount=1.f; first.prevCell=-1; first.depth=0;
+        first.flags=PATH_CAMERA|PATH_SPECULAR;
+        stack[top++]=first;
+    }
     V rgb=gray(0.f);
+    // Adaptive: this path trains the radiance guide with its own estimates of incident radiance (practical path
+    // guiding): every later contribution C reaches vertex i along its sampled direction as L = C / throughput_i, and
+    // the histogram gets L / pdf (an estimate of the bin's integral of L). Single paths only (no branching).
+    struct TrailEntry { V p, d; float beta, pdf, sum; };
+    TrailEntry trail[8]; int trailN=0; float trailLum=0.f;
+    const bool train=OFF.guideTrain && OFF.guide && OFF.bsdfSplits<=1 && OFF.splitDepth<=0;
+    auto distribute=[&]() {
+        const float now=luminance(rgb), dl=now-trailLum; trailLum=now;
+        if(dl!=0.f) for(int i=0;i<trailN;++i) trail[i].sum+=dl/trail[i].beta;
+    };
     while(top>0) {
         PathState s=stack[--top];
         for(int events=0;;++events) {
@@ -328,66 +569,32 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
             if(events>=4096) { if(random01(seed)>=.95f) break; s.beta=s.beta*(1.f/.95f); }
             Hit h=tracer.closest(s.o,s.d,offlineFar());
             const bool hit=h.t>=0.f;
-            // ---- free flight through the current medium: scattering only is sampled (spectral tracking,
-            // the wavelength picked in proportion to the throughput); absorption is applied analytically.
             const MediumSpec ms=mediumSpectral(s.media.current,s.w);
-            const float tmax=hit?h.t:openDepth(s.media.current);
-            float tScatter=1e30f; int c=0;
-            SP pick; float mass=0.f;
-            for(int i=0;i<NW;++i) { pick.v[i]=s.w.pdf[i]>0.f?fmaxf(s.beta.v[i],0.f):0.f; mass+=pick.v[i]; }
-            if(mass>0.f) {
-                for(int i=0;i<NW;++i) pick.v[i]/=mass;
-                const float u=random01(seed);
-                float acc=0.f; c=NW-1;
-                for(int i=0;i<NW;++i) { acc+=pick.v[i]; if(u<acc) { c=i; break; } }
-                if(ms.sigmaS.v[c]>0.f) tScatter=-logf(1.f-random01(seed))/ms.sigmaS.v[c];
-            }
-            // grey height fog in air: delta tracking with the base density as majorant
-            float tFog=1e30f;
-            if(!s.media.current) {
-                const float reach=fogReach(s.o,s.d,hit?h.t:1e4f);
-                float t=0.f;
-                for(int i=0;i<4096 && reach>0.f;++i) {
-                    t-=logf(1.f-random01(seed))/OFF.fogDensity;
-                    if(t>=reach) break;
-                    if(random01(seed)*OFF.fogDensity<fogAt(s.o+s.d*t)) { tFog=t; break; }
-                }
-            }
-            // Escaping rays: haze/water exist over openDepth, the height fog up to its top (as in shadow rays).
-            const float tmaxFog=hit?h.t:1e4f;
-            const float tc=fminf(tScatter,tFog);
-            const bool inMedium=tFog<tScatter?tFog<tmaxFog:tScatter<tmax;
-            const float travel=inMedium?tc:tmax, hz=fminf(travel,tmax);
-            {
-                // weight: analytic absorption, and the scattering survival / collision density over its pdf
-                SP Ta=spExp(ms.sigmaA*(-hz)), S=spExp(ms.sigmaS*(-hz));
-                float pdf=0.f;
-                if(tScatter<tFog && inMedium) {
-                    for(int i=0;i<NW;++i) pdf+=pick.v[i]*ms.sigmaS.v[i]*S.v[i];
-                    s.beta=s.beta*ms.sigmaS*Ta*S*(1.f/fmaxf(pdf,1e-30f));
-                } else if(mass>0.f && spMax(ms.sigmaS)>0.f) {
-                    for(int i=0;i<NW;++i) pdf+=pick.v[i]*S.v[i];
-                    s.beta=s.beta*Ta*S*(1.f/fmaxf(pdf,1e-30f));
-                } else s.beta=s.beta*Ta;
-            }
+            SeedRng sr{seed};
+            const FreeFlight ff=freeFlight(ms,s.media.current,s.o,s.d,hit,h.t,s.beta,s.w,sr);
             Scatter vertex;
             V p;
-            if(inMedium) {
-                p=s.o+s.d*travel;
+            if(ff.medium) {
+                p=s.o+s.d*ff.t;
                 vertex.medium=true; vertex.wo=-s.d;
-                vertex.g=tScatter<tFog?ms.g:OFF.fogAnisotropy;
+                vertex.g=ff.fog?OFF.fogAnisotropy:ms.g;
+                vertex.cell=guideFind(p);
                 s.flags&=~PATH_SPECULAR;
             } else {
                 if(!hit) {
-                    // escape: sky and sun, each weighted against its light-sampling strategy
+                    // escape: sky and sun, each weighted against its light-sampling strategy. From inside a medium
+                    // (water beyond the traced geometry) neither light can be sampled (NEE skips them there), so
+                    // these paths keep weight 1.
                     const bool bent=s.flags&PATH_BENT, first=(s.flags&PATH_CAMERA) && s.depth==0;
+                    const bool sampled=!first && !bent && !s.media.current;
                     V sky=skyRadiance(s.d);
                     float wSky=1.f, wSun=1.f;
-                    if(!first && !bent && lights.env) wSky=misWeight(s.prevCount*s.prevPdf,nl*lights.pEnv*envPdf(s.d));
-                    if(!first && !bent && lights.sun) wSun=misWeight(s.prevCount*s.prevPdf,nl*lights.pSun/key.solid);
+                    if(sampled && lights.env) wSky=misWeight(s.prevCount*s.prevPdf,nl*lights.pEnv*envPdf(s.d));
+                    if(sampled && lights.sun) wSun=misWeight(s.prevCount*s.prevPdf,nl*lights.pSun/key.solid);
                     if(bsdfOnly) wSky=wSun=1.f;
-                    if(lightOnly && !first && !bent) wSky=wSun=0.f;
-                    if((s.flags&PATH_MNEE) && (s.flags&PATH_REFRACT1)) wSun=0.f;          // owned by mneeSun()
+                    if(lightOnly && sampled) wSky=wSun=0.f;
+                    // owned by mneeSun() exactly when it leaves through the manifold plane inside its disc
+                    if((s.flags&PATH_MNEE) && (s.flags&PATH_REFRACT1) && mneeOwns(s.mnee,s.exit) && !keepOwned) wSun=0.f;
                     // Each light is spectralised on its own before the MIS-weighted sum (the RGB->spectrum map is
                     // not linear, so S(a)+S(b) != S(a+b)); light sampling does the same per light.
                     SP Ls=unboundedSpectrum(OFF.rgbTable,(params.flags&SUN_ONLY)&&!first?gray(0.f):sky,s.w)*wSky;
@@ -434,14 +641,15 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                                     s.beta.v[i]*=fi.fresnel/fmaxf(f.fresnel,1e-6f);
                                 }
                             s.d=f.reflected;
+                            s.flags&=~(PATH_MNEE|PATH_REFRACT1);   // a reflection: not a manifold path
                         } else {
                             if(disp) terminateSecondary(s.w);
                             s.d=f.refracted; s.media=b.next;
                             s.beta=s.beta*(f.eta*f.eta);         // radiance across the interface
-                            if((s.flags&PATH_MNEE) && !(s.flags&PATH_REFRACT1) && kind(sf.material)==3 && kind(b.from)==3 && !b.to && fabsf(sf.ng.y)>.92f) s.flags|=PATH_REFRACT1;
-                            else s.flags&=~(PATH_MNEE|PATH_REFRACT1);
+                            if((s.flags&PATH_MNEE) && !(s.flags&PATH_REFRACT1) && kind(sf.material)==3 && kind(b.from)==3 && !b.to && fabsf(sf.ng.y)>.92f) {
+                                s.flags|=PATH_REFRACT1; s.exit=sf.point;
+                            } else s.flags&=~(PATH_MNEE|PATH_REFRACT1);
                         }
-                        if(dot3(s.d,f.reflected)>.9999f) s.flags&=~(PATH_MNEE|PATH_REFRACT1);   // reflection
                         s.flags|=PATH_BENT;
                     }
                     s.o=offsetPoint(sf.point,sf.ng,s.d);
@@ -449,7 +657,7 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                     continue;
                 }
                 p=sf.point;
-                vertex.medium=false; vertex.wo=-s.d; vertex.bsdf=makeBsdf(sf,vertex.wo);
+                vertex.medium=false; vertex.wo=-s.d; vertex.bsdf=makeBsdf(sf,vertex.wo); vertex.cell=guideFind(p);
                 if(aov && (s.flags&PATH_SPECULAR) && !aov->valid) {
                     const Bsdf& m=vertex.bsdf;
                     aov->albedo=m.diffuse+specularAlbedo(m.f0,sqrtf(m.alpha),fabsf(dot3(m.ns,vertex.wo)));
@@ -457,25 +665,32 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                 }
                 if(vertex.bsdf.alpha>.0025f) s.flags&=~PATH_SPECULAR;
             }
-            // ---- light sampling (nl samples, one strategy each)
+            if(OFF.guideTrain && OFF.ptTrainLight) guideRecord(p,vertex.wo,guideWeight(s.beta),s.depth>0 || (s.flags&PATH_BENT)?GUIDE_IMPORTON:GUIDE_IMPORTANCE);   // importons (see bdpt.cuh)
+            // ---- manifold support of this vertex (deterministic: shared by its light samples and continuations)
             const V ng=vertex.medium?gray(0.f):vertex.bsdf.ng;
+            MneePlane plane{0.f,0.f,0.f,0.f};
+            const bool manifold=OFF.manifold && !bsdfOnly && kind(s.media.current)==3 &&
+                                mneePlane(tracer,p,vertex.medium,ng,key,spectralIndex(3u,s.w.l[0]),plane);
+            // ---- light sampling (nl samples, one strategy each)
             const int cell=lightCellOf(p);
             const float splitHere=(s.depth<OFF.splitDepth)?float(max(1,OFF.bsdfSplits)):1.f;
             for(int k=0;k<(bsdfOnly?0:nl);++k) {
                 const float u=random01(seed);
+                if(!OFF.strict && OFF.clampRadiance==-8.f && !(lights.sun && u<lights.pSun)) continue;   // diagnostics: sun only
+                if(!OFF.strict && OFF.clampRadiance==-9.f && (lights.sun && u<lights.pSun)) continue;    // diagnostics: no sun
                 V wi, Le; float pdfLight=0.f, limit=RAY_INFINITE;
                 V origin=p, shadowDir=gray(0.f);
                 if(lights.sun && u<lights.pSun) {
                     if(s.media.current) {
                         // Straight from a medium the sun is unreachable; under water, manifold sampling finds the
                         // refracted connection (these paths are then not counted by BSDF sampling, see PATH_MNEE).
-                        if(OFF.manifold && kind(s.media.current)==3) {
-                            const SP c=mneeSun(tracer,p,vertex,ng,s.w,key,seed,s.media.current);
+                        if(manifold && !dropMnee) {
+                            const SP c=mneeSun(tracer,p,vertex,ng,s.w,key,seed,s.media.current,plane);
                             if(!spZero(c)) rgb=rgb+spectrumToRgb(s.beta*c*(1.f/(nl*lights.pSun)),s.w);
                         }
                         continue;
                     }
-                    wi=sampleCone(key.dir,key.cosMax,seed); Le=key.E*(1.f/key.solid); pdfLight=lights.pSun/key.solid;
+                    wi=sampleKeyCone(key,seed); Le=keyRadianceSampled(key,wi); pdfLight=lights.pSun/key.solid;
                 } else if(lights.env && u<lights.pSun+lights.pEnv) {
                     float pdf;
                     if(!sampleEnv(seed,wi,Le,pdf)) continue;
@@ -516,14 +731,13 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                 } else continue;
                 if(!(pdfLight>0.f) || maximum(Le)<=0.f) continue;
                 if(!vertex.medium && limit>=RAY_INFINITE) origin=offsetPoint(p,ng,wi);
-                const BsdfEval e=evalScatter(vertex,wi);
-                if(maximum(e.value)<=0.f) continue;
-                const float w=lightOnly?1.f:misWeight(nl*pdfLight,splitHere*e.pdf);
+                const SpecEval e=evalScatterSpectral(vertex,wi,s.w);
+                if(spMax(e.value)<=0.f) continue;
+                const float w=lightOnly?1.f:misWeight(nl*pdfLight,splitHere*guideMix(e.pdf,vertex,wi,true));
                 const SP Tr=shadowSpectral(tracer,origin,limit<RAY_INFINITE?shadowDir:wi,limit,s.media,s.w,seed);
                 if(spZero(Tr)) continue;
-                const SP f=vertex.medium?sp(e.value.x):unboundedSpectrum(OFF.rgbTable,e.value,s.w);
                 const SP L=unboundedSpectrum(OFF.rgbTable,Le,s.w);
-                rgb=rgb+spectrumToRgb(s.beta*f*L*Tr*(w/(nl*pdfLight)),s.w);
+                rgb=rgb+spectrumToRgb(s.beta*e.value*L*Tr*(w/(nl*pdfLight)),s.w);
             }
             // ---- continuation: splitting x roulette, realised by stochastic rounding (unbiased)
             ++s.depth;
@@ -533,34 +747,50 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
             q=fminf(q,float(1+min(budget,OFFLINE_STACK-top)));
             int n=int(q); if(random01(seed)<q-n) ++n;
             if(n<=0 || !(q>0.f)) break;
+            if(train) distribute();             // light found at this vertex belongs to the earlier vertices' directions
             const PathState base=s;
             bool continued=false;
             for(int b=0;b<n;++b) {
                 PathState next=base;
                 V wi; float pdf;
                 SP fspec;
+                // Adaptive: defensive mixture with the radiance guide (guide.cuh); a = 1 without guiding
+                const float a=guideMixture(vertex,true);
+                const bool guided=a<1.f && random01(seed)>=a;
                 if(vertex.medium) {
-                    wi=sampleHenyeyGreenstein(base.d,vertex.g,seed);
-                    pdf=henyeyGreenstein(dot3(base.d,wi),vertex.g);
-                    fspec=sp(1.f);
+                    if(guided) { SeedRng gr{seed}; guideSample(vertex,true,gr,wi); }
+                    else wi=sampleHenyeyGreenstein(base.d,vertex.g,seed);
+                    const float ph=henyeyGreenstein(dot3(base.d,wi),vertex.g);
+                    pdf=guideMix(ph,vertex,wi,true);
+                    if(!(pdf>0.f)) continue;
+                    fspec=sp(ph/pdf);
                 } else {
-                    if(!sampleBsdf(vertex.bsdf,vertex.wo,seed,wi)) continue;
-                    const BsdfEval e=evalBsdf(vertex.bsdf,vertex.wo,wi);
-                    if(!(e.pdf>0.f) || maximum(e.value)<=0.f) continue;
-                    pdf=e.pdf;
-                    fspec=unboundedSpectrum(OFF.rgbTable,e.value,base.w)*(1.f/e.pdf);
+                    if(guided) { SeedRng gr{seed}; guideSample(vertex,true,gr,wi); }
+                    else if(!sampleBsdf(vertex.bsdf,vertex.wo,seed,wi)) continue;
+                    const SpecEval e=evalScatterSpectral(vertex,wi,base.w);
+                    pdf=guideMix(e.pdf,vertex,wi,true);
+                    if(!(pdf>0.f) || spMax(e.value)<=0.f) continue;
+                    fspec=e.value*(1.f/pdf);
                 }
                 next.beta=base.beta*fspec*(1.f/q);
                 next.d=wi; next.o=vertex.medium?p:offsetPoint(p,ng,wi);
                 next.prevPos=p; next.prevPdf=pdf; next.prevCount=splitHere; next.prevCell=cell;
                 next.flags&=~(PATH_BENT|PATH_MNEE|PATH_REFRACT1);
-                // ownership only where mneeSun can produce the path: the sun (not the moon), above its low limit
-                if(OFF.manifold && kind(base.media.current)==3 && key.sun && key.dir.y>=MNEE_MIN_SUN) next.flags|=PATH_MNEE;
+                // ownership only where mneeSun can produce the path (see mneePlane / mneeOwns)
+                if(manifold) { next.flags|=PATH_MNEE; next.mnee=plane; }
+                if(!continued && train && trailN<8) {
+                    const float bw=guideWeight(next.beta);
+                    if(bw>1e-8f) trail[trailN++]={p,wi,bw,pdf,0.f};
+                }
                 if(!continued) { s=next; continued=true; }
                 else if(top<OFFLINE_STACK && budget>0) { stack[top++]=next; --budget; }
             }
             if(!continued) break;
         }
+    }
+    if(train) {
+        distribute();
+        for(int i=0;i<trailN;++i) if(trail[i].sum>0.f && trail[i].pdf>0.f) guideRecord(trail[i].p,trail[i].d,trail[i].sum/trail[i].pdf,GUIDE_RADIANCE);
     }
     return rgb;
 }

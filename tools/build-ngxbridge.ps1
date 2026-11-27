@@ -2,7 +2,7 @@
 # together with NVIDIA's nvngx_dlssd.dll, into the mod's native resources.
 param(
     [string]$Msvc = "$PSScriptRoot\..\..\..\work\msvc",
-    [string]$Dlss = "$PSScriptRoot\..\..\..\work\sdk\dlss",
+    [string]$Dlss = "$PSScriptRoot\..\..\..\work\sdk\dlss-310.9.16",   # DLSS 4.5 RR (preset F); the 310.5.3 SDK stays in work\sdk\dlss
     [string]$CudaRoot = "$PSScriptRoot\..\..\..\work\sdk\cuda"
 )
 $ErrorActionPreference = 'Stop'

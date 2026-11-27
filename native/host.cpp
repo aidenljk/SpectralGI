@@ -41,6 +41,9 @@ struct CpuScene {
     std::vector<float> rgbTable, emitterCdf; std::vector<unsigned> emitterHash; unsigned hashMask=0;
     float camera[32]{}; int width=0, height=0, flags=0;
     OfflineParams settings{};
+    std::vector<F4> hdri; int hdriW=0, hdriH=0;     // (layout must match offline.cpp)
+    int atlasUvRows=0;
+    float wavePhase[WAVE_PHASES]{};
 };
 void cpuStart(CpuScene&& scene,int threads,const std::string& dir);
 void cpuStop();
@@ -51,6 +54,10 @@ size_t vertexBytes(); size_t visibleBytes(); size_t splatListBytes();
 }
 namespace {
 using Key = std::array<int, 3>;
+// Section keys with y >= 4096 hold the offline snapshot's entities (key y + 8192): the same place as the terrain
+// section, a key of its own (the snapshot's terrain stays untouched when entities move).
+constexpr int ENTITY_KEY_Y = 8192;
+inline int keyY(const Key& k) { return k[1] >= ENTITY_KEY_Y/2 ? k[1]-ENTITY_KEY_Y : k[1]; }
 constexpr unsigned photonCapacity = 1u << 20;
 constexpr std::size_t maxEmitters = 192;
 enum Program { Photons, Camera, Resolve, Display, EnvBake, EnvRows, EnvMarginal, Exposure, LightGrid, Walk, Finish, Miss, Hit, ProgramCount };
@@ -222,6 +229,7 @@ struct LocalEmitter {
     Key key{};                       // Section; surface.corner is local to it until the table is built.
     float minU{}, minV{}, maxU{}, maxV{};
     unsigned material{}, quad{};     // quad = index within its section
+    unsigned outside{0xffffffffu};   // medium outside the face (0 air, water material word), 0xffffffff unknown
 };
 struct Section {
     Buffer quads, gas;
@@ -387,6 +395,13 @@ public:
     void reset();
     double render(GLuint pbo, int w, int h, const CameraBlock& camera, int flags, int bounces, int photonGrid);
     void setHdri(int w, int h, const float* rgb);
+    // The normalised HDRI as the device uses it (snapshots carry it, so offline renders see the same sky).
+    void setHdriNormalized(int w, int h, const F4* image);
+    const std::vector<F4>& hdriImage(int& w, int& h) const { w=hdriWidth; h=hdriHeight; return hdriHost; }
+    // Atlas rows per unit v: the block atlas height when entity textures are appended below it (0 = whole atlas).
+    void setAtlasRows(int rows) { atlasUvRows=std::max(0,rows); lightsDirty=true; }
+    // Medium around a point of the offline scene (keyframed cinema cameras; see mediumAt in offline.cuh).
+    unsigned mediumAt(float x, float y, float z);
     void setPbr(int w, int h, const unsigned char* spec, const unsigned char* normal);
     float exposure() { collectReadbacks(); return exposureCache[0]; }
     // DLSS keeps its own history (the classic resolve does not run): -1 = not applicable.
@@ -413,6 +428,9 @@ public:
     void readOverflow(unsigned* out);
     void aovPass(bool setup);
     int offlinePasses() const { return int(offline.pass); }
+    int offlineIteration() const { return bidirIterations; }
+    void resumeOffline(const float* sum,const float* sumSq,const float* albedo,const float* normal,int pass,int iteration);
+    std::string adaptiveSummary() const;
     void readOffline(float* sum,float* sumSq,float* albedo,float* normal,float* motion);
     offline::CpuScene exportCpuScene();
     // Cinema: OptiX temporal denoiser on float RGB frames (flow from the motion AOV, previous denoised frame).
@@ -460,6 +478,10 @@ private:
     bool envBaked{}, sceneChanged{};
     int recentChange{};
     int hdriWidth{}, hdriHeight{}, pbrWidth{}, pbrHeight{};
+    std::vector<F4> hdriHost;        // host copy of the normalised HDRI (snapshots, CPU workers)
+    int atlasUvRows{};
+    unsigned startDemand{};          // walk starts the previous frame asked for (read back with the exposure)
+    Buffer bNow, bInst, bInst2, bProbe;
     // Asynchronous GPU->CPU copies: a slot is read only after its event completed, and never
     // overwritten while its copy may still be in flight.
     struct Readback { float* host{}; CUevent done{}; uint64_t frame{}; bool pending{}; };
@@ -492,19 +514,38 @@ private:
     double originX{}, originZ{};     // Floating origin (blocks): device coordinates are world - origin.
     OptixPipeline offlinePipeline{};
     // Offline module (offline.ptx): path tracing and the GPU bidirectional integrators.
-    static constexpr int OfflinePrograms=12;
+    static constexpr int OfflinePrograms=17;
     enum OfflineProgram { OPath, OBdpt, OAccumulate, OVcmLight, OVcmCamera, OSppmCamera, OSppmGrid, OSppmPhoton, OSppmUpdate,
-                          OMltBootstrap, OMltChain, OMltPublish };
+                          OMltBootstrap, OMltChain, OMltPublish, OMediumAt, OGuideBuild, OTilePT, OTileBidir, OTileStats };
+    // Adaptive integrator (mode 7): guide tables, sun-disc histogram, candidate statistics and the schedule state.
+    Buffer gKeys, gAccC, gAccL, gAccP, gProbC, gProbL, gAlphaC, gAlphaL, gImp, gDiscAcc, gDiscProb, gCand,
+           gTileMode, gTileK, gTileList, gTileStats;
+    // Tile-local Adaptive state (offline mode 7): per 16x16 tile the decided mode (0 PT, 1 bidirectional) and the
+    // path-tracing samples per pixel; costs per sample from timed launches.
+    struct AdaptiveState {
+        bool ready=false;
+        int start=0;                 // global iteration this run (or resumed run) started at: the schedule is relative
+        int tilesX=0, tilesY=0, imageIterations=0, nextBuild=1, vcmIterations=0, decisions=0, forced=-1, parity=0;
+        double cPT=0, cBD=0;         // ms per path-traced sample, per bidirectional pixel (light pass included), EMA
+        std::vector<unsigned char> mode, k, lastMode, lastK;
+        std::string log;
+    } adaptive;
+    void adaptiveIteration();
+    void adaptiveDecide();
+    void launchOffline3(OfflineProgram program,unsigned w,unsigned h,unsigned d);    void vcmPass(float radius,int lightPaths,bool camera=true);
     OptixModule offlineModule{};
     OptixProgramGroup offlineGroups[OfflinePrograms+2]{};
     OptixShaderBindingTable offlineTables[OfflinePrograms]{};
     Buffer offlineRecord, offlineBlock, rgbTable, emitterCdf, emitterHash, oSum, oSumSq, oAlbedo, oNormal, oMotion;
     Buffer bScratch, bOverflow, bImage, bVertices, bCount, bPathHead, bPathNext, bGridHead, bGridNext, bVisible, bDirect, bTau, bPhi, bStats, bRmax,
            bMltF, bMltX, bMltMod, bMltBackup, bMltBackupMod, bMltCur, bMltFc, bMltIter, bMltLast, bMltRng, bMltSeed;
-    int bidirIterations{}; bool mltReady{}; double mltTotal{}, mltBootSum{}; int mltBootCount{};
+    int bidirIterations{}; bool mltReady{}; double mltTotal{}, mltBootSum{}, mltBootSq{}; int mltBootCount{};
     Buffer bMltLarge;
     void launchOffline(OfflineProgram program,unsigned w,unsigned h);
     void bidirIteration();
+    // Launch block shared by every offline program (and the env / light-grid bakes of prepareOffline).
+    Params offlineLaunch(int w,int h,const CameraBlock& camera) const;
+    void fillShared(Params& p) const;
     OfflineParams offline{};
     int offlineW{}, offlineH{};
     CameraBlock offlineCamera{};
@@ -734,7 +775,7 @@ static void gatherEmitter(Section& section, const Key& key, const Quad& q, unsig
     auto& e = entry.surface;
     // Block faces are rectangles: corner v0 with edges toward v1 and v3 keeps the
     // winding (front normal) of the vanilla quad.
-    const double ox=key[0]*16.0, oy=key[1]*16.0, oz=key[2]*16.0;
+    const double ox=key[0]*16.0, oy=keyY(key)*16.0, oz=key[2]*16.0;
     // Sampled as the two traced triangles (fluids such as lava are not parallelograms).
     const float first=0.5f*std::sqrt(a.x*a.x+a.y*a.y+a.z*a.z), second=0.5f*std::sqrt(b.x*b.x+b.y*b.y+b.z*b.z);
     if (first+second < 1e-7f) return;
@@ -751,6 +792,14 @@ static void gatherEmitter(Section& section, const Key& key, const Quad& q, unsig
     e.info={scaleBits ? scaleBits*0.25f : 5.0f, ((q.material>>16)&1u) ? 1.0f : 0.0f, tintBits, 0};
     entry.material = q.material;
     entry.quad = index;
+    // Medium outside the face, written by the mod into the four vertex alpha bytes (EmitterMedia.java): all 0 = air,
+    // kind 3 + the three colour bytes of the water's material word = that water; anything else (vanilla 255) unknown.
+    {
+        const unsigned a0=q.v[0].rgba>>24, a1=q.v[1].rgba>>24, a2=q.v[2].rgba>>24, a3=q.v[3].rgba>>24;
+        if (a0==0 && a1==0 && a2==0 && a3==0) entry.outside=0u;
+        else if (a0==3) entry.outside=3u|(a1<<8)|(a2<<16)|(a3<<24);
+        else entry.outside=0xffffffffu;
+    }
     entry.cx=ox; entry.cy=oy; entry.cz=oz;
     entry.minU=entry.maxU=q.v[0].u;
     entry.minV=entry.maxV=q.v[0].v;
@@ -817,7 +866,8 @@ void Renderer::setSection(Key key, const Quad* data, unsigned count) {
         float squared = 0;
         for (int axis=0; axis<3; ++axis) {
             const double eye = previous[axis] + (axis==0 ? originX : axis==2 ? originZ : 0.0);
-        const float d = float(std::max(0.0, std::abs(key[axis]*16.0 + 8.0 - eye) - 8.0));
+            const double k = axis==1 ? keyY(key) : key[axis];
+            const float d = float(std::max(0.0, std::abs(k*16.0 + 8.0 - eye) - 8.0));
             squared += d*d;
         }
         if (squared <= 48.0f*48.0f) recentChange = 8;
@@ -862,11 +912,12 @@ void Renderer::rebuildScene() {
         OptixInstance i{};
         i.transform[0]=1; i.transform[5]=1; i.transform[10]=1;
         i.transform[3]=float(key[0]*16.0-originX);
-        i.transform[7]=key[1]*16.0f;
+        i.transform[7]=keyY(key)*16.0f;
         i.transform[11]=float(key[2]*16.0-originZ);
         i.instanceId = static_cast<unsigned>(pointers.size());
         section.instance = i.instanceId;
-        i.visibilityMask=255;
+        // entity sections: secondary rays only (scene.cuh VIS_SECONDARY; offline rays use mask 255)
+        i.visibilityMask=keyY(key)!=key[1] ? 2u : 255u;
         i.traversableHandle=section.handle;
         inst.push_back(i);
         pointers.push_back(section.quads.get());
@@ -891,11 +942,12 @@ F4 Renderer::emitterRadiance(const LocalEmitter& e) const {
     const bool masked=(m>>16)&1u;
     float r=0,g=0,b=0;
     constexpr int n=6;
+    const int rows=atlasUvRows>0 ? atlasUvRows : atlasHeight;   // the same texel lookup as atlasIndex()
     for (int j=0;j<n;++j) for (int i=0;i<n;++i) {
         float u=e.minU+(i+0.5f)/n*(e.maxU-e.minU);
         float v=e.minV+(j+0.5f)/n*(e.maxV-e.minV);
         int x=std::clamp(int(u*atlasWidth),0,atlasWidth-1);
-        int y=std::clamp(int(v*atlasHeight),0,atlasHeight-1);
+        int y=std::clamp(int(v*rows),0,atlasHeight-1);
         const auto* p=cpuAtlas.data()+4*(size_t(y)*atlasWidth+x);
         float sr=p[0]/255.0f, sg=p[1]/255.0f, sb=p[2]/255.0f;
         float w=p[3] >= 96 ? 1.0f : 0.0f;
@@ -919,7 +971,7 @@ void Renderer::selectLights(const CameraBlock& camera) {
         bool nearby = true;
         for (int a=0;a<3 && !allEmitters;++a) {
             const double eye=camera[a]+(a==0 ? originX : a==2 ? originZ : 0.0);   // world coordinates
-            nearby &= std::abs(key[a]*16.0+8.0-eye) < 64.0;
+            nearby &= std::abs((a==1 ? keyY(key) : key[a])*16.0+8.0-eye) < 64.0;
         }
         if (!nearby) continue;
         for (const auto& l : section.lights) {
@@ -939,26 +991,39 @@ void Renderer::selectLights(const CameraBlock& camera) {
     for (const auto& c : found) {
         auto e=c.light->surface;
         e.corner.x=float(c.light->key[0]*16.0-originX+e.corner.x);
-        e.corner.y=float(c.light->key[1]*16.0+e.corner.y);
+        e.corner.y=float(keyY(c.light->key)*16.0+e.corner.y);
         e.corner.z=float(c.light->key[2]*16.0-originZ+e.corner.z);
         const F4 r=emitterRadiance(*c.light);
         e.info.w=(.2126f*r.x+.7152f*r.y+.0722f*r.z)*e.corner.w;
-        float instance, quad;
+        float instance, quad, outside;
         std::memcpy(&instance, &c.instance, sizeof(float));
         std::memcpy(&quad, &c.light->quad, sizeof(float));
-        e.ident={instance, quad, 0, 0};
+        std::memcpy(&outside, &c.light->outside, sizeof(float));       // medium a light path starts in (bdpt.cuh)
+        e.ident={instance, quad, outside, 0};
         list.push_back(e);
     }
     for (int a=0;a<3;++a) lightOrigin[a]=int(std::floor(camera[a]/LIGHT_CELL))-LIGHT_GRID/2;
     lightGridDirty=true;
     upload(emitterTable,list.data(),list.size()*sizeof(Emitter));
     if (allEmitters) {
-        // Global light distribution: every face with p > 0 (power CDF), and (instance, quad) -> index.
+        // Global light distribution: 95% by power + 5% uniform, so a dim face keeps a probability float can hold,
+        // and (instance, quad) -> index. The float CDF is made strictly increasing (at least one ulp per face):
+        // a face whose share rounds away would have probability 0 while light paths still need to start on it.
         std::vector<float> cdf(list.size());
         double total=0;
-        for (size_t i=0;i<list.size();++i) { total+=std::max(1e-9f,list[i].info.w); cdf[i]=float(total); }
-        for (float& c : cdf) c=float(c/std::max(total,1e-30));
-        if (!cdf.empty()) { cdf.back()=1.f; upload(emitterCdf,cdf.data(),cdf.size()*sizeof(float)); }
+        for (const Emitter& e : list) total+=std::max(0.f,e.info.w);
+        const double n=double(list.size());
+        double acc=0;
+        for (size_t i=0;i<list.size();++i) {
+            acc+=(total>0 ? .95*std::max(0.f,list[i].info.w)/total+.05/n : 1.0/n);
+            cdf[i]=float(acc);
+            if (i>0 && !(cdf[i]>cdf[i-1])) cdf[i]=std::nextafter(cdf[i-1],2.f);
+        }
+        if (!cdf.empty()) {
+            cdf.back()=1.f;
+            for (size_t i=cdf.size()-1;i-->0;) if (!(cdf[i]<cdf[i+1])) cdf[i]=std::nextafter(cdf[i+1],-1.f);
+            upload(emitterCdf,cdf.data(),cdf.size()*sizeof(float));
+        }
         unsigned size=1; while (size<2*list.size()+2) size<<=1;
         // slots of (instance + 1, quad, index + 1): the full instance and quad ids (a packed key aliased after 4096 instances)
         std::vector<unsigned> table(3*size,0u);
@@ -1109,8 +1174,13 @@ void Renderer::setHdri(int w,int h,const float* rgb) {
         const float l=lum(c);
         if (l>limit) { const float k=limit/l; c.x*=k; c.y*=k; c.z*=k; }
     }
-    upload(hdri,image.data(),image.size()*sizeof(F4));
-    hdriWidth=ow; hdriHeight=oh;
+    setHdriNormalized(ow,oh,image.data());
+}
+void Renderer::setHdriNormalized(int w,int h,const F4* image) {
+    if (w<=0 || h<=0 || !image) { hdriHost.clear(); hdriWidth=hdriHeight=0; hdri.clear(); envBaked=false; historyValid=false; return; }
+    hdriHost.assign(image,image+size_t(w)*h);
+    upload(hdri,hdriHost.data(),hdriHost.size()*sizeof(F4));
+    hdriWidth=w; hdriHeight=h;
     envBaked=false;
     historyValid=false;
 }
@@ -1249,7 +1319,12 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
     const bool depthPlane=!pbo || mapping.capacity>=2*outputBytes;
     lastStandalone=false;
     if (scene) {
-        if (flags!=lastFlags || bounces!=lastBounces || grid!=lastGrid || useDlss!=lastDlss) historyValid=false;
+        // Path depth and the radiance cache (128) only change how much light arrives, not where things are: the history
+        // (and DLSS's) carries over and adapts (dispersion changes colours across edges: it still resets). Resetting it on every such change made the
+        // Adaptive picture preset (which tunes the depth every few seconds) flicker and smear, worst at 3x upscaling.
+        // The reference mode (32) accumulates one exact estimate: any change of settings starts it again.
+        const bool exact=((flags|lastFlags)&32)!=0;
+        if ((exact?(flags!=lastFlags || bounces!=lastBounces):((flags^lastFlags)&~128)!=0) || grid!=lastGrid || useDlss!=lastDlss) historyValid=false;
         lastDlss=useDlss;
         if (std::abs(camera[17]-previous[17])>0.15f || camera[19]!=previous[19]) historyValid=false;
         const unsigned next=unsigned(rendered&1), prev=1-next;
@@ -1257,13 +1332,14 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         p.scene=scene;
         p.sections=sectionTable.as<const Quad* const>();
         p.atlas=atlas.as<unsigned char>();
-        p.atlasWidth=atlasWidth; p.atlasHeight=atlasHeight;
+        p.atlasWidth=atlasWidth; p.atlasHeight=atlasHeight; p.atlasUvHeight=atlasUvRows;
         p.emitters=emitterTable.as<Emitter>(); p.emitterCount=emitterCount;
         p.lightCells=lightCells.as<LightSlot>();
         std::copy(lightOrigin,lightOrigin+3,p.lightOrigin);
         if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) {
             p.specAtlas=specAtlas.as<unsigned>(); p.normalAtlas=normalAtlas.as<unsigned>();
         }
+        wavePhases(originX,originZ,camera[18],p.wavePhase);   // waves: world position (floating origin) + time, in double
         // Static = same camera block, resolution and scene as last frame. Real time ignores the wave
         // phase (animated water keeps its own short history); reference accumulation must restart.
         bool still=historyValid && !sceneChanged && prevWidth==w && prevHeight==h;
@@ -1337,8 +1413,11 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         p.output=reinterpret_cast<unsigned*>(out);
         compositeDepth.reserve(gpu,size_t(w)*h*sizeof(float));
         p.compositeDepth=compositeDepth.as<float>();
-        // Up to 2.5 starts per pixel on average (glass/water pixels split into several).
-        const unsigned startCapacity=unsigned(size_t(w)*h*5/2);
+        // At least 2.5 starts per pixel (glass/water pixels split into several; a prism pixel can need 4). The previous
+        // frame's demand comes back with the exposure readback: the queue grows to 1.25x of it (up to 6 per pixel),
+        // so only the frame in which the demand first exceeds the capacity loses starts.
+        const size_t pixelsWH=size_t(w)*h;
+        const unsigned startCapacity=unsigned(std::min<size_t>(6*pixelsWH,std::max<size_t>(pixelsWH*5/2,size_t(startDemand)*5/4)));
         startQueue.reserve(gpu,size_t(startCapacity)*sizeof(PathStart));
         startCounter.reserve(gpu,sizeof(unsigned));
         accum.reserve(gpu,size_t(w)*h*sizeof(F4));
@@ -1455,6 +1534,7 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         Readback& slot=exposureSlots[rendered&1];
         if (!slot.pending) {
             CU(cuMemcpyDtoHAsync(slot.host,exposureState.get(),sizeof(float)*3,gpu.stream));
+            CU(cuMemcpyDtoHAsync(slot.host+3,startCounter.get(),sizeof(unsigned),gpu.stream));   // walk-queue demand
             CU(cuEventRecord(slot.done,gpu.stream));
             slot.frame=rendered; slot.pending=true;
         }
@@ -1491,6 +1571,27 @@ void Renderer::readback(void* out,size_t capacity) {
 }
 
 // ---------------------------------------------------------------- offline renderer
+// Scene, atlases, lights, sky, wave phases: what every launch on this instance shares.
+void Renderer::fillShared(Params& p) const {
+    p.scene=scene; p.sections=sectionTable.as<const Quad* const>();
+    p.atlas=atlas.as<unsigned char>(); p.atlasWidth=atlasWidth; p.atlasHeight=atlasHeight; p.atlasUvHeight=atlasUvRows;
+    p.emitters=emitterTable.as<Emitter>(); p.emitterCount=emitterCount;
+    p.lightCells=lightCells.as<LightSlot>();
+    std::copy(lightOrigin,lightOrigin+3,p.lightOrigin);
+    if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) { p.specAtlas=specAtlas.as<unsigned>(); p.normalAtlas=normalAtlas.as<unsigned>(); }
+    p.env=env.as<F4>(); p.envCdf=envCdf.as<float>();
+    if (hdriWidth>0) { p.hdri=hdri.as<F4>(); p.hdriWidth=hdriWidth; p.hdriHeight=hdriHeight; }
+}
+Params Renderer::offlineLaunch(int w,int h,const CameraBlock& camera) const {
+    Params p{};
+    fillShared(p);
+    wavePhases(originX,originZ,camera[18],p.wavePhase);
+    p.width=w; p.height=h; p.flags=1|(offline.strict?32:0); p.bounces=12;
+    std::copy(camera.begin(),camera.end(),p.camera);
+    std::copy(camera.begin(),camera.end(),p.previous);
+    p.offline=offlineBlock.as<OfflineParams>();
+    return p;
+}
 void Renderer::initializeOffline() {
     if (offlinePipeline) return;
     require(!offlinePtxCode.empty(),"offline.ptx has not been loaded");
@@ -1508,7 +1609,8 @@ void Renderer::initializeOffline() {
                "optixModuleCreate (offline)",log);
     const char* names[OfflinePrograms]={"__raygen__offline","__raygen__bdpt","__raygen__accumulate","__raygen__vcmLight",
         "__raygen__vcmCamera","__raygen__sppmCamera","__raygen__sppmGrid","__raygen__sppmPhoton","__raygen__sppmUpdate",
-        "__raygen__mltBootstrap","__raygen__mltChain","__raygen__mltPublish"};
+        "__raygen__mltBootstrap","__raygen__mltChain","__raygen__mltPublish","__raygen__mediumAt","__raygen__guideBuild",
+        "__raygen__tilePT","__raygen__tileBidir","__raygen__tileStats"};
     OptixProgramGroupDesc desc[OfflinePrograms+2]{};
     for (int k=0;k<OfflinePrograms;++k) { desc[k].kind=OPTIX_PROGRAM_GROUP_KIND_RAYGEN; desc[k].raygen.module=offlineModule; desc[k].raygen.entryFunctionName=names[k]; }
     desc[OfflinePrograms].kind=OPTIX_PROGRAM_GROUP_KIND_MISS;
@@ -1555,7 +1657,9 @@ void Renderer::prepareOffline(int w,int h,const OfflineParams& settings,const Ca
         }
         offlineW=w; offlineH=h;
         offline.pass=0;
-        bidirIterations=0; mltReady=false;
+        bidirIterations=0; mltReady=false; adaptive.ready=false;
+        // subsampling counts describe one job (an older bidirectional job must not show up in this one's manifest)
+        bOverflow.reserve(gpu,16); CU(cuMemsetD32Async(bOverflow.get(),0,4,gpu.stream));
     }
     const unsigned mask=offline.hashMask, pass=offline.pass;
     offline=settings;
@@ -1566,18 +1670,9 @@ void Renderer::prepareOffline(int w,int h,const OfflineParams& settings,const Ca
     offline.hashMask=offline.hashMask?offline.hashMask:0;
     std::copy(prev.begin(),prev.end(),offline.prevCamera);
     // Environment table, light grid: the real-time programs on this instance's scene.
-    Params p{};
-    p.scene=scene; p.sections=sectionTable.as<const Quad* const>();
-    p.atlas=atlas.as<unsigned char>(); p.atlasWidth=atlasWidth; p.atlasHeight=atlasHeight;
-    p.emitters=emitterTable.as<Emitter>(); p.emitterCount=emitterCount;
-    p.lightCells=lightCells.as<LightSlot>();
-    std::copy(lightOrigin,lightOrigin+3,p.lightOrigin);
-    if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) { p.specAtlas=specAtlas.as<unsigned>(); p.normalAtlas=normalAtlas.as<unsigned>(); }
-    p.env=env.as<F4>(); p.envCdf=envCdf.as<float>();
-    if (hdriWidth>0) { p.hdri=hdri.as<F4>(); p.hdriWidth=hdriWidth; p.hdriHeight=hdriHeight; }
-    p.width=w; p.height=h; p.flags=1|(settings.strict?32:0); p.bounces=12;
-    std::copy(camera.begin(),camera.end(),p.camera);
-    std::copy(camera.begin(),camera.end(),p.previous);
+    offlineBlock.reserve(gpu,sizeof(OfflineParams));
+    Params p=offlineLaunch(w,h,camera);
+    p.offline=nullptr;
     upload(launchParams,&p,sizeof(p));
     launch(EnvBake,ENV_W,ENV_H); launch(EnvRows,ENV_H,1); launch(EnvMarginal,1,1);
     envBaked=false;                       // the real-time key does not describe this bake
@@ -1586,7 +1681,7 @@ void Renderer::prepareOffline(int w,int h,const OfflineParams& settings,const Ca
     {   // bounding sphere of the scene's sections (infinite lights emit light paths from its disc)
         double lo[3]={1e30,1e30,1e30}, hi[3]={-1e30,-1e30,-1e30};
         for (const auto& [key, section] : sections) for (int a=0;a<3;++a) {
-            const double o=key[a]*16.0-(a==0?originX:a==2?originZ:0.0);
+            const double o=(a==1?keyY(key):key[a])*16.0-(a==0?originX:a==2?originZ:0.0);
             lo[a]=std::min(lo[a],o); hi[a]=std::max(hi[a],o+16.0);
         }
         if (lo[0]>hi[0]) for (int a=0;a<3;++a) { lo[a]=-1; hi[a]=1; }
@@ -1612,25 +1707,14 @@ double Renderer::renderOffline(int samples,int tileX,int tileY,int tileW,int til
         cuEventDestroy(start); cuEventDestroy(end);
         // passes: iterations (BPT/VCM/PPM/SPPM); PSSMLT: mutations per pixel (the CPU chains' unit)
         if (offline.integrator==6) offline.pass=int(mltTotal/std::max(1,offlineW*offlineH));
+        else if (offline.integrator==7) offline.pass=unsigned(adaptive.imageIterations);   // samples in the image
         else ++offline.pass;
         return ms;
     }
     offline.samplesPerLaunch=std::max(1,samples);
     offline.tileX=tileX; offline.tileY=tileY; offline.tileW=tileW; offline.tileH=tileH;
     upload(offlineBlock,&offline,sizeof(offline));
-    Params p{};
-    p.scene=scene; p.sections=sectionTable.as<const Quad* const>();
-    p.atlas=atlas.as<unsigned char>(); p.atlasWidth=atlasWidth; p.atlasHeight=atlasHeight;
-    p.emitters=emitterTable.as<Emitter>(); p.emitterCount=emitterCount;
-    p.lightCells=lightCells.as<LightSlot>();
-    std::copy(lightOrigin,lightOrigin+3,p.lightOrigin);
-    if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) { p.specAtlas=specAtlas.as<unsigned>(); p.normalAtlas=normalAtlas.as<unsigned>(); }
-    p.env=env.as<F4>(); p.envCdf=envCdf.as<float>();
-    if (hdriWidth>0) { p.hdri=hdri.as<F4>(); p.hdriWidth=hdriWidth; p.hdriHeight=hdriHeight; }
-    p.width=offlineW; p.height=offlineH; p.flags=1|(offline.strict?32:0); p.bounces=12;
-    std::copy(offlineCamera.begin(),offlineCamera.end(),p.camera);
-    std::copy(offlineCamera.begin(),offlineCamera.end(),p.previous);
-    p.offline=offlineBlock.as<OfflineParams>();
+    const Params p=offlineLaunch(offlineW,offlineH,offlineCamera);
     upload(launchParams,&p,sizeof(p));
     CUevent start{}, end{};
     CU(cuEventCreate(&start,CU_EVENT_DEFAULT)); CU(cuEventCreate(&end,CU_EVENT_DEFAULT));
@@ -1644,6 +1728,10 @@ double Renderer::renderOffline(int samples,int tileX,int tileY,int tileW,int til
     return ms;
 }
 
+void Renderer::launchOffline3(OfflineProgram program,unsigned w,unsigned h,unsigned d) {
+    upload(offlineBlock,&offline,sizeof(offline));
+    OX(optixLaunch(offlinePipeline,gpu.stream,launchParams.get(),sizeof(Params),&offlineTables[program],w,h,d));
+}
 void Renderer::launchOffline(OfflineProgram program,unsigned w,unsigned h) {
     upload(offlineBlock,&offline,sizeof(offline));
     OX(optixLaunch(offlinePipeline,gpu.stream,launchParams.get(),sizeof(Params),&offlineTables[program],w,h,1));
@@ -1652,26 +1740,16 @@ void Renderer::launchOffline(OfflineProgram program,unsigned w,unsigned h) {
 void Renderer::bidirIteration() {
     const int W=offlineW, H=offlineH, pixels=W*H, mode=offline.integrator;
     const size_t f4=size_t(pixels)*sizeof(F4);
-    Params p{};
-    p.scene=scene; p.sections=sectionTable.as<const Quad* const>();
-    p.atlas=atlas.as<unsigned char>(); p.atlasWidth=atlasWidth; p.atlasHeight=atlasHeight;
-    p.emitters=emitterTable.as<Emitter>(); p.emitterCount=emitterCount;
-    p.lightCells=lightCells.as<LightSlot>();
-    std::copy(lightOrigin,lightOrigin+3,p.lightOrigin);
-    if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) { p.specAtlas=specAtlas.as<unsigned>(); p.normalAtlas=normalAtlas.as<unsigned>(); }
-    p.env=env.as<F4>(); p.envCdf=envCdf.as<float>();
-    if (hdriWidth>0) { p.hdri=hdri.as<F4>(); p.hdriWidth=hdriWidth; p.hdriHeight=hdriHeight; }
-    p.width=W; p.height=H; p.flags=1|(offline.strict?32:0); p.bounces=12;
-    std::copy(offlineCamera.begin(),offlineCamera.end(),p.camera);
-    std::copy(offlineCamera.begin(),offlineCamera.end(),p.previous);
     offlineBlock.reserve(gpu,sizeof(OfflineParams));
-    p.offline=offlineBlock.as<OfflineParams>();
+    const Params p=offlineLaunch(W,H,offlineCamera);
     upload(launchParams,&p,sizeof(p));
     const int it=bidirIterations;
     offline.iteration=it;
     bOverflow.reserve(gpu,16);
     if (it==0) CU(cuMemsetD32Async(bOverflow.get(),0,4,gpu.stream));
     offline.overflow=bOverflow.as<unsigned>();
+    // PSSMLT film area: the image grown by the pixel filter's radius (bidir::Camera::filmArea)
+    offline.filmArea=(W+2.f*(offline.filterRadius>.5f?offline.filterRadius:0.f))*(H+2.f*(offline.filterRadius>.5f?offline.filterRadius:0.f));
     auto tiles=[&](OfflineProgram prog) {
         for (int ty=0;ty<H;ty+=512) for (int tx=0;tx<W;tx+=512) {
             offline.tileX=tx; offline.tileY=ty;
@@ -1692,50 +1770,32 @@ void Renderer::bidirIteration() {
         if (it==0) CU(cuMemsetD8Async(bImage.get(),0,f4,gpu.stream));
         offline.image=bImage.as<F4>();
         offline.bidirMode=mode-2;
+        static Buffer dbg;   // SPECTRALGI_BIDIR_DEBUG: light-sampling statistics of the camera paths (bdpt.cuh directLight)
+        static const bool debug=std::getenv("SPECTRALGI_BIDIR_DEBUG")!=nullptr;
+        if (debug) { if (it==0) { dbg.reserve(gpu,64*4); CU(cuMemsetD32Async(dbg.get(),0,64,gpu.stream)); } offline.techStats=dbg.as<float>(); }
+        if (debug && (it==200 || it==2000)) {
+            float s[12]; CU(cuMemcpyDtoHAsync(s,dbg.get(),48,gpu.stream)); CU(cuStreamSynchronize(gpu.stream));
+            std::fprintf(stderr,"[bidir debug] it %d emitters n %.0f; sun n %.0f lum %.4g mis %.4g pdf %.4g; env n %.0f lum %.4g mis %.4g pdf %.4g\n",it,
+                         s[0],s[4],s[5]/std::max(1.f,s[4]),s[6]/std::max(1.f,s[4]),s[7]/std::max(1.f,s[4]),s[8],s[9]/std::max(1.f,s[8]),s[10]/std::max(1.f,s[8]),s[11]/std::max(1.f,s[8]));
+        }
         if (mode==2) tiles(OBdpt);
         else {
-            const int lightPaths=std::min(pixels,262144);
-            const unsigned capacity=unsigned(lightPaths)*12u;
-            const size_t vb=offline::vertexBytes();
-            bVertices.reserve(gpu,size_t(capacity)*vb); bCount.reserve(gpu,4); bPathHead.reserve(gpu,size_t(lightPaths)*4);
-            bPathNext.reserve(gpu,size_t(capacity)*4); bGridNext.reserve(gpu,size_t(capacity)*4);
-            CU(cuMemsetD32Async(bCount.get(),0,1,gpu.stream));
-            float radius=offline.mergeRadius*std::pow(float(it+1),.5f*(offline.mergeAlpha-1.f));
-            radius=std::max(radius,1e-5f);
-            offline.vertices=bVertices.get()?reinterpret_cast<void*>(bVertices.get()):nullptr;
-            offline.vertexCount=bCount.as<unsigned>(); offline.vertexCapacity=capacity;
-            offline.pathHead=bPathHead.as<unsigned>(); offline.pathNext=bPathNext.as<unsigned>(); offline.gridNext=bGridNext.as<unsigned>();
-            offline.lightPaths=lightPaths; offline.radius=radius; offline.gridCell=2.f*radius;
-            for (int a=0;a<3;++a) offline.gridLo[a]=offline.sceneCenter[a]-offline.sceneRadius;
-            grid(capacity);
-            chunks(OVcmLight,lightPaths);
-            // The vertex buffer must hold every light vertex of the iteration: on overflow grow it and redo the
-            // light pass (its splats are discarded with the image), so no strategy silently loses vertices.
-            for (int retry=0; retry<4; ++retry) {
-                unsigned used=0; CU(cuMemcpyDtoHAsync(&used,bCount.get(),4,gpu.stream)); CU(cuStreamSynchronize(gpu.stream));
-                if (used<=offline.vertexCapacity) break;
-                const unsigned grown=std::max(offline.vertexCapacity*2u,used+used/4u);
-                bVertices.reserve(gpu,size_t(grown)*vb); bPathNext.reserve(gpu,size_t(grown)*4); bGridNext.reserve(gpu,size_t(grown)*4);
-                offline.vertices=reinterpret_cast<void*>(bVertices.get()); offline.pathNext=bPathNext.as<unsigned>(); offline.gridNext=bGridNext.as<unsigned>();
-                offline.vertexCapacity=grown;
-                CU(cuMemsetD32Async(bCount.get(),0,1,gpu.stream));
-                CU(cuMemsetD8Async(bImage.get(),0,f4,gpu.stream));
-                unsigned zero=0; CU(cuMemcpyHtoDAsync(bOverflow.get()+4,&zero,4,gpu.stream));     // these drops were undone
-                grid(grown);
-                chunks(OVcmLight,lightPaths);
-            }
-            tiles(OVcmCamera);
+            const float radius=offline.mergeRadius*std::pow(float(it+1),.5f*(offline.mergeAlpha-1.f));
+            vcmPass(std::max(radius,1e-5f),std::min(pixels,262144));
         }
         launchOffline(OAccumulate,unsigned(W),unsigned(H));
+    } else if (mode==7) {
+        adaptiveIteration();
     } else if (mode==5) {
         const size_t vpb=offline::visibleBytes();
         if (it==0) {
-            for (Buffer* b : {&bDirect,&bTau,&bPhi,&bStats}) { b->reserve(gpu,f4); CU(cuMemsetD8Async(b->get(),0,f4,gpu.stream)); }
+            for (Buffer* b : {&bDirect,&bTau,&bPhi,&bStats,&bNow,&bInst,&bInst2}) { b->reserve(gpu,f4); CU(cuMemsetD8Async(b->get(),0,f4,gpu.stream)); }
             bVisible.reserve(gpu,size_t(pixels)*vpb); bRmax.reserve(gpu,4); bGridNext.reserve(gpu,size_t(pixels)*4);
             offline.emitted=0.f;
         }
         offline.visible=reinterpret_cast<void*>(bVisible.get());
         offline.sppmDirect=bDirect.as<F4>(); offline.sppmTau=bTau.as<F4>(); offline.sppmPhi=bPhi.as<F4>(); offline.sppmStats=bStats.as<F4>();
+        offline.sppmNow=bNow.as<F4>(); offline.sppmInst=bInst.as<F4>(); offline.sppmInst2=bInst2.as<F4>();
         offline.rmaxBits=bRmax.as<unsigned>(); offline.gridNext=bGridNext.as<unsigned>();
         CU(cuMemsetD32Async(bRmax.get(),0,1,gpu.stream));
         tiles(OSppmCamera);
@@ -1759,10 +1819,28 @@ void Renderer::bidirIteration() {
             chunks(OMltBootstrap,boot);
             std::vector<float> f(static_cast<size_t>(boot));
             CU(cuMemcpyDtoHAsync(f.data(),bMltF.get(),f.size()*4,gpu.stream)); CU(cuStreamSynchronize(gpu.stream));
-            double total=0; for (float v : f) total+=std::isfinite(v)?std::max(0.f,v):0.f;
-            offline.mltB=float(total/boot);
-            mltBootSum=total; mltBootCount=boot;
-            bMltLarge.reserve(gpu,size_t(chains)*8); CU(cuMemsetD8Async(bMltLarge.get(),0,size_t(chains)*8,gpu.stream));
+            // target cap from the even bootstrap samples; the odd ones (independent of the cap) estimate b' = E[min(f,cap)]
+            // and seed the chains (see bidir::mltTarget)
+            {
+                // 4x the 99th percentile of the non-zero even samples (no cap with fewer than 200 of them)
+                std::vector<float> even; even.reserve(size_t(boot/2+1));
+                for (int i=0;i<boot;i+=2) if (f[size_t(i)]>0.f && std::isfinite(f[size_t(i)])) even.push_back(f[size_t(i)]);
+                offline.mltCap=0.f;
+                if (even.size()>=200) {
+                    const size_t k=size_t(.99*double(even.size()));
+                    std::nth_element(even.begin(),even.begin()+std::ptrdiff_t(k),even.end());
+                    offline.mltCap=4.f*even[k];
+                }
+            }
+            double total=0, sq=0; int used=0;
+            for (int i=0;i<boot;++i) {
+                double x=std::isfinite(f[size_t(i)])?std::max(0.f,f[size_t(i)]):0.f;
+                if (offline.mltCap>0.f) x=std::min(x,double(offline.mltCap));
+                if (i&1) { total+=x; sq+=x*x; ++used; f[size_t(i)]=float(x); } else f[size_t(i)]=0.f;
+            }
+            offline.mltB=float(total/std::max(1,used));
+            mltBootSum=total; mltBootSq=sq; mltBootCount=used;
+            bMltLarge.reserve(gpu,size_t(chains)*12); CU(cuMemsetD8Async(bMltLarge.get(),0,size_t(chains)*12,gpu.stream));
             std::vector<unsigned> seeds(static_cast<size_t>(chains));
             std::vector<double> cdf(static_cast<size_t>(boot)); double acc=0;
             for (int i=0;i<boot;++i) { acc+=std::isfinite(f[i])?std::max(0.f,f[i]):0.f; cdf[size_t(i)]=total>0?acc/total:double(i+1)/boot; }
@@ -1793,36 +1871,280 @@ void Renderer::bidirIteration() {
         chunks(OMltChain,chains);
         mltTotal+=double(chains)*offline.mutations;
         offline.mltTotal=float(mltTotal);
-        {   // b from the bootstrap and every large step so far (converges with the run)
-            std::vector<float> large(size_t(chains)*2);
+        {   // b from the bootstrap and every large step so far (converges with the run), and its relative variance
+            std::vector<float> large(size_t(chains)*3);
             CU(cuMemcpyDtoHAsync(large.data(),bMltLarge.get(),large.size()*4,gpu.stream)); CU(cuStreamSynchronize(gpu.stream));
-            double s=mltBootSum, n=mltBootCount;
-            for (int c=0;c<chains;++c) { s+=large[size_t(2*c)]; n+=large[size_t(2*c+1)]; }
-            offline.mltB=float(n>0?s/n:0.0);
+            double s=mltBootSum, q=mltBootSq, n=mltBootCount;
+            for (int c=0;c<chains;++c) { s+=large[size_t(3*c)]; q+=large[size_t(3*c+1)]; n+=large[size_t(3*c+2)]; }
+            const double b=n>0?s/n:0.0;
+            offline.mltB=float(b);
+            offline.mltBRelVar=b>0?float(std::max(0.0,q/n-b*b)/(n*b*b)):0.f;
         }
         launchOffline(OMltPublish,unsigned(W),unsigned(H));
     }
     ++bidirIterations;
 }
-// Denoiser AOVs and cinema flow for runs whose estimator is not the GPU path tracer (bidirectional integrators,
+// VCM (or PPM with bidirMode 2) light pass + camera pass into bImage (the caller accumulates).
+void Renderer::vcmPass(float radius,int lightPaths,bool camera) {
+    const int W=offlineW, H=offlineH;
+    const size_t f4=size_t(W)*H*sizeof(F4);
+    auto tiles=[&](OfflineProgram prog) {
+        for (int ty=0;ty<H;ty+=512) for (int tx=0;tx<W;tx+=512) {
+            offline.tileX=tx; offline.tileY=ty;
+            launchOffline(prog,unsigned(std::min(512,W-tx)),unsigned(std::min(512,H-ty)));
+        }
+    };
+    auto chunks=[&](OfflineProgram prog,int count) {
+        for (int base=0;base<count;base+=262144) { offline.tileX=base; launchOffline(prog,unsigned(std::min(262144,count-base)),1); }
+    };
+    auto grid=[&](unsigned entries) {
+        unsigned size=1; while (size<entries*2+16) size<<=1;
+        bGridHead.reserve(gpu,size_t(size)*4); CU(cuMemsetD32Async(bGridHead.get(),0xffffffffu,size,gpu.stream));
+        offline.gridHead=bGridHead.as<unsigned>(); offline.gridMask=size-1;
+    };
+    const unsigned capacity=std::max(offline.vertexCapacity,unsigned(lightPaths)*12u);
+    const size_t vb=offline::vertexBytes();
+    bVertices.reserve(gpu,size_t(capacity)*vb); bCount.reserve(gpu,4); bPathHead.reserve(gpu,size_t(lightPaths)*4);
+    bPathNext.reserve(gpu,size_t(capacity)*4); bGridNext.reserve(gpu,size_t(capacity)*4);
+    CU(cuMemsetD32Async(bCount.get(),0,1,gpu.stream));
+    offline.vertices=bVertices.get()?reinterpret_cast<void*>(bVertices.get()):nullptr;
+    offline.vertexCount=bCount.as<unsigned>(); offline.vertexCapacity=capacity;
+    offline.pathHead=bPathHead.as<unsigned>(); offline.pathNext=bPathNext.as<unsigned>(); offline.gridNext=bGridNext.as<unsigned>();
+    offline.lightPaths=lightPaths; offline.radius=radius; offline.gridCell=2.f*radius;
+    for (int a=0;a<3;++a) offline.gridLo[a]=offline.sceneCenter[a]-offline.sceneRadius;
+    grid(capacity);
+    chunks(OVcmLight,lightPaths);
+    // The vertex buffer must hold every light vertex of the iteration: on overflow grow it and redo the
+    // light pass (its splats are discarded with the image), so no strategy silently loses vertices.
+    for (int retry=0; retry<4; ++retry) {
+        unsigned used=0; CU(cuMemcpyDtoHAsync(&used,bCount.get(),4,gpu.stream)); CU(cuStreamSynchronize(gpu.stream));
+        if (used<=offline.vertexCapacity) break;
+        const unsigned grown=std::max(offline.vertexCapacity*2u,used+used/4u);
+        bVertices.reserve(gpu,size_t(grown)*vb); bPathNext.reserve(gpu,size_t(grown)*4); bGridNext.reserve(gpu,size_t(grown)*4);
+        offline.vertices=reinterpret_cast<void*>(bVertices.get()); offline.pathNext=bPathNext.as<unsigned>(); offline.gridNext=bGridNext.as<unsigned>();
+        offline.vertexCapacity=grown;
+        CU(cuMemsetD32Async(bCount.get(),0,1,gpu.stream));
+        CU(cuMemsetD8Async(bImage.get(),0,f4,gpu.stream));
+        unsigned zero=0; CU(cuMemcpyHtoDAsync(bOverflow.get()+4,&zero,4,gpu.stream));     // these drops were undone
+        grid(grown);
+        chunks(OVcmLight,lightPaths);
+    }
+    if (camera) tiles(OVcmCamera);
+}
+
+// ---------------------------------------------------------------- Adaptive integrator (offline mode 7), tile-local
+// Every 16x16 tile runs, per iteration, one of two technique sets: guided path tracing (BSDF + light sampling, k
+// samples per pixel) or the guided bidirectional estimator (VCM: connections, light tracing, merging; or connections
+// and light tracing only for the unbiased setting), all bidirectional tiles sharing one light pass. Correctness:
+//  - a pixel's technique set is fixed before the iteration (from finished iterations only); MIS weights are computed
+//    over that set - path-tracing weights in PT tiles, the VCM weights in bidirectional tiles - and light-tracing
+//    splats reach only bidirectional pixels, so for every (path, pixel) pair the weights sum to 1: each pixel gets an
+//    unbiased (bidirectional with merging: consistent) estimate in every iteration it runs;
+//  - samples are averaged per pixel with equal weight; how many samples a pixel takes (k, which iterations count) is
+//    fixed in advance by the schedule, so the average stays unbiased; measuring iterations never enter the image.
+// Decisions per tile: the error per sample of each mode around the pooled mean of both (variance plus missed light)
+// relative to the tile's brightness, times the measured cost per sample; the mode with the better efficiency wins
+// (with hysteresis and a preference for the unbiased path tracer). Path-traced tiles take k = sqrt((R/c) / (R/c of a
+// typical bidirectional tile)) samples (the Lagrange optimum n ~ sqrt(R/c) of sum R/n at a fixed cost), 1..4.
+// Schedule (iterations relative to the start): 0-3 all bidirectional, 4-7 all path traced (measuring, also trains the
+// guides), then cycles of 8 image iterations and one measuring iteration in which half of the tiles (alternating
+// checkerboard) run their other mode; decisions after every second measuring iteration.
+void Renderer::adaptiveIteration() {
+    const int W=offlineW, H=offlineH, pixels=W*H, it=bidirIterations;
+    const size_t f4=size_t(pixels)*sizeof(F4);
+    constexpr unsigned Slots=1u<<17;
+    AdaptiveState& A=adaptive;
+    if (!A.ready) {
+        const int resumedImage=it>0?int(offline.pass):0;      // a resumed job keeps counting its image iterations
+        A=AdaptiveState{};
+        A.ready=true; A.start=it; A.nextBuild=it+1; A.imageIterations=resumedImage;
+        if (offline.adaptiveMerging>=2) A.forced=offline.adaptiveMerging==2?0:1;   // tests: 2 all PT, 3/4 all bidirectional
+        A.tilesX=(W+15)/16; A.tilesY=(H+15)/16;
+        const int T=A.tilesX*A.tilesY;
+        A.mode.assign(size_t(T),1); A.k.assign(size_t(T),1);
+        gKeys.reserve(gpu,Slots*4); CU(cuMemsetD32Async(gKeys.get(),0,Slots,gpu.stream));
+        for (Buffer* b : {&gAccC,&gAccL,&gAccP}) { b->reserve(gpu,size_t(Slots)*GUIDE_STRIDE*4); CU(cuMemsetD32Async(b->get(),0,size_t(Slots)*GUIDE_STRIDE,gpu.stream)); }
+        for (Buffer* b : {&gProbC,&gProbL}) { b->reserve(gpu,size_t(Slots)*GUIDE_BINS*4); CU(cuMemsetD32Async(b->get(),0,size_t(Slots)*GUIDE_BINS,gpu.stream)); }
+        const float one=1.f; unsigned oneBits; std::memcpy(&oneBits,&one,4);
+        for (Buffer* b : {&gAlphaC,&gAlphaL}) { b->reserve(gpu,Slots*4); CU(cuMemsetD32Async(b->get(),oneBits,Slots,gpu.stream)); }
+        gImp.reserve(gpu,Slots*4); CU(cuMemsetD32Async(gImp.get(),0,Slots,gpu.stream));
+        gDiscAcc.reserve(gpu,GUIDE_DISC*GUIDE_DISC*4); CU(cuMemsetD32Async(gDiscAcc.get(),0,GUIDE_DISC*GUIDE_DISC,gpu.stream));
+        gDiscProb.reserve(gpu,GUIDE_DISC*GUIDE_DISC*4);
+        gCand.reserve(gpu,size_t(2)*pixels*20); CU(cuMemsetD32Async(gCand.get(),0,size_t(2)*pixels*5,gpu.stream));
+        gTileMode.reserve(gpu,size_t(T)); gTileK.reserve(gpu,size_t(T)); gTileList.reserve(gpu,size_t(T)*4); gTileStats.reserve(gpu,size_t(T)*48);
+        bImage.reserve(gpu,f4); CU(cuMemsetD8Async(bImage.get(),0,f4,gpu.stream));
+        offline.discAlpha=1.f;
+    }
+    const int T=A.tilesX*A.tilesY, local=it-A.start;
+    offline.guideKeys=gKeys.as<unsigned>(); offline.guideMask=Slots-1;
+    offline.guideAccC=gAccC.as<float>(); offline.guideAccL=gAccL.as<float>(); offline.guideAccP=gAccP.as<float>();
+    offline.guideProbC=gProbC.as<float>(); offline.guideProbL=gProbL.as<float>();
+    offline.guideAlphaC=gAlphaC.as<float>(); offline.guideAlphaL=gAlphaL.as<float>(); offline.guideImp=gImp.as<float>();
+    offline.discAcc=gDiscAcc.as<float>(); offline.discProb=offline.discAlpha<1.f?gDiscProb.as<float>():nullptr;
+    offline.candStats=gCand.as<float>(); offline.tileStats=gTileStats.as<float>();
+    offline.guide=1; offline.guideTrain=local<256?1:0; offline.ptTrainLight=0;   // importons only from bidirectional pixels
+    offline.image=bImage.as<F4>();
+    offline.tilesX=A.tilesX; offline.tilesY=A.tilesY;
+    // ---- this iteration's modes
+    std::vector<unsigned char> mode(static_cast<size_t>(T)), k(static_cast<size_t>(T),1);
+    bool measuring=false, decideAfter=false;
+    if (A.forced>=0) std::fill(mode.begin(),mode.end(),(unsigned char)A.forced);
+    else if (local<4) { std::fill(mode.begin(),mode.end(),(unsigned char)1); measuring=true; }
+    else if (local<20) { std::fill(mode.begin(),mode.end(),(unsigned char)0); measuring=true; decideAfter=local==19; }
+    else if ((local-20)%9==8) {
+        measuring=true;
+        for (int t=0;t<T;++t) {
+            const int tx=t%A.tilesX, ty=t/A.tilesX;
+            mode[size_t(t)]=((tx+ty)&1)==A.parity?(unsigned char)(1-A.mode[size_t(t)]):(unsigned char)2;
+        }
+        decideAfter=A.parity==1; A.parity^=1;
+    } else { mode=A.mode; k=A.k; }
+    for (int t=0;t<T;++t) if (mode[size_t(t)]!=0) k[size_t(t)]=1;
+    std::vector<unsigned> listPT, listBD;
+    double ptSamples=0;
+    for (int t=0;t<T;++t) {
+        if (mode[size_t(t)]==0) { listPT.push_back(unsigned(t)); ptSamples+=256.0*k[size_t(t)]; }
+        else if (mode[size_t(t)]==1) listBD.push_back(unsigned(t));
+    }
+    std::vector<unsigned> lists(listPT); lists.insert(lists.end(),listBD.begin(),listBD.end());
+    // upload only what changed (most image iterations repeat the previous tile setup)
+    if (mode!=A.lastMode || k!=A.lastK) {
+        upload(gTileMode,mode.data(),mode.size()); upload(gTileK,k.data(),k.size());
+        if (!lists.empty()) upload(gTileList,lists.data(),lists.size()*4);
+        A.lastMode=mode; A.lastK=k;
+    }
+    offline.tileMode=gTileMode.as<unsigned char>(); offline.tileK=gTileK.as<unsigned char>();
+    offline.measureOnly=measuring?1:0;
+    // ---- launches, timed per mode
+    CUevent ev[4]{};
+    for (auto& e : ev) CU(cuEventCreate(&e,CU_EVENT_DEFAULT));
+    CU(cuEventRecord(ev[0],gpu.stream));
+    if (!listPT.empty()) {
+        offline.tileList=gTileList.as<unsigned>();
+        launchOffline3(OTilePT,16,16,unsigned(listPT.size()));
+    }
+    CU(cuEventRecord(ev[1],gpu.stream));
+    if (!listBD.empty()) {
+        offline.bidirMode=offline.adaptiveMerging==0 || offline.adaptiveMerging==3?3:1;
+        const float radius=offline.mergeRadius*std::pow(float(A.vcmIterations+1),.5f*(offline.mergeAlpha-1.f));
+        // one light path per bidirectional pixel (at least 32768, at most 262144): photons serve only those pixels
+        const int lightPaths=int(std::clamp<size_t>(listBD.size()*256,32768,262144));
+        vcmPass(std::max(radius,1e-5f),lightPaths,false);
+        offline.tileList=gTileList.as<unsigned>()+listPT.size();
+        launchOffline3(OTileBidir,16,16,unsigned(listBD.size()));
+        ++A.vcmIterations;
+    }
+    CU(cuEventRecord(ev[2],gpu.stream));
+    launchOffline(OAccumulate,unsigned(W),unsigned(H));
+    CU(cuEventRecord(ev[3],gpu.stream)); CU(cuEventSynchronize(ev[3]));
+    float msPT=0, msBD=0;
+    CU(cuEventElapsedTime(&msPT,ev[0],ev[1])); CU(cuEventElapsedTime(&msBD,ev[1],ev[2]));
+    for (auto& e : ev) cuEventDestroy(e);
+    auto ema=[](double& v,double x) { v=v>0?.8*v+.2*x:x; };
+    if (ptSamples>0) ema(A.cPT,msPT/ptSamples);
+    if (!listBD.empty()) ema(A.cBD,msBD/(256.0*listBD.size()));
+    offline.measureOnly=0; offline.tileList=nullptr;
+    if (!measuring) A.imageIterations++;
+    // ---- guides for the next iterations (frozen until then)
+    if (offline.guideTrain && it+1>=A.nextBuild) {
+        A.nextBuild=local<16?it+2:it+9;
+        const unsigned chunk=1u<<16;
+        for (unsigned base=0;base<Slots;base+=chunk) { offline.tileX=int(base); launchOffline(OGuideBuild,chunk,1); }
+        // sun disc: CDF over the bins inside the disc (uniform floor) when enough light paths were scored
+        std::vector<float> acc(GUIDE_DISC*GUIDE_DISC);
+        CU(cuMemcpyDtoHAsync(acc.data(),gDiscAcc.get(),acc.size()*4,gpu.stream)); CU(cuStreamSynchronize(gpu.stream));
+        double total=0; int inside=0, scored=0;
+        auto in=[](int b) { const float x=-1.f+2.f*(b%GUIDE_DISC+.5f)/GUIDE_DISC, y=-1.f+2.f*(b/GUIDE_DISC+.5f)/GUIDE_DISC; return x*x+y*y<=1.f; };
+        for (int b=0;b<GUIDE_DISC*GUIDE_DISC;++b) { if (in(b)) { ++inside; total+=acc[size_t(b)]; scored+=acc[size_t(b)]>0.f; } }
+        if (total>0 && scored>=16) {
+            std::vector<float> cdf(acc.size()); double c=0;
+            for (int b=0;b<GUIDE_DISC*GUIDE_DISC;++b) {
+                if (in(b)) c+=(1.0-GUIDE_FLOOR)*acc[size_t(b)]/total+GUIDE_FLOOR/inside;
+                cdf[size_t(b)]=float(c);
+            }
+            for (float& v : cdf) v=float(v/c);
+            upload(gDiscProb,cdf.data(),cdf.size()*4);
+            offline.discAlpha=.3f;
+        }
+    }
+    if (decideAfter) adaptiveDecide();
+}
+std::string Renderer::adaptiveSummary() const {
+    if (offline.integrator!=7 || !adaptive.ready) return std::string();
+    const AdaptiveState& A=adaptive;
+    int bd=0; double kSum=0; int pt=0;
+    for (size_t t=0;t<A.mode.size();++t) {
+        const int m=A.forced>=0?A.forced:A.mode[t];
+        if (m) ++bd; else { ++pt; kSum+=A.k[t]; }
+    }
+    char line[320];
+    std::snprintf(line,sizeof(line),"tile-local: %d image iterations (measuring ones excluded); tiles bidirectional %d / path traced %d"
+                  " (mean %.2f samples/iteration); cost %.3g ms per PT sample, %.3g ms per bidirectional pixel; sun disc guided %s; ",
+                  A.imageIterations,bd,pt,pt?kSum/pt:0.0,A.cPT*1e3,A.cBD*1e3,offline.discAlpha<1.f?"yes":"no");
+    return std::string(line)+(A.log.empty()?"no decision yet":A.log);
+}
+void Renderer::adaptiveDecide() {
+    AdaptiveState& A=adaptive;
+    const int T=A.tilesX*A.tilesY;
+    launchOffline(OTileStats,unsigned(T),1);
+    std::vector<float> s(size_t(T)*12);
+    CU(cuMemcpyDtoHAsync(s.data(),gTileStats.get(),s.size()*4,gpu.stream)); CU(cuStreamSynchronize(gpu.stream));
+    if (!(A.cPT>0) || !(A.cBD>0)) return;
+    // typical bidirectional work per unit of error: R/c of the median bidirectional tile (after this decision)
+    std::vector<double> bdRef, ptRef;
+    int toBD=0, toPT=0;
+    for (int t=0;t<T;++t) {
+        const float* v=s.data()+12*size_t(t);
+        const double relPT=v[0], relBD=v[1], nPT=v[2], nBD=v[3];
+        if (nPT<2 || nBD<2 || !(relPT>=0) || !(relBD>=0)) continue;
+        double r=(1.0/std::max(1e-12,relBD*A.cBD))/(1.0/std::max(1e-12,relPT*A.cPT));
+        // Means must agree within their errors; the mode significantly darker (z > 3) is missing rare large
+        // contributions, so its variance is not to be trusted: it is out for this decision.
+        const double z=(double(v[6])-v[5])/std::sqrt(std::max(1e-30,double(v[7])+v[8]));
+        // (and by more than 5%: a merging radius blurs light by a few percent, which is not missing light)
+        const double gap=std::abs(double(v[6])-v[5]), scale=.05*std::max<double>(std::max(v[5],v[6]),1e-12);
+        if (z>3 && gap>scale) r=1e30; else if (z<-3 && gap>scale) r=0;
+        // (v[9], v[10]: dominance of the largest sample in the second moment; measured, not used: it also flagged the
+        // moderately heavy-tailed indirect light of a sunlit room, where path tracing is the best choice)
+        // caustics: more than 10% of the tile's light merged from photons that passed a specular event since they were
+        // emitted (water surface, glass; also when they scattered in the water afterwards). The path
+        // tracer reaches that light only by hitting a small source through the specular chain (heavy tails that a
+        // few samples do not show), so such tiles stay bidirectional.
+        if (offline.adaptiveMerging==1 && v[11]>.1f) r=std::max(r,1e30);
+        // Every tile starts bidirectional (it finds every kind of path); path tracing has to prove itself: at least 16
+        // samples per pixel measured and 1.25x the efficiency. Its heavy tails (rare fireflies through water and glass)
+        // hide in few samples: deciding on 4 put fireflies into the image of an underwater scene. Back to
+        // bidirectional once that is 1.1x better.
+        unsigned char m=A.mode[size_t(t)];
+        if (m==1 && r<.8 && nPT>=16) { m=0; ++toPT; } else if (m==0 && r>1.1) { m=1; ++toBD; }
+        A.mode[size_t(t)]=m;
+        (m?bdRef:ptRef).push_back(m?relBD/A.cBD:relPT/A.cPT);
+    }
+    auto median=[](std::vector<double>& v) { if (v.empty()) return 0.0; std::nth_element(v.begin(),v.begin()+v.size()/2,v.end()); return v[v.size()/2]; };
+    const double ref=!bdRef.empty()?median(bdRef):median(ptRef);
+    double kMean=0; int nk=0;
+    for (int t=0;t<T;++t) {
+        if (A.mode[size_t(t)]) { A.k[size_t(t)]=1; continue; }
+        const float* v=s.data()+12*size_t(t);
+        int kk=1;
+        if (ref>0 && v[2]>=2) kk=int(std::lround(std::sqrt((double(v[0])/A.cPT)/ref)));
+        A.k[size_t(t)]=(unsigned char)std::clamp(kk,1,4);
+        kMean+=A.k[size_t(t)]; ++nk;
+    }
+    ++A.decisions;
+    int bd=0; for (unsigned char m : A.mode) bd+=m;
+    char line[256];
+    std::snprintf(line,sizeof(line),"decision %d: %d/%d tiles bidirectional (%+d / -%d), path-traced tiles %.2f samples/iteration",
+                  A.decisions,bd,T,toBD,toPT,nk?kMean/nk:0.0);
+    A.log=line;
+    if (toBD+toPT>0) std::fprintf(stderr,"[SpectralGI] adaptive %s\n",line);
+}// Denoiser AOVs and cinema flow for runs whose estimator is not the GPU path tracer (bidirectional integrators,
 // CPU-only renders): the path tracer's first-hit albedo, normal and motion (4 samples per pixel) are written to the
 // AOV buffers; its colour goes to scratch sums and never mixes with the image estimate.
 void Renderer::aovPass(bool setup) {
     if (setup) {
-        Params p{};
-        p.scene=scene; p.sections=sectionTable.as<const Quad* const>();
-        p.atlas=atlas.as<unsigned char>(); p.atlasWidth=atlasWidth; p.atlasHeight=atlasHeight;
-        p.emitters=emitterTable.as<Emitter>(); p.emitterCount=emitterCount;
-        p.lightCells=lightCells.as<LightSlot>();
-        std::copy(lightOrigin,lightOrigin+3,p.lightOrigin);
-        if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) { p.specAtlas=specAtlas.as<unsigned>(); p.normalAtlas=normalAtlas.as<unsigned>(); }
-        p.env=env.as<F4>(); p.envCdf=envCdf.as<float>();
-        if (hdriWidth>0) { p.hdri=hdri.as<F4>(); p.hdriWidth=hdriWidth; p.hdriHeight=hdriHeight; }
-        p.width=offlineW; p.height=offlineH; p.flags=1|(offline.strict?32:0); p.bounces=12;
-        std::copy(offlineCamera.begin(),offlineCamera.end(),p.camera);
-        std::copy(offlineCamera.begin(),offlineCamera.end(),p.previous);
         offlineBlock.reserve(gpu,sizeof(OfflineParams));
-        p.offline=offlineBlock.as<OfflineParams>();
+        const Params p=offlineLaunch(offlineW,offlineH,offlineCamera);
         upload(launchParams,&p,sizeof(p));
     }
     const size_t f4=size_t(offlineW)*offlineH*sizeof(F4);
@@ -1838,9 +2160,34 @@ void Renderer::aovPass(bool setup) {
     offline.samplesPerLaunch=spl; offline.sum=keepSum; offline.sumSq=keepSq; offline.pass=keepPass;
     CU(cuStreamSynchronize(gpu.stream));
 }
+unsigned Renderer::mediumAt(float x,float y,float z) {
+    initializeOffline();
+    rebuildScene();                       // (only the geometry is needed: no lights, no settings)
+    bProbe.reserve(gpu,4);
+    offline.probe[0]=x; offline.probe[1]=y; offline.probe[2]=z; offline.probeResult=bProbe.as<unsigned>();
+    offlineBlock.reserve(gpu,sizeof(OfflineParams));
+    const Params p=offlineLaunch(1,1,offlineCamera);
+    upload(launchParams,&p,sizeof(p));
+    launchOffline(OMediumAt,1,1);
+    unsigned m=0; CU(cuMemcpyDtoHAsync(&m,bProbe.get(),4,gpu.stream)); CU(cuStreamSynchronize(gpu.stream));
+    offline.probeResult=nullptr;
+    return m;
+}
 void Renderer::readOverflow(unsigned* out) {
     for (int k=0;k<4;++k) out[k]=0;
     if (bOverflow.get()) { CU(cuMemcpyDtoH(out,bOverflow.get(),16)); }
+}
+// Resume of a paused job: the sums it had reached, its pass count and iteration index (seeds and radius schedules
+// continue from there, so no random numbers repeat); the Adaptive state starts over (its guides retrain).
+void Renderer::resumeOffline(const float* sum,const float* sumSq,const float* albedo,const float* normal,int pass,int iteration) {
+    const size_t bytes=size_t(offlineW)*offlineH*sizeof(F4);
+    if (sum) CU(cuMemcpyHtoD(oSum.get(),sum,bytes));
+    if (sumSq) CU(cuMemcpyHtoD(oSumSq.get(),sumSq,bytes));
+    if (albedo) CU(cuMemcpyHtoD(oAlbedo.get(),albedo,bytes));
+    if (normal) CU(cuMemcpyHtoD(oNormal.get(),normal,bytes));
+    offline.pass=unsigned(std::max(0,pass)); bidirIterations=std::max(0,iteration);
+    adaptive.ready=false; mltReady=false;
+    if (offline.integrator==7) adaptive.imageIterations=pass;   // set again when the Adaptive state starts
 }
 void Renderer::readOffline(float* sum,float* sumSq,float* albedo,float* normal,float* motion) {
     const size_t bytes=size_t(offlineW)*offlineH*sizeof(F4);
@@ -1906,9 +2253,11 @@ offline::CpuScene Renderer::exportCpuScene() {
     c.quads.resize(sections.size()); c.offsets.resize(sections.size());
     for (const auto& [key, section] : sections) {
         c.quads[section.instance]=section.host;
-        c.offsets[section.instance]={float(key[0]*16.0-originX),key[1]*16.0f,float(key[2]*16.0-originZ)};
+        c.offsets[section.instance]={float(key[0]*16.0-originX),keyY(key)*16.0f,float(key[2]*16.0-originZ)};
     }
-    c.atlas=cpuAtlas; c.atlasW=atlasWidth; c.atlasH=atlasHeight;
+    c.atlas=cpuAtlas; c.atlasW=atlasWidth; c.atlasH=atlasHeight; c.atlasUvRows=atlasUvRows;
+    if (hdriWidth>0) { c.hdri=hdriHost; c.hdriW=hdriWidth; c.hdriH=hdriHeight; }
+    wavePhases(originX,originZ,offlineCamera[18],c.wavePhase);
     auto down=[&](auto& vec,const Buffer& b,size_t count) {
         vec.resize(count);
         if (count && b.get()) CU(cuMemcpyDtoH(vec.data(),b.get(),count*sizeof(vec[0])));
@@ -1943,7 +2292,10 @@ void Renderer::runDisplay(const Params& p,int outW,int outH,bool dlssPath) {
 void Renderer::collectReadbacks() {
     for (Readback& slot : exposureSlots) {
         if (!slot.pending || cuEventQuery(slot.done)!=CUDA_SUCCESS) continue;
-        if (slot.frame>=exposureCacheFrame) { std::memcpy(exposureCache,slot.host,sizeof(exposureCache)); exposureCacheFrame=slot.frame; }
+        if (slot.frame>=exposureCacheFrame) {
+            std::memcpy(exposureCache,slot.host,sizeof(exposureCache)); exposureCacheFrame=slot.frame;
+            std::memcpy(&startDemand,slot.host+3,sizeof(unsigned));
+        }
         slot.pending=false;
     }
 }
@@ -2290,9 +2642,50 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineReset(JNIEnv* env
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineSection(JNIEnv* env,jclass,jint x,jint y,jint z,jobject quads,jint count) {
     withOffline(env,[&](Renderer& r) {
         require(count>=0,"negative quad count");
+        if (count==0) { r.remove(Key{x,y,z}); return; }           // a recorded deletion (cinema replay)
         const auto* data=static_cast<const Quad*>(direct(env,quads,size_t(count)*sizeof(Quad)));
         r.setSection(Key{x,y,z},data,unsigned(count));
     });
+}
+// The real-time renderer's normalised HDRI: {width, height, r, g, b, ...} (null without one).
+JNIEXPORT jfloatArray JNICALL Java_dev_spectralgi_NativeBridge_hdriData(JNIEnv* env,jclass) {
+    jfloatArray out=nullptr;
+    withRenderer(env,[&](Renderer& r) {
+        int w=0,h=0; const std::vector<F4>& img=r.hdriImage(w,h);
+        if (w<=0 || h<=0 || img.size()<size_t(w)*h) return;
+        std::vector<float> v(2+size_t(w)*h*3);
+        v[0]=float(w); v[1]=float(h);
+        for (size_t i=0;i<size_t(w)*h;++i) { v[2+3*i]=img[i].x; v[3+3*i]=img[i].y; v[4+3*i]=img[i].z; }
+        out=env->NewFloatArray(jsize(v.size()));
+        if (out) env->SetFloatArrayRegion(out,0,jsize(v.size()),v.data());
+    });
+    return out;
+}
+// Offline instance: the snapshot's (already normalised) HDRI, rgb floats; null or w = 0 clears it.
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineHdri(JNIEnv* env,jclass,jint w,jint h,jfloatArray rgb) {
+    withOffline(env,[&](Renderer& r) {
+        if (!rgb || w<=0 || h<=0) { r.setHdriNormalized(0,0,nullptr); return; }
+        require(env->GetArrayLength(rgb)>=jsize(size_t(w)*h*3),"HDRI data is too short");
+        std::vector<float> v(size_t(w)*h*3);
+        env->GetFloatArrayRegion(rgb,0,jsize(v.size()),v.data());
+        std::vector<F4> img(size_t(w)*h);
+        for (size_t i=0;i<img.size();++i) img[i]={v[3*i],v[3*i+1],v[3*i+2],0.f};
+        r.setHdriNormalized(w,h,img.data());
+    });
+}
+// Real-time instance: block-atlas rows per unit v (live entity textures appended below it), 0 = the whole atlas.
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_atlasRows(JNIEnv* env,jclass,jint rows) {
+    withRenderer(env,[&](Renderer& r) { r.setAtlasRows(rows); });
+}
+// Offline instance: block-atlas rows per unit v (entity textures appended below it), 0 = the whole atlas.
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineAtlasRows(JNIEnv* env,jclass,jint rows) {
+    withOffline(env,[&](Renderer& r) { r.setAtlasRows(rows); });
+}
+// Offline instance: medium at a point (relative to the origin) of the uploaded scene: material word, 0 air.
+JNIEXPORT jint JNICALL Java_dev_spectralgi_NativeBridge_offlineMediumAt(JNIEnv* env,jclass,jfloat x,jfloat y,jfloat z) {
+    unsigned m=0;
+    withOffline(env,[&](Renderer& r) { m=r.mediumAt(x,y,z); });
+    return jint(m);
 }
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineAtlas(JNIEnv* env,jclass,jint w,jint h,jobject pixels) {
     withOffline(env,[&](Renderer& r) { r.setAtlas(w,h,static_cast<const unsigned char*>(direct(env,pixels,size_t(w)*h*4))); });
@@ -2311,8 +2704,8 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineBegin(JNIEnv* env
                                                                     jfloatArray camera,jfloatArray previous,jboolean reset) {
     withOffline(env,[&](Renderer& r) {
         require(w>0 && h>0 && w<=16384 && h<=16384,"invalid offline resolution");
-        float s[25]{};
-        if (settings) env->GetFloatArrayRegion(settings,0,std::min<jsize>(25,env->GetArrayLength(settings)),s);
+        float s[26]{};
+        if (settings) env->GetFloatArrayRegion(settings,0,std::min<jsize>(26,env->GetArrayLength(settings)),s);
         OfflineParams o{};
         o.maxDepth=int(s[0]); o.rrDepth=std::max(1,int(s[1])); o.lightSamples=std::max(1,int(s[2]));
         o.bsdfSplits=std::max(1,int(s[3])); o.splitDepth=int(s[4]); o.splitBudget=std::max(0,int(s[5]));
@@ -2322,10 +2715,16 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineBegin(JNIEnv* env
         o.integrator=int(s[18]); o.mergeRadius=s[19]>0?s[19]:.05f; o.mergeAlpha=s[20]>0?s[20]:.75f;
         o.largeStep=s[21]>0?s[21]:.3f; o.manifold=s[22]!=0;
         o.cameraMedium=unsigned(s[23])|(unsigned(s[24])<<16);
-        if (o.strict) o.maxDepth=0;              // strict: Russian roulette only, never a bounce cap
+        o.adaptiveMerging=int(s[25]); o.candidate=-1;
+        if (o.strict) o.maxDepth=0;             // strict: Russian roulette only, never a bounce cap
         const CameraBlock c=readCamera(env,camera), p=previous?readCamera(env,previous):c;
         r.prepareOffline(w,h,o,c,p,reset!=JNI_FALSE);
     });
+}
+JNIEXPORT jstring JNICALL Java_dev_spectralgi_NativeBridge_offlineAdaptive(JNIEnv* env,jclass) {
+    std::string s;
+    withOffline(env,[&](Renderer& r) { s=r.adaptiveSummary(); });
+    return env->NewStringUTF(s.c_str());
 }
 JNIEXPORT jdouble JNICALL Java_dev_spectralgi_NativeBridge_offlineRender(JNIEnv* env,jclass,jint samples,jint x,jint y,jint w,jint h) {
     double ms=0;
@@ -2372,6 +2771,17 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineCpuStop(JNIEnv*,j
 JNIEXPORT jint JNICALL Java_dev_spectralgi_NativeBridge_offlineCpuPasses(JNIEnv*,jclass) { return offline::cpuPasses(); }
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineAov(JNIEnv* env,jclass) {
     withOffline(env,[&](Renderer& r) { r.aovPass(true); });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineResume(JNIEnv* env,jclass,jobject sum,jobject sumSq,jobject albedo,
+                                                                     jobject normal,jint pass,jint iteration) {
+    withOffline(env,[&](Renderer& r) {
+        auto ptr=[&](jobject b) { return b ? static_cast<const float*>(env->GetDirectBufferAddress(b)) : nullptr; };
+        r.resumeOffline(ptr(sum),ptr(sumSq),ptr(albedo),ptr(normal),pass,iteration);
+    });
+}
+JNIEXPORT jint JNICALL Java_dev_spectralgi_NativeBridge_offlineIteration(JNIEnv*,jclass) {
+    std::lock_guard<std::mutex> guard(offlineMutex);
+    return offlineActive?offlineActive->offlineIteration():0;
 }
 JNIEXPORT jint JNICALL Java_dev_spectralgi_NativeBridge_offlinePasses(JNIEnv*,jclass) {
     std::lock_guard<std::mutex> guard(offlineMutex);

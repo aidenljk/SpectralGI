@@ -31,6 +31,14 @@ final class Cinema {
     private static long recordStart;
     private static int recordedFrames;
     static final List<SceneSnapshot.Section> pendingChanges = new ArrayList<>();
+    // Entities: the base snapshot reserves ENTITY_ROWS atlas rows; textures that appear later (a skin that loads, a mob
+    // that walks in) are placed there and written to textures.bin.gz with the time they appeared. The entity section is
+    // a changed section in every frame in which it changed; moving to another key deletes the old one (count 0).
+    static final int ENTITY_ROWS = 512;
+    private static EntityCapture.Region entityRegion;
+    private static DataOutputStream textureStream;
+    private static int[] entityKey;
+    private static int entityHash;
 
     static boolean recording() { return stream != null; }
 
@@ -39,19 +47,67 @@ final class Cinema {
         String name = "rec-" + java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
         recording = RECORDINGS.resolve(name);
         Files.createDirectories(recording);
-        SceneSnapshot base = SceneSnapshot.capture(radius, width, height);
+        SceneSnapshot base = SceneSnapshot.capture(radius, width, height, ENTITY_ROWS);
         base.save(recording.resolve("base.sgscene"));
+        entityRegion = base.entities; entityKey = null; entityHash = 0;
+        for (SceneSnapshot.Section s : base.sections)
+            if (s.y() >= SceneSnapshot.ENTITY_KEY_Y / 2) { entityKey = new int[]{s.x(), s.y(), s.z()}; entityHash = hash(s.quads()); }
         stream = new DataOutputStream(new BufferedOutputStream(new GZIPOutputStream(Files.newOutputStream(recording.resolve("frames.bin.gz")), 1 << 16)));
+        textureStream = new DataOutputStream(new BufferedOutputStream(new GZIPOutputStream(Files.newOutputStream(recording.resolve("textures.bin.gz")), 1 << 16)));
         recordStart = System.nanoTime();
         recordedFrames = 0;
         synchronized (pendingChanges) { pendingChanges.clear(); }
+    }
+
+    private static int hash(java.nio.ByteBuffer b) { return b == null ? 0 : b.duplicate().clear().hashCode(); }
+
+    /** Entities of this frame into the pending changes, new textures into textures.bin.gz (render thread). */
+    private static void recordEntities(float time) throws IOException {
+        if (entityRegion == null) return;
+        EntityCapture.Frame f = EntityCapture.capture(entityRegion);
+        if (f == null) return;
+        for (EntityCapture.Patch p : entityRegion.patches) {
+            textureStream.writeFloat(time); textureStream.writeInt(p.x()); textureStream.writeInt(p.y());
+            textureStream.writeInt(p.w()); textureStream.writeInt(p.h()); textureStream.write(p.rgba());
+        }
+        entityRegion.patches.clear();
+        int[] key = {f.keyX(), f.keyY(), f.keyZ()};
+        boolean moved = entityKey != null && !java.util.Arrays.equals(entityKey, key);
+        synchronized (pendingChanges) {
+            if (moved || (entityKey != null && f.section() == null))
+                pendingChanges.add(new SceneSnapshot.Section(entityKey[0], entityKey[1], entityKey[2], 0, java.nio.ByteBuffer.allocateDirect(0)));
+            if (f.section() != null) {
+                int h = hash(f.section().quads());
+                if (moved || entityKey == null || h != entityHash) pendingChanges.add(f.section());
+                entityHash = h; entityKey = key;
+            } else { entityKey = null; entityHash = 0; }
+        }
+    }
+
+    record TimedPatch(float time, EntityCapture.Patch patch) {}
+    static List<TimedPatch> readTextures(Path dir) throws IOException {
+        List<TimedPatch> out = new ArrayList<>();
+        Path file = dir.resolve("textures.bin.gz");
+        if (!Files.exists(file)) return out;
+        try (DataInputStream in = new DataInputStream(new BufferedInputStream(new GZIPInputStream(Files.newInputStream(file), 1 << 16)))) {
+            while (true) {
+                float time;
+                try { time = in.readFloat(); } catch (EOFException e) { break; }
+                int x = in.readInt(), y = in.readInt(), w = in.readInt(), h = in.readInt();
+                byte[] rgba = new byte[w * h * 4]; in.readFully(rgba);
+                out.add(new TimedPatch(time, new EntityCapture.Patch(x, y, w, h, rgba)));
+            }
+        } catch (EOFException e) { /* recording cut short: the complete patches are kept */ }
+        return out;
     }
 
     /** Called once per traced frame while recording: camera, environment and the sections changed since. */
     static void recordFrame(float[] camera, double originX, double originZ, float exposure) {
         if (stream == null || camera == null) return;
         try {
-            stream.writeFloat((System.nanoTime() - recordStart) * 1e-9f);
+            float time = (System.nanoTime() - recordStart) * 1e-9f;
+            recordEntities(time);
+            stream.writeFloat(time);
             for (int i = 0; i < 32; ++i) stream.writeFloat(i < camera.length ? camera[i] : 0f);
             stream.writeDouble(originX); stream.writeDouble(originZ); stream.writeFloat(exposure);
             List<SceneSnapshot.Section> changed;
@@ -73,7 +129,8 @@ final class Cinema {
     static Path stopRecording() {
         Path done = recording;
         try { if (stream != null) stream.close(); } catch (IOException ignored) {}
-        stream = null; recording = null;
+        try { if (textureStream != null) textureStream.close(); } catch (IOException ignored) {}
+        stream = null; recording = null; textureStream = null; entityRegion = null;
         return done;
     }
 
@@ -149,8 +206,9 @@ final class Cinema {
         block[0] = (float)(pose[0] - originX); block[1] = (float)pose[1]; block[2] = (float)(pose[2] - originZ);
         double yaw = Math.toRadians(pose[3]), pitch = Math.toRadians(pose[4]);
         double fx = -Math.sin(yaw) * Math.cos(pitch), fy = -Math.sin(pitch), fz = Math.cos(yaw) * Math.cos(pitch);
-        double rx = -Math.cos(yaw), rz = -Math.sin(yaw);                  // right = forward x up
-        double ux = fy * rz - fz * 0, uy = fz * rx - fx * rz, uz = fx * 0 - fy * rx;
+        double rx = -Math.cos(yaw), rz = -Math.sin(yaw);                  // right = forward x world up
+        // up = right x forward (yaw = pitch = 0: right (-1,0,0), forward (0,0,1) -> up (0,1,0))
+        double ux = 0 * fz - rz * fy, uy = rz * fx - rx * fz, uz = rx * fy - 0 * fx;
         block[3] = (float)fx; block[4] = (float)fy; block[5] = (float)fz;
         block[6] = (float)rx; block[7] = 0f; block[8] = (float)rz;
         block[9] = (float)ux; block[10] = (float)uy; block[11] = (float)uz;
@@ -163,12 +221,15 @@ final class Cinema {
         SceneSnapshot base = SceneSnapshot.load(dir.resolve("base.sgscene"));
         List<Frame> frames = readFrames(dir);
         List<Keyframe> track = readTrack(dir);
+        List<TimedPatch> textures = readTextures(dir);          // entity textures that appeared while recording
+        int texturesApplied = 0;
         OfflineSettings s = job.settings;
         int w = s.width > 0 ? s.width : base.width, h = s.height > 0 ? s.height : base.height;
         base.upload();
         float duration = !track.isEmpty() ? track.get(track.size() - 1).time() : frames.isEmpty() ? 0 : frames.get(frames.size() - 1).time();
         int count = Math.max(1, (int)Math.floor(duration * s.fps) + 1);
         float[] previous = null;
+        double previousOx = 0, previousOz = 0;
         float[] previousDenoised = null;
         RenderQueue.Accumulation last = null;
         int applied = 0;
@@ -180,7 +241,15 @@ final class Cinema {
             Frame state = null;
             while (applied < frames.size() && frames.get(applied).time() <= time + 1e-4f) {
                 state = frames.get(applied++);
+                // count 0: the section was deleted while recording (its last block mined): removed here as well
                 for (SceneSnapshot.Section c : state.changed()) NativeBridge.offlineSection(c.x(), c.y(), c.z(), c.quads(), c.count());
+            }
+            if (texturesApplied < textures.size() && textures.get(texturesApplied).time() <= time + 1e-4f && base.atlasUvRows > 0) {
+                List<EntityCapture.Patch> now = new ArrayList<>();
+                while (texturesApplied < textures.size() && textures.get(texturesApplied).time() <= time + 1e-4f) now.add(textures.get(texturesApplied++).patch());
+                EntityCapture.applyPatches(base.atlas, base.atlasW, base.atlasUvRows, now);
+                NativeBridge.offlineAtlas(base.atlasW, base.atlasH, base.atlas);
+                NativeBridge.offlineAtlasRows(base.atlasUvRows);
             }
             Frame cameraFrame = state != null ? state : (applied > 0 ? frames.get(applied - 1) : null);
             float[] camera = (cameraFrame != null ? cameraFrame.camera() : base.camera).clone();
@@ -188,10 +257,20 @@ final class Cinema {
             if (!track.isEmpty()) applyPose(camera, evaluate(track, time), ox, oz);
             camera[13] = (float)w / h;
             NativeBridge.offlineOrigin(ox, oz);
-            // camera medium: the frame's under-water flag, with the recording's water tint when it has one
-            boolean baseWater = (base.cameraMedium & 255) == 3, water = camera[19] > .5f;
-            int medium = water ? (baseWater ? base.cameraMedium : 3) : (baseWater ? 0 : base.cameraMedium);
-            NativeBridge.offlineBegin(w, h, s.toNative(medium), camera, previous, true);
+            // Camera medium from the replayed scene at the camera position. Recorded frames keep the game's
+            // under-water flag (the point query only refines the water's tint, or finds glass / ice in air);
+            // a keyframe track moves the camera freely, so the query alone decides.
+            int found = NativeBridge.offlineMediumAt(camera[0], camera[1], camera[2]);
+            boolean foundWater = (found & 255) == 3, baseWater = (base.cameraMedium & 255) == 3;
+            int medium;
+            if (!track.isEmpty()) medium = found;
+            else if (camera[19] > .5f) medium = foundWater ? found : baseWater ? base.cameraMedium : 3;
+            else medium = foundWater ? 0 : found;
+            camera[19] = (medium & 255) == 3 ? 1f : 0f;
+            // previous camera in this frame's origin (motion vectors / temporal denoiser across an origin move)
+            float[] prev = previous == null ? null : previous.clone();
+            if (prev != null) { prev[0] += (float)(previousOx - ox); prev[2] += (float)(previousOz - oz); }
+            NativeBridge.offlineBegin(w, h, s.toNative(medium), camera, prev, true);
             RenderQueue.Accumulation acc = RenderQueue.progressive(job, w, h, s);
             last = acc;
             String name = String.format("frame-%05d", f);
@@ -204,7 +283,7 @@ final class Cinema {
                 shown = RenderQueue.denoise(w, h, acc.beauty(), acc.albedo(), acc.normal());
             }
             if (s.png) RenderQueue.writePng(out.resolve(name + ".png"), w, h, shown, cameraFrame != null ? cameraFrame.exposure() : base.exposure);
-            previous = camera;
+            previous = camera; previousOx = ox; previousOz = oz;
             job.progress = (f + 1) / (double)count;
         }
         // effective parameters (of the last frame) plus the sequence; raw frames are the reference, PNGs are denoised

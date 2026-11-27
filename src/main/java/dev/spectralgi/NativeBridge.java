@@ -110,6 +110,8 @@ public final class NativeBridge {
     /** LabPBR _s (spec) and _n (normal) RGBA8 atlases with the block atlas layout (row 0 = top). */
     public static native void pbrAtlas(int width, int height, ByteBuffer spec, ByteBuffer normal);
     public static native void section(int sx, int sy, int sz, ByteBuffer quads, int count);
+    /** Block-atlas rows per unit v (live entity textures appended below the block atlas); 0 = the whole atlas. */
+    public static native void atlasRows(int rows);
     public static native void remove(int sx, int sy, int sz);
     public static native void reset();
     public static native double render(int glPbo, int width, int height, float[] camera,
@@ -145,9 +147,24 @@ public final class NativeBridge {
     public static native void offlineAtlas(int width, int height, ByteBuffer rgba);
     public static native void offlinePbr(int width, int height, ByteBuffer spec, ByteBuffer normal);
     public static native void offlineOrigin(double x, double z);
+    /** Real-time renderer's normalised HDRI as {width, height, r, g, b, ...}, or null without one. */
+    public static native float[] hdriData();
+    /** Offline instance: the snapshot's normalised HDRI (rgb floats); width 0 or null clears it. */
+    public static native void offlineHdri(int width, int height, float[] rgb);
+    /** Offline instance: block atlas rows per unit v (entity textures appended below it); 0 = the whole atlas. */
+    public static native void offlineAtlasRows(int rows);
+    /** Offline instance: medium (material word, 0 air) around a point relative to the origin of the uploaded scene. */
+    public static native int offlineMediumAt(float x, float y, float z);
     /** settings: see OfflineSettings.toNative(); camera blocks as CameraFrame (relative to the origin). */
     public static native void offlineBegin(int width, int height, float[] settings, float[] camera, float[] previous, boolean reset);
     public static native double offlineRender(int samples, int x, int y, int width, int height);
+    /** Adaptive integrator: iterations per candidate and the last efficiency decision ("" for other integrators). */
+    public static native String offlineAdaptive();
+    /** Continue a paused job: its sums (r, g, b, n per pixel), pass count and iteration index (after offlineBegin). */
+    public static native void offlineResume(java.nio.ByteBuffer sum, java.nio.ByteBuffer sumSq, java.nio.ByteBuffer albedo,
+                                            java.nio.ByteBuffer normal, int pass, int iteration);
+    /** Iterations run so far (bidirectional / Adaptive; the seed and radius index of the next one). */
+    public static native int offlineIteration();
     public static native void offlineRead(ByteBuffer sum, ByteBuffer sumSq, ByteBuffer albedo, ByteBuffer normal, ByteBuffer motion);
     public static native void offlineClose();
     /** CPU workers (Embree) running the same offline integrator on the prepared scene; read adds their sums. */
@@ -159,7 +176,7 @@ public final class NativeBridge {
     public static native int offlinePasses();
     /** Denoiser AOVs + motion from a separate GPU first-hit pass (CPU-only renders); the image is not touched. */
     public static native void offlineAov();
-    /** Storage limits hit (GPU + CPU): light vertices beyond 16, VCM vertex buffer, MLT splats beyond 32, VCM copy beyond 16. */
+    /** Reservoir subsampling counts (GPU + CPU, this job): light vertices beyond 16, VCM vertex buffer regrown, MLT splats beyond 31, VCM copy beyond 16. */
     public static native int[] offlineOverflow();
     public static native void offlineCpuRead(ByteBuffer sum, ByteBuffer sumSq, ByteBuffer albedo, ByteBuffer normal);
     /** Intel Open Image Denoise (RT filter, HDR); float RGB buffers, albedo/normal optional (null). */

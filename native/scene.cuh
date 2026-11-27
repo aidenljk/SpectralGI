@@ -9,7 +9,11 @@ constexpr int GI=1, CAUSTICS=2, DISPERSION=4, DENOISE=8, SUN_ONLY=16, REFERENCE=
 constexpr float FAR_RAY=320.f;
 constexpr float PHOTON_SPAN=36.f;
 constexpr float ALBEDO_CAP=.90f;
-constexpr float SUN_COS=.99998895f, MOON_COS=.99998970f;   // 0.27 / 0.26 degree angular radius
+// Key light cones (0.27 / 0.26 degree angular radius), kept as 1 - cos: in float, cos itself has only ~180 ulps
+// across the sun's cone, so cone tests on dot products and cones sampled from cos lost ~1.3% of the sun on the GPU
+// (fast-math rounding put sampled directions just outside the tested cone; review 4).
+constexpr float SUN_1MC=1.105e-5f, MOON_1MC=1.03e-5f;
+constexpr float SUN_COS=1.f-SUN_1MC, MOON_COS=1.f-MOON_1MC;
 constexpr float FILM_IOR=1.45f;
 
 // Camera block layout written by CameraFrame.java.
@@ -25,10 +29,14 @@ struct Surface {
     float alpha,translucency,coverage,area;
     unsigned material,instance,quad,contact;
 };
+// Instance visibility: terrain has every bit; entity sections (real time: animated mobs, players, held items) only
+// VIS_SECONDARY, so the real-time camera rays (mask VIS_PRIMARY) pass through them (vanilla rasterizes entities on
+// top) while shadows, reflections, indirect light and held lights see them. Offline rays use 255 (all visible).
+constexpr unsigned VIS_PRIMARY=1u, VIS_SECONDARY=2u;
 #ifdef SPECTRALGI_OPTIX
-SG Hit trace(V o,V d,float limit=FAR_RAY,unsigned flags=OPTIX_RAY_FLAG_NONE) {
+SG Hit trace(V o,V d,float limit=FAR_RAY,unsigned flags=OPTIX_RAY_FLAG_NONE,unsigned mask=255u) {
     unsigned t=__float_as_uint(-1.f),prim=0,inst=0,uv=0;
-    if(params.scene) optixTrace(params.scene,o,d,.00015f,limit,0.f,255,flags,0,1,0,t,prim,inst,uv);
+    if(params.scene) optixTrace(params.scene,o,d,.00015f,limit,0.f,mask,flags,0,1,0,t,prim,inst,uv);
     return {__uint_as_float(t),prim,inst,uv};
 }
 extern "C" __global__ void __miss__trace() { optixSetPayload_0(__float_as_uint(-1.f)); }
@@ -43,7 +51,9 @@ extern "C" __global__ void __closesthit__trace() {
 #endif
 SG int atlasIndex(float u,float v) {
     int x=min(params.atlasWidth-1,max(0,int(u*params.atlasWidth)));
-    int y=min(params.atlasHeight-1,max(0,int(v*params.atlasHeight)));
+    // Rows per unit v: the block atlas; offline snapshots append entity textures below it (v > 1).
+    const int rows=params.atlasUvHeight>0?params.atlasUvHeight:params.atlasHeight;
+    int y=min(params.atlasHeight-1,max(0,int(v*rows)));
     return y*params.atlasWidth+x;
 }
 SG unsigned texel(float u,float v) {
@@ -157,23 +167,33 @@ SG V sun() { return unit(read3(params.camera+C_SUN)); }
 SG float daylight() { return sat(params.camera[C_DAYLIGHT]); }
 
 // ---------------------------------------------------------------- Sky and key light
-// Kasten-Young air mass reddens the sun near the horizon (Rayleigh-dominated optical depth).
+// Clear-sky direct sunlight: Kasten-Young air mass m and the optical depth per air mass at the R/G/B primaries
+// (Rayleigh .0088 lambda^-4.05 + aerosol, Angstrom beta .04 alpha 1.3, + ozone in green: .12 / .19 / .33),
+// relative to the sun at the zenith (white there). The sun is near white at noon, orange at 10 degrees (m 5.6:
+// .58 .42 .21) and deep red at the horizon, and far dimmer at low elevations than at noon.
 SG V sunTransmittance(float y) {
     float c=sat(y), zenith=acosf(c)*(180.f/PI);
     float m=1.f/(c+.50572f*powf(fmaxf(96.07995f-zenith,.1f),-1.6364f));
     float k=fmaxf(m-1.f,0.f);
-    return vec(expf(-.032f*k),expf(-.075f*k),expf(-.17f*k));
+    return vec(expf(-.12f*k),expf(-.19f*k),expf(-.33f*k));
 }
-SG V sunIrradiance() { return vec(4.5f,4.2f,3.8f)*sunTransmittance(sun().y)*daylight(); }
+// Perpendicular irradiance of the zenith sun. With the sky below this gives the clear-sky energy balance: on a
+// horizontal surface direct sun is ~5-6x the sky's diffuse light at high sun (measured clear skies: diffuse is
+// 10-15% of the total), so sunlit surfaces dominate and shade is clearly darker, as in daylight photographs.
+constexpr float SUN_ZENITH_G=12.6f;
+SG V sunIrradiance() { return vec(13.5f,SUN_ZENITH_G,11.4f)*sunTransmittance(sun().y)*daylight(); }
+// Sky brightness with the sun's elevation (on top of daylight()): the clear sky keeps brightening until the sun is
+// ~30 degrees up instead of reaching full brightness at 11 degrees, so dawn and dusk are dim and noon is bright.
+SG float skyLevel(float sunY) { const float t=sat(sunY*2.f); return .3f+.7f*t*t*(3.f-2.f*t); }
 SG V moonIrradiance() { return vec(.70f,.82f,1.10f)*(.022f*params.camera[C_MOON]); }
 // The sun (or the moon at night) is a small cone light: E = perpendicular irradiance,
 // radiance E/solid over the cone. `bend` is the air-side direction when the cone was
 // refracted into water through a flat surface (zero otherwise).
-struct KeyLight { V dir,E,bend; float cosMax,solid; bool sun; };
+struct KeyLight { V dir,E,bend; float cosMax,solid; bool sun; float oneMinusCos; };
 SG KeyLight keyLight() {
     V s=sun();
-    if(s.y>0.f) return {s,sunIrradiance(),gray(0.f),SUN_COS,2.f*PI*(1.f-SUN_COS),true};
-    return {-s,moonIrradiance(),gray(0.f),MOON_COS,2.f*PI*(1.f-MOON_COS),false};
+    if(s.y>0.f) return {s,sunIrradiance(),gray(0.f),SUN_COS,2.f*PI*SUN_1MC,true,SUN_1MC};
+    return {-s,moonIrradiance(),gray(0.f),MOON_COS,2.f*PI*MOON_1MC,false,MOON_1MC};
 }
 // Inside water, the cone enters through a flat surface: refracted direction, Fresnel
 // transmission and beam compression E_w = E (1-F) cos(i)/cos(t); radiance gains n^2.
@@ -189,7 +209,8 @@ SG KeyLight keyLightIn(Media media) {
     k.dir=unit(vec(k.dir.x*eta,ct,k.dir.z*eta));
     k.E=k.E*((1.f-f.fresnel)*ci/ct);
     k.solid*=ci/(n*n*ct);
-    k.cosMax=1.f-k.solid*(.5f/PI);
+    k.oneMinusCos=k.solid*(.5f/PI);
+    k.cosMax=1.f-k.oneMinusCos;
     return k;
 }
 SG V nightSky(V d) {
@@ -210,7 +231,7 @@ SG V daySky(V d) {
     V horizon=mix3(vec(.66f,.76f,.92f),T*(1.f/fmaxf(T.x,1e-3f))*.95f,glow);
     V base=mix3(horizon,world*.90f+gray(.10f),sqrtf(altitude));
     if(d.y<0.f) base=base*mix3(gray(1.f),gray(.35f),sat(-d.y*4.f)).x;
-    V radiance=base*(.030f+.94f*day);
+    V radiance=base*(.030f+.94f*day*skyLevel(s.y));
     float mu=sat(dot3(d,s));
     if(d.y>-.015f && day>0.f)
         radiance=radiance+vec(1.f,.83f,.62f)*T*((.12f*powf(mu,52.f)+.025f*powf(mu,6.f))*day);
@@ -237,16 +258,28 @@ SG V skyRadiance(V d) {
     if(params.hdri) return radiance+hdriLookup(d)*(params.camera[C_HDRI_GAIN]*(.030f+.94f*daylight()));
     return radiance+daySky(d);
 }
+// Inside the cone: |d - axis|^2 = 2 (1 - cos) <= 2 oneMinusCos (the chord is computed to ~1e-5 relative; dot >= cosMax
+// is not: one float ulp of cos is 0.5% of the cone's width).
+SG bool inKeyCone(const KeyLight& k,V d) { const V c=d-k.dir; return dot3(c,c)<=2.f*k.oneMinusCos; }
 SG V keyRadiance(const KeyLight& k,V d) {
-    if(dot3(d,k.dir)<k.cosMax || (k.sun && d.y<-.015f)) return gray(0.f);
+    if(!inKeyCone(k,d) || (k.sun && d.y<-.015f)) return gray(0.f);
     return k.E*(1.f/k.solid);
 }
-SG V sampleCone(V axis,float cosMax,unsigned& seed) {
-    float c=1.f-random01(seed)*(1.f-cosMax), s=sqrtf(fmaxf(0.f,1.f-c*c)), phi=2.f*PI*random01(seed), sp,cp;
+// Radiance of a direction sampled from the cone (sampleKeyCone): inside by construction, no rim test.
+SG V keyRadianceSampled(const KeyLight& k,V d) {
+    if(k.sun && d.y<-.015f) return gray(0.f);
+    return k.E*(1.f/k.solid);
+}
+// Uniform direction in the cone of half-angle given by oneMinusCos = 1 - cos (built from 1 - cos, not from cos).
+SG V sampleConeOm(V axis,float oneMinusCos,unsigned& seed) {
+    const float om=random01(seed)*oneMinusCos, c=1.f-om, s=sqrtf(fmaxf(0.f,om*(2.f-om)));
+    float phi=2.f*PI*random01(seed), sp,cp;
     sincosf(phi,&sp,&cp);
     Frame f=frameOf(axis);
-    return toWorld(f,vec(s*cp,s*sp,c));
+    return unit(toWorld(f,vec(s*cp,s*sp,c)));
 }
+SG V sampleKeyCone(const KeyLight& k,unsigned& seed) { return sampleConeOm(k.dir,k.oneMinusCos,seed); }
+SG V sampleCone(V axis,float cosMax,unsigned& seed) { return sampleConeOm(axis,1.f-cosMax,seed); }
 
 // -------------------------------------------------- Importance-sampled environment
 SG V envDirection(float u,float v) {
@@ -479,13 +512,15 @@ SG V sampleHenyeyGreenstein(V dir,float g,unsigned& seed) {
 }
 
 // A scattering vertex: surface BSDF or medium phase function.
-struct Scatter { Bsdf bsdf; V wo; float g; bool medium; };
+struct Scatter { Bsdf bsdf; V wo; float g; bool medium; int cell=-1; };   // cell: path-guide slot (offline, guide.cuh)
 
 SG BsdfEval evalScatter(const Scatter& v,V wi) {
     if(v.medium) { float p=henyeyGreenstein(-dot3(v.wo,wi),v.g); return {gray(p),p,gray(0.f)}; }
     return evalBsdf(v.bsdf,v.wo,wi);
 }
 
+SG const float* wavePhase() { return params.wavePhase; }
+SG V waterNormalAt(V n,V p,float time) { return waterNormal(n,p,time,params.wavePhase); }
 SG Bsdf makeBsdf(const Surface& s,V wo) {
     Bsdf m;
     float side=dot3(wo,s.ng)>=0.f?1.f:-1.f;
@@ -494,6 +529,15 @@ SG Bsdf makeBsdf(const Surface& s,V wo) {
     if(dot3(m.ns,wo)<=1e-4f) m.ns=m.ng;
     m.diffuse=s.albedo; m.f0=s.f0; m.alpha=s.alpha; m.translucency=s.translucency;
     m.pSpec=specularProbability(m.diffuse,m.f0,dot3(m.ns,wo));
+    return m;
+}
+// The surface with its original shading normal (no fallback), for transport evaluated from both ends: the
+// fallback above depends on the direction a path arrived from, so a stored ns = ng would make the camera and the
+// light end evaluate different BSDFs at the same vertex. The bidirectional core re-applies the fallback per
+// evaluation from the camera-side direction (bidir::orient), which makes it one function of the direction pair.
+SG Bsdf makeBsdfRaw(const Surface& s,V wo) {
+    Bsdf m=makeBsdf(s,wo);
+    m.ns=s.ns*(dot3(wo,s.ng)>=0.f?1.f:-1.f);
     return m;
 }
 

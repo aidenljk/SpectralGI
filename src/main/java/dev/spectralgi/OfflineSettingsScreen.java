@@ -11,6 +11,8 @@ import net.minecraft.client.gui.screen.option.GameOptionsScreen;
 import net.minecraft.client.gui.tooltip.Tooltip;
 import net.minecraft.client.gui.widget.ButtonWidget;
 import net.minecraft.client.gui.widget.ClickableWidget;
+import net.minecraft.client.gui.widget.TextWidget;
+import net.minecraft.util.Formatting;
 import net.minecraft.screen.ScreenTexts;
 import net.minecraft.text.Text;
 
@@ -31,15 +33,35 @@ final class OfflineSettingsScreen extends GameOptionsScreen {
 
     OfflineSettingsScreen(Screen parent, OfflineSettings ignored) { this(parent, (RenderQueue.Job)null); }
 
+    /** The same settings object in a fresh screen (relayout: the vanilla options layout cannot be rebuilt in place). */
+    private OfflineSettingsScreen(Screen parent, RenderQueue.Job job, OfflineSettings same) {
+        super(parent, MinecraftClient.getInstance().options, Lang.text("spectralgi.offline.title"));
+        this.job = job;
+        this.s = same;
+    }
+
+    private void relayout() { MinecraftClient.getInstance().setScreen(new OfflineSettingsScreen(parent, job, s)); }
+
     private static String on(boolean v) { return Lang.get(v ? "spectralgi.value.on" : "spectralgi.value.off"); }
     private static String l(String key, Object... args) { return Lang.get(key, args); }
     private static int next(int v, int[] values) { for (int i = 0; i < values.length; ++i) if (values[i] == v) return values[(i + 1) % values.length]; return values[0]; }
     private static float next(float v, float[] values) { for (int i = 0; i < values.length; ++i) if (Math.abs(values[i] - v) < 1e-6f) return values[(i + 1) % values.length]; return values[0]; }
 
+    /** Label of the integrator choice of a job (Adaptive or the manual integrator). */
+    static String integratorLabel(OfflineSettings s) {
+        return s.adaptive ? l(s.adaptiveMerging ? "spectralgi.integrator.ADAPTIVE" : "spectralgi.integrator.ADAPTIVE_UNBIASED")
+                          : l("spectralgi.integrator." + s.integrator.name());
+    }
+
     private ClickableWidget option(String key, Function<OfflineSettings, String> value, Consumer<OfflineSettings> change) {
+        return option(key, value, change, false);
+    }
+    /** relayout: the change shows or hides other options (the list is rebuilt). */
+    private ClickableWidget option(String key, Function<OfflineSettings, String> value, Consumer<OfflineSettings> change, boolean relayout) {
         Function<OfflineSettings, Text> label = e -> Text.literal(l("spectralgi.offline." + key) + ": " + value.apply(e));
         ButtonWidget b = ButtonWidget.builder(label.apply(s), w -> {
             change.accept(s);
+            if (relayout) { relayout(); return; }
             w.setMessage(label.apply(s));
             refreshEstimator();
         }).width(150).build();
@@ -47,60 +69,105 @@ final class OfflineSettingsScreen extends GameOptionsScreen {
         return b;
     }
 
+    private void section(String key, List<ClickableWidget> options) {
+        if (options.isEmpty()) return;
+        TextWidget header = new TextWidget(310, 16, Text.literal(l("spectralgi.offline.section." + key)).formatted(Formatting.GOLD), textRenderer);
+        body.addWidgetEntry(header, null);
+        body.addAll(options);
+    }
+
+    /**
+     * Hierarchy: the integrator mode first (Adaptive by default; Manual reveals the integrator), then only the
+     * options the chosen integrator uses, then output, scene and media.
+     */
     @Override
     protected void addOptions() {
-        List<ClickableWidget> w = new ArrayList<>();
-        w.add(option("integrator", e -> l("spectralgi.integrator." + e.integrator.name()),
-                e -> e.integrator = OfflineSettings.Integrator.values()[(e.integrator.ordinal() + 1) % OfflineSettings.Integrator.values().length]));
-        w.add(option("estimator", e -> l(e.strict ? "spectralgi.estimator.strict" : "spectralgi.estimator.consistent"), e -> e.strict = !e.strict));
-        w.add(option("samples", e -> e.samples == 0 ? l("spectralgi.value.unlimited") : "" + e.samples,
+        OfflineSettings.Integrator in = s.integrator;
+        boolean manual = !s.adaptive;
+        boolean pt = manual && (in == OfflineSettings.Integrator.PATH || in == OfflineSettings.Integrator.BRANCHED);
+        boolean merging = s.adaptive ? s.adaptiveMerging
+                : in == OfflineSettings.Integrator.VCM || in == OfflineSettings.Integrator.PPM || in == OfflineSettings.Integrator.SPPM;
+
+        List<ClickableWidget> integ = new ArrayList<>();
+        integ.add(option("mode", e -> l(e.adaptive ? "spectralgi.mode.ADAPTIVE" : "spectralgi.mode.MANUAL"), e -> e.adaptive = !e.adaptive, true));
+        if (s.adaptive) {
+            integ.add(option("adaptive_estimator", e -> l(e.adaptiveMerging ? "spectralgi.adaptive.consistent" : "spectralgi.adaptive.unbiased"),
+                    e -> e.adaptiveMerging = !e.adaptiveMerging, true));
+        } else {
+            integ.add(option("integrator", e -> l("spectralgi.integrator." + e.integrator.name()),
+                    e -> e.integrator = OfflineSettings.Integrator.values()[(e.integrator.ordinal() + 1) % OfflineSettings.Integrator.values().length], true));
+            integ.add(option("estimator", e -> l(e.strict ? "spectralgi.estimator.strict" : "spectralgi.estimator.consistent"), e -> e.strict = !e.strict, true));
+        }
+        section("integrator", integ);
+
+        List<ClickableWidget> tune = new ArrayList<>();
+        if (manual) {
+            if (!s.strict) tune.add(option("depth", e -> e.maxDepth == 0 ? l("spectralgi.value.roulette") : "" + e.maxDepth,
+                    e -> e.maxDepth = next(e.maxDepth, new int[]{0, 2, 4, 8, 16, 32, 64})));
+            tune.add(option("rr", e -> "" + e.rrDepth, e -> e.rrDepth = e.rrDepth >= 8 ? 1 : e.rrDepth + 1));
+        }
+        if (pt) {
+            tune.add(option("lights", e -> "" + e.lightSamples, e -> e.lightSamples = next(e.lightSamples, new int[]{1, 2, 4, 8, 16})));
+            tune.add(option("manifold", e -> on(e.manifold), e -> e.manifold = !e.manifold));
+        }
+        if (manual && in == OfflineSettings.Integrator.BRANCHED) {
+            tune.add(option("branching", e -> e.bsdfSplits <= 1 ? l("spectralgi.value.off") : e.bsdfSplits + " x / " + e.splitDepth,
+                    e -> { if (e.bsdfSplits >= 4 && e.splitDepth >= 3) { e.bsdfSplits = 2; e.splitDepth = 1; }
+                           else if (e.splitDepth < 3) e.splitDepth++; else { e.bsdfSplits++; e.splitDepth = 1; } }));
+            tune.add(option("budget", e -> "" + e.splitBudget, e -> e.splitBudget = next(e.splitBudget, new int[]{2, 4, 8, 16, 32, 64})));
+        }
+        if (merging) {
+            tune.add(option("merge_radius", e -> String.format("%.3f", e.mergeRadius), e -> e.mergeRadius = next(e.mergeRadius, new float[]{.01f, .02f, .05f, .1f, .2f, .5f})));
+            tune.add(option("merge_alpha", e -> String.format("%.2f", e.mergeAlpha), e -> e.mergeAlpha = next(e.mergeAlpha, new float[]{.5f, .67f, .75f, .9f})));
+        }
+        if (manual && in == OfflineSettings.Integrator.MLT)
+            tune.add(option("large_step", e -> String.format("%.2f", e.largeStep), e -> e.largeStep = next(e.largeStep, new float[]{.1f, .2f, .3f, .5f})));
+        if (manual && !s.strict)
+            tune.add(option("clamp", e -> e.clampRadiance == 0 ? l("spectralgi.value.off") : String.format("%.0f", e.clampRadiance),
+                    e -> e.clampRadiance = next(e.clampRadiance, new float[]{0f, 10f, 30f, 100f})));
+        section(s.adaptive ? "adaptive" : "integrator_options", tune);
+
+        List<ClickableWidget> stop = new ArrayList<>();
+        stop.add(option("samples", e -> e.samples == 0 ? l("spectralgi.value.unlimited") : "" + e.samples,
                 e -> e.samples = next(e.samples, new int[]{16, 64, 256, 1024, 4096, 16384, 0})));
-        w.add(option("time", e -> e.timeLimit == 0 ? l("spectralgi.value.none") : e.timeLimit + " s",
+        stop.add(option("time", e -> e.timeLimit == 0 ? l("spectralgi.value.none") : e.timeLimit + " s",
                 e -> e.timeLimit = next(e.timeLimit, new int[]{0, 30, 60, 300, 900, 1800, 3600, 7200})));
-        w.add(option("noise", e -> e.noiseThreshold == 0 ? l("spectralgi.value.off") : String.format("%.3f", e.noiseThreshold),
+        stop.add(option("noise", e -> e.noiseThreshold == 0 ? l("spectralgi.value.off") : String.format("%.3f", e.noiseThreshold),
                 e -> e.noiseThreshold = next(e.noiseThreshold, new float[]{0f, .1f, .05f, .02f, .01f, .005f})));
-        w.add(option("devices", e -> l("spectralgi.devices." + e.devices.name()),
+        stop.add(option("devices", e -> l("spectralgi.devices." + e.devices.name()),
                 e -> e.devices = OfflineSettings.Devices.values()[(e.devices.ordinal() + 1) % OfflineSettings.Devices.values().length]));
-        w.add(option("depth", e -> e.maxDepth == 0 || e.strict ? l("spectralgi.value.roulette") : "" + e.maxDepth,
-                e -> e.maxDepth = next(e.maxDepth, new int[]{0, 2, 4, 8, 16, 32, 64})));
-        w.add(option("rr", e -> "" + e.rrDepth, e -> e.rrDepth = e.rrDepth >= 8 ? 1 : e.rrDepth + 1));
-        w.add(option("lights", e -> "" + e.lightSamples, e -> e.lightSamples = next(e.lightSamples, new int[]{1, 2, 4, 8, 16})));
-        w.add(option("branching", e -> e.bsdfSplits <= 1 ? l("spectralgi.value.off") : e.bsdfSplits + " x / " + e.splitDepth,
-                e -> { if (e.bsdfSplits >= 4 && e.splitDepth >= 3) { e.bsdfSplits = 1; e.splitDepth = 0; }
-                       else if (e.bsdfSplits <= 1) { e.bsdfSplits = 2; e.splitDepth = 1; }
-                       else if (e.splitDepth < 3) e.splitDepth++; else { e.bsdfSplits++; e.splitDepth = 1; } }));
-        w.add(option("budget", e -> "" + e.splitBudget, e -> e.splitBudget = next(e.splitBudget, new int[]{2, 4, 8, 16, 32, 64})));
-        w.add(option("denoiser", e -> l("spectralgi.offline.denoiser." + e.denoiser.name()),
+        section("budget", stop);
+
+        List<ClickableWidget> out = new ArrayList<>();
+        out.add(option("denoiser", e -> l("spectralgi.offline.denoiser." + e.denoiser.name()),
                 e -> e.denoiser = OfflineSettings.Denoiser.values()[(e.denoiser.ordinal() + 1) % OfflineSettings.Denoiser.values().length]));
-        w.add(option("volumes", e -> on(e.volumes), e -> e.volumes = !e.volumes));
-        w.add(option("fog", e -> e.fogDensity == 0 ? l("spectralgi.value.off") : String.format("%.3f", e.fogDensity),
-                e -> e.fogDensity = next(e.fogDensity, new float[]{0f, .005f, .01f, .02f, .04f, .08f})));
-        w.add(option("fog_height", e -> String.format("%.0f", e.fogHeight), e -> e.fogHeight = next(e.fogHeight, new float[]{48f, 56f, 64f, 72f, 80f, 96f})));
-        w.add(option("fog_falloff", e -> String.format("%.0f", e.fogFalloff), e -> e.fogFalloff = next(e.fogFalloff, new float[]{2f, 4f, 8f, 16f, 32f})));
-        w.add(option("fog_g", e -> String.format("%.2f", e.fogAnisotropy), e -> e.fogAnisotropy = next(e.fogAnisotropy, new float[]{0f, .3f, .6f, .75f, .9f})));
-        w.add(option("turbidity", e -> String.format("%.3f", e.waterTurbidity), e -> e.waterTurbidity = next(e.waterTurbidity, new float[]{0f, .006f, .012f, .025f, .05f})));
-        w.add(option("dispersion", e -> on(e.dispersion), e -> e.dispersion = !e.dispersion));
-        w.add(option("water_dispersion", e -> on(e.waterDispersion), e -> e.waterDispersion = !e.waterDispersion));
-        w.add(option("manifold", e -> on(e.manifold), e -> e.manifold = !e.manifold));
-        w.add(option("prebake", e -> on(e.prebake), e -> e.prebake = !e.prebake));
-        w.add(option("merge_radius", e -> String.format("%.3f", e.mergeRadius), e -> e.mergeRadius = next(e.mergeRadius, new float[]{.01f, .02f, .05f, .1f, .2f, .5f})));
-        w.add(option("merge_alpha", e -> String.format("%.2f", e.mergeAlpha), e -> e.mergeAlpha = next(e.mergeAlpha, new float[]{.5f, .67f, .75f, .9f})));
-        w.add(option("large_step", e -> String.format("%.2f", e.largeStep), e -> e.largeStep = next(e.largeStep, new float[]{.1f, .2f, .3f, .5f})));
-        w.add(option("clamp", e -> e.clampRadiance == 0 ? l("spectralgi.value.off") : String.format("%.0f", e.clampRadiance),
-                e -> e.clampRadiance = next(e.clampRadiance, new float[]{0f, 10f, 30f, 100f})));
-        w.add(option("resolution", e -> e.width == 0 ? l("spectralgi.value.display") : e.width + "x" + e.height, e -> {
+        out.add(option("resolution", e -> e.width == 0 ? l("spectralgi.value.display") : e.width + "x" + e.height, e -> {
             int[][] sizes = {{0, 0}, {1280, 720}, {1920, 1080}, {2560, 1440}, {2560, 1600}, {3840, 2160}};
             int i = 0; while (i < sizes.length && !(sizes[i][0] == e.width && sizes[i][1] == e.height)) ++i;
             int[] n = sizes[(i + 1) % sizes.length]; e.width = n[0]; e.height = n[1]; }));
-        w.add(option("gi_range", e -> l("spectralgi.value.chunks", e.giRange), e -> e.giRange = e.giRange >= 24 ? 2 : e.giRange + 2));
-        w.add(option("filter", e -> String.format("%.1f", e.filterRadius), e -> e.filterRadius = e.filterRadius >= 2.5f ? .5f : e.filterRadius + .5f));
-        w.add(option("fps", e -> "" + e.fps, e -> e.fps = next(e.fps, new int[]{24, 25, 30, 48, 60})));
-        w.add(option("exr", e -> on(e.exr), e -> e.exr = !e.exr));
-        w.add(option("png", e -> on(e.png), e -> e.png = !e.png));
-        w.add(option("seed", e -> "" + e.seed, e -> e.seed = e.seed % 16 + 1));
-        body.addAll(w);
-    }
+        out.add(option("filter", e -> String.format("%.1f", e.filterRadius), e -> e.filterRadius = e.filterRadius >= 2.5f ? .5f : e.filterRadius + .5f));
+        out.add(option("fps", e -> "" + e.fps, e -> e.fps = next(e.fps, new int[]{24, 25, 30, 48, 60})));
+        out.add(option("exr", e -> on(e.exr), e -> e.exr = !e.exr));
+        out.add(option("png", e -> on(e.png), e -> e.png = !e.png));
+        out.add(option("seed", e -> "" + e.seed, e -> e.seed = e.seed % 16 + 1));
+        section("output", out);
 
+        List<ClickableWidget> scene = new ArrayList<>();
+        scene.add(option("gi_range", e -> l("spectralgi.value.chunks", e.giRange), e -> e.giRange = e.giRange >= 24 ? 2 : e.giRange + 2));
+        scene.add(option("volumes", e -> on(e.volumes), e -> e.volumes = !e.volumes));
+        scene.add(option("fog", e -> e.fogDensity == 0 ? l("spectralgi.value.off") : String.format("%.3f", e.fogDensity),
+                e -> e.fogDensity = next(e.fogDensity, new float[]{0f, .005f, .01f, .02f, .04f, .08f}), true));
+        if (s.fogDensity > 0) {
+            scene.add(option("fog_height", e -> String.format("%.0f", e.fogHeight), e -> e.fogHeight = next(e.fogHeight, new float[]{48f, 56f, 64f, 72f, 80f, 96f})));
+            scene.add(option("fog_falloff", e -> String.format("%.0f", e.fogFalloff), e -> e.fogFalloff = next(e.fogFalloff, new float[]{2f, 4f, 8f, 16f, 32f})));
+            scene.add(option("fog_g", e -> String.format("%.2f", e.fogAnisotropy), e -> e.fogAnisotropy = next(e.fogAnisotropy, new float[]{0f, .3f, .6f, .75f, .9f})));
+        }
+        scene.add(option("turbidity", e -> String.format("%.3f", e.waterTurbidity), e -> e.waterTurbidity = next(e.waterTurbidity, new float[]{0f, .006f, .012f, .025f, .05f})));
+        scene.add(option("dispersion", e -> on(e.dispersion), e -> e.dispersion = !e.dispersion));
+        scene.add(option("water_dispersion", e -> on(e.waterDispersion), e -> e.waterDispersion = !e.waterDispersion));
+        scene.add(option("prebake", e -> on(e.prebake), e -> e.prebake = !e.prebake));
+        section("scene", scene);
+    }
     private Text estimator = Text.empty();
     private void refreshEstimator() {
         estimator = Text.literal(l("spectralgi.offline.class", l("spectralgi.class." + s.estimatorKey()))

@@ -88,6 +88,15 @@ __declspec(dllexport) int ngxb_create(unsigned width, unsigned height, unsigned 
     // Roughness travels in the normals texture's alpha channel.
     create.Feature.InRoughnessMode = NVSDK_NGX_DLSS_Roughness_Mode_Packed;
     create.Feature.InUseHWDepth = NVSDK_NGX_DLSS_Depth_Type_Linear;
+    // DLSS 4.5 Ray Reconstruction (SDK 310.9.x): preset F = "RR2", the second-generation transformer model, for
+    // every quality mode. Set explicitly: the "default" preset may change with a driver OTA.
+    const char* presets[6] = {NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_DLAA,
+                              NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Quality,
+                              NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Balanced,
+                              NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance,
+                              NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance,
+                              NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraQuality};
+    for (const char* p : presets) NVSDK_NGX_Parameter_SetUI(params, p, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F);
     return ok(NGX_CUDA_CREATE_DLSSD_EXT(&feature, params, &create), "DLSS-RR create") ? 1 : 0;
 }
 

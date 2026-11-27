@@ -44,6 +44,8 @@ final class Settings {
         return value == null ? fallback : Boolean.parseBoolean(value.trim());
     }
 
+    static boolean has(String name) { return raw(name) != null; }
+
     static void put(String name, Object value) { stored.setProperty(name, String.valueOf(value)); }
 
     static void remove(String name) { stored.remove(name); }

@@ -76,7 +76,7 @@ final class RenderQueueScreen extends Screen {
             RenderQueue.Job job = jobs.get(i);
             context.fill(left, y, left + rowWidth(), y + ROW - 2, i == hovered ? 0x50FFFFFF : 0x30000000);
             context.drawTextWithShadow(textRenderer, Text.literal(textRenderer.trimToWidth(job.id, room)), left + 4, y + 3, 0xFFFFFF);
-            String status = Lang.get("spectralgi.queue.status." + job.status) + "  ·  " + Lang.get("spectralgi.integrator." + job.settings.integrator.name())
+            String status = Lang.get("spectralgi.queue.status." + job.status) + "  ·  " + OfflineSettingsScreen.integratorLabel(job.settings)
                     + "  ·  " + job.samples + " spp" + (job.progress > 0 ? String.format("  ·  %.0f%%", job.progress * 100) : "")
                     + "  ·  " + Lang.get("spectralgi.class." + job.settings.estimatorKey()) + (job.message.isEmpty() ? "" : "  ·  " + job.message);
             context.drawTextWithShadow(textRenderer, Text.literal(textRenderer.trimToWidth(status, room)), left + 4, y + 14, 0xA0A0A0);

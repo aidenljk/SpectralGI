@@ -110,6 +110,9 @@ struct CpuScene {
     std::vector<float> rgbTable, emitterCdf; std::vector<unsigned> emitterHash; unsigned hashMask=0;
     float camera[32]{}; int width=0, height=0, flags=0;
     OfflineParams settings{};
+    std::vector<F4> hdri; int hdriW=0, hdriH=0;     // the GPU's normalised HDRI (same sky on both devices)
+    int atlasUvRows=0;                               // block atlas rows per unit v (entity textures below)
+    float wavePhase[WAVE_PHASES]{};
 };
 
 // ---- Embree (embree4.dll, C API loaded at run time)
@@ -173,9 +176,10 @@ static std::vector<F4> cSum, cSq, cAlb, cNor;
 static std::vector<std::thread> workers;
 static std::atomic<bool> stopWorkers{false};
 static std::atomic<unsigned> nextPass{0};
+static std::atomic<unsigned> arrived{0};        // path tracing: workers done with the current pass (generation barrier)
 static std::mutex readLock;
 static std::thread advancedThread;
-static std::atomic<unsigned> cpuDrops[4];       // CPU storage limits hit (MLT light vertices, splats)
+static std::atomic<unsigned> cpuDrops[4];       // CPU reservoirs that subsampled (MLT light vertices, splats), per job
 static V sceneCenter; static float sceneRadius=1.f;
 
 static void buildEmbree(const std::string& dir) {
@@ -225,16 +229,18 @@ static void worker(unsigned id,unsigned threads) {
                 OfflineAov aov{gray(0.f),gray(0.f),gray(0.f),false};
                 V c=finite3(offlineSample(EmbreeTracer{},cameraOrigin(),dir,medium,seed,&aov));
                 if (cpuOffline.clampRadiance>0.f && !cpuOffline.strict) { const float m=maximum(c); if (m>cpuOffline.clampRadiance) c=c*(cpuOffline.clampRadiance/m); }
-                const float lum=luminance(c);
                 std::lock_guard<std::mutex> guard(readLock);
                 F4& s=cSum[at]; s.x+=c.x; s.y+=c.y; s.z+=c.z; s.w+=1.f;
-                F4& q=cSq[at]; q.x+=lum*lum; q.y+=lum; q.w+=1.f;
+                F4& q=cSq[at]; q.x+=c.x*c.x; q.y+=c.y*c.y; q.z+=c.z*c.z; q.w+=1.f;
                 F4& a=cAlb[at]; F4& n=cNor[at];
                 if (aov.valid) { a.x+=aov.albedo.x; a.y+=aov.albedo.y; a.z+=aov.albedo.z; n.x+=aov.normal.x; n.y+=aov.normal.y; n.z+=aov.normal.z; }
                 a.w+=1.f; n.w+=1.f;
             }
         }
-        if (id==0) nextPass.fetch_add(1);
+        // Generation barrier: the pass counter advances only when EVERY worker has finished its rows of this pass
+        // (the last one to arrive advances it), so "N passes" means N samples in every pixel.
+        if (stopWorkers.load()) break;
+        if (arrived.fetch_add(1)+1==threads) { arrived.store(0); nextPass.fetch_add(1); }
         else while (nextPass.load()==pass && !stopWorkers.load()) std::this_thread::yield();
     }
 }
@@ -268,12 +274,15 @@ static void aovPass(int threads) {
 // Publishes an estimate (rgb per pixel) as `count` samples (the accumulation the queue reads). The noise statistics
 // (sum of squares, sum, number of independent estimates) come from the integrator: per-iteration estimates for SPPM,
 // per-chain estimates for MLT (the published image itself is not an average of independent samples).
-static void publish(const std::vector<V>& estimate,float count,const std::vector<double>& s2,const std::vector<double>& s1,float n) {
+// (Moments: Q = n (mean^2 + (n-1) V) of n independent estimates per channel, so the queue's per-channel formula
+// (Q/n - mean^2) / (n-1) gives back V, the variance of the published mean.)
+static void publish(const std::vector<V>& estimate,float count,const std::vector<V>& variance,float n) {
     std::lock_guard<std::mutex> guard(readLock);
     for (size_t i=0;i<estimate.size();++i) {
-        const V c=finite3(estimate[i]);
+        const V c=finite3(estimate[i]), v=finite3(variance[i]);
+        const V q=(c*c+v*(n-1.f))*n;
         cSum[i]={c.x*count,c.y*count,c.z*count,count};
-        cSq[i]={float(s2[i]),float(s1[i]),0.f,n};
+        cSq[i]={q.x,q.y,q.z,n};
     }
 }
 
@@ -294,9 +303,9 @@ static void advancedDriver(int threads) {
             if (stopWorkers.load()) break;
             std::lock_guard<std::mutex> guard(readLock);
             for (int i=0;i<pixels;++i) {
-                const V c=finite3(img[i]); const float lum=luminance(c);
+                const V c=finite3(img[i]);
                 F4& s=cSum[i]; s.x+=c.x; s.y+=c.y; s.z+=c.z; s.w+=1.f;
-                F4& q=cSq[i]; q.x+=lum*lum; q.y+=lum; q.w+=1.f;
+                F4& q=cSq[i]; q.x+=c.x*c.x; q.y+=c.y*c.y; q.z+=c.z*c.z; q.w+=1.f;
             }
             nextPass.fetch_add(1);
         }
@@ -308,14 +317,16 @@ static void advancedDriver(int threads) {
             bidir::sppmIteration(EmbreeTracer{},L,cam,it,hash32(seed+unsigned(it)*7919u),threads,px,emitted,stopWorkers);
             if (stopWorkers.load()) break;
             const float n=float(it+1);
-            std::vector<double> s2(static_cast<size_t>(pixels)), s1(static_cast<size_t>(pixels));
+            std::vector<V> var(static_cast<size_t>(pixels));
             for (int i=0;i<pixels;++i) {
                 const bidir::SppmPixel& p=px[i];
                 const V indirect=p.r2>0.f && emitted>0?p.tau*(1.f/(float(emitted)*PI*p.r2)):gray(0.f);
                 est[i]=p.direct*(1.f/n)+indirect;
-                s2[i]=p.inst2; s1[i]=p.inst;
+                float v[3];
+                for (int c=0;c<3;++c) v[c]=n>1.f?float(std::max(0.0,p.inst2[c]/n-(p.inst[c]/n)*(p.inst[c]/n))/(n-1.0)):0.f;
+                var[i]=vec(v[0],v[1],v[2]);
             }
-            publish(est,n,s2,s1,n);
+            publish(est,n,var,n);
             nextPass.fetch_add(1);
         }
     } else if (mode==6) {
@@ -333,11 +344,27 @@ static void advancedDriver(int threads) {
         // Normalisation b = E[f] keeps being estimated from every large step (independent uniform samples), so its
         // error vanishes with the run instead of staying at the bootstrap's. A zero bootstrap is not the end: chains
         // with f = 0 accept the first non-zero proposal and the large steps find the light.
-        double bootTotal=0; for (float v : f) bootTotal+=std::isfinite(v)?std::max(0.f,v):0.f;
+        // Target cap (bidir::mltTarget) from the even bootstrap samples; the odd ones estimate b' and seed the chains.
+        {
+            std::vector<float> even;
+            for (int i=0;i<boot;i+=2) if (f[size_t(i)]>0.f && std::isfinite(f[size_t(i)])) even.push_back(f[size_t(i)]);
+            cpuOffline.mltCap=0.f;
+            if (even.size()>=200) {
+                const size_t k=size_t(.99*double(even.size()));
+                std::nth_element(even.begin(),even.begin()+std::ptrdiff_t(k),even.end());
+                cpuOffline.mltCap=4.f*even[k];
+            }
+        }
+        double bootTotal=0, bootSq=0; int bootUsed=0;
+        for (int i=0;i<boot;++i) {
+            double x=std::isfinite(f[size_t(i)])?std::max(0.f,f[size_t(i)]):0.f;
+            if (cpuOffline.mltCap>0.f) x=std::min(x,double(cpuOffline.mltCap));
+            if (i&1) { bootTotal+=x; bootSq+=x*x; ++bootUsed; f[size_t(i)]=float(x); } else f[size_t(i)]=0.f;
+        }
         std::vector<double> cdf(static_cast<size_t>(boot));
-        double acc=0; for (int i=0;i<boot;++i) { acc+=std::isfinite(f[i])?std::max(0.f,f[i]):0.f; cdf[i]=bootTotal>0?acc/bootTotal:double(i+1)/boot; }
+        double acc=0; for (int i=0;i<boot;++i) { acc+=f[i]; cdf[i]=bootTotal>0?acc/bootTotal:double(i+1)/boot; }
         const int chains=threads;
-        struct Chain { std::mutex lock; std::vector<V> img; long long mutations=0; double largeSum=0; long long largeCount=0; };
+        struct Chain { std::mutex lock; std::vector<V> img; long long mutations=0; double largeSum=0, largeSq=0; long long largeCount=0; };
         std::vector<Chain> state(static_cast<size_t>(chains));
         for (auto& ch : state) ch.img.assign(size_t(pixels),gray(0.f));
         std::vector<V> est(static_cast<size_t>(pixels));
@@ -349,7 +376,7 @@ static void advancedDriver(int threads) {
             bidir::Primary ps; ps.rng.s=hash32(seed^unsigned(std::min(start,boot-1))*0x85ebca6bu); ps.largeProb=cpuOffline.largeStep;
             ps.start(true);
             bidir::SplatList<bidir::MLT_SPLATS> cur, prop;
-            float fc=bidir::mltEvaluate(EmbreeTracer{},L,cam,ps,cur);
+            float fc=bidir::mltTarget(bidir::mltEvaluate(EmbreeTracer{},L,cam,ps,cur));
             ps.accept();
             bidir::Rng chainRng{hash32(seed*0x27d4eb2fu+unsigned(c))};
             ps.rng.s=chainRng.seed();
@@ -362,10 +389,10 @@ static void advancedDriver(int threads) {
                 for (int k=0;k<4096;++k) {
                     const bool large=chainRng.next()<cpuOffline.largeStep;
                     ps.start(large);
-                    const float fp=bidir::mltEvaluate(EmbreeTracer{},L,cam,ps,prop);
-                    if (prop.dropped) cpuDrops[2]+=unsigned(prop.dropped);
-                    if (prop.droppedVertices) cpuDrops[0]+=unsigned(prop.droppedVertices);
-                    if (large) { ch.largeSum+=std::isfinite(fp)?std::max(0.f,fp):0.f; ++ch.largeCount; }
+                    const float fp=bidir::mltTarget(bidir::mltEvaluate(EmbreeTracer{},L,cam,ps,prop));
+                    if (prop.subsampled) cpuDrops[2]+=unsigned(prop.subsampled);
+                    if (prop.subsampledVertices) cpuDrops[0]+=unsigned(prop.subsampledVertices);
+                    if (large) { const double x=std::isfinite(fp)?std::max(0.f,fp):0.f; ch.largeSum+=x; ch.largeSq+=x*x; ++ch.largeCount; }
                     const float a=fc>0.f?fminf(1.f,fp/fc):1.f;
                     if (fp>0.f) for (int q=0;q<prop.n;++q) { const auto& s=prop.s[q]; const V c=s.rgb*(a/fp); bidir::filteredSplat(s.x,s.y,W,H,[&](int i,int j,float wgt) { img[size_t(j)*W+i]=img[size_t(j)*W+i]+c*wgt; }); }
                     if (fc>0.f) for (int q=0;q<cur.n;++q) { const auto& s=cur.s[q]; const V c=s.rgb*((1.f-a)/fc); bidir::filteredSplat(s.x,s.y,W,H,[&](int i,int j,float wgt) { img[size_t(j)*W+i]=img[size_t(j)*W+i]+c*wgt; }); }
@@ -374,35 +401,41 @@ static void advancedDriver(int threads) {
                 ch.mutations+=4096;
             }
         });
-        // publish once per second: I_j = pixels * b / M * sum_j, b from the bootstrap and all large steps so far
+        // publish once per second: I_j = A * b / M * sum_j (A: film area incl. the filter margin), b from the
+        // bootstrap and all large steps so far. Noise: the chains' estimates e_c = A b / M_c img_c weighted by their
+        // mutation counts M_c (the published mean is exactly that weighted mean; chain variance ~ 1/M_c), plus the
+        // relative variance of b, which every chain shares and their spread cannot show.
+        const double area=cam.filmArea();
         while (!stopWorkers.load()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1000));
             std::vector<V> sum(static_cast<size_t>(pixels),gray(0.f));
-            std::vector<double> s1(static_cast<size_t>(pixels)), s2(static_cast<size_t>(pixels));
-            long long m=0, largeCount=0; double largeSum=0; int active=0;
+            long long m=0, largeCount=0; double largeSum=0, largeSq=0; int active=0;
             std::vector<std::vector<V>> snap(static_cast<size_t>(chains));
             std::vector<long long> mc(static_cast<size_t>(chains));
             for (int c=0;c<chains;++c) {
                 std::lock_guard<std::mutex> guard(state[size_t(c)].lock);
                 snap[size_t(c)]=state[size_t(c)].img; mc[size_t(c)]=state[size_t(c)].mutations;
-                largeSum+=state[size_t(c)].largeSum; largeCount+=state[size_t(c)].largeCount;
+                largeSum+=state[size_t(c)].largeSum; largeSq+=state[size_t(c)].largeSq; largeCount+=state[size_t(c)].largeCount;
             }
             for (long long v : mc) { m+=v; active+=v>0; }
             if (m<=0) continue;
-            const double b=(bootTotal+largeSum)/double(boot+largeCount);
-            const float scale=float(double(pixels)*b/double(m));
-            for (int c=0;c<chains;++c) {
+            const double nb=double(bootUsed+largeCount), b=(bootTotal+largeSum)/nb;
+            const double relVarB=b>0?std::max(0.0,(bootSq+largeSq)/nb-b*b)/(nb*b*b):0.0;
+            const float scale=float(area*b/double(m));
+            for (int c=0;c<chains;++c) if (mc[size_t(c)]>0) for (int i=0;i<pixels;++i) sum[size_t(i)]=sum[size_t(i)]+snap[size_t(c)][size_t(i)];
+            for (int i=0;i<pixels;++i) est[size_t(i)]=sum[size_t(i)]*scale;
+            std::vector<V> var(static_cast<size_t>(pixels),gray(0.f));
+            if (active>1) for (int c=0;c<chains;++c) {
                 if (mc[size_t(c)]<=0) continue;
-                const double cs=double(pixels)*b/double(mc[size_t(c)]);
+                const double cs=area*b/double(mc[size_t(c)]), wc=double(mc[size_t(c)])/double(m);
                 for (int i=0;i<pixels;++i) {
-                    const V& v=snap[size_t(c)][size_t(i)];
-                    sum[size_t(i)]=sum[size_t(i)]+v;
-                    const double e=luminance(v)*cs; s1[size_t(i)]+=e; s2[size_t(i)]+=e*e;
+                    const V d=snap[size_t(c)][size_t(i)]*float(cs)-est[size_t(i)];
+                    var[size_t(i)]=var[size_t(i)]+d*d*float(wc/double(active-1));
                 }
             }
-            for (int i=0;i<pixels;++i) est[size_t(i)]=sum[size_t(i)]*scale;
+            for (int i=0;i<pixels;++i) var[size_t(i)]=var[size_t(i)]+est[size_t(i)]*est[size_t(i)]*float(relVarB);
             const float perPixel=float(std::max(1ll,m/std::max(1,pixels)));       // unit: mutations per pixel
-            publish(est,perPixel,s2,s1,float(std::max(1,active)));
+            publish(est,perPixel,var,float(std::max(1,active)));
             nextPass.store(unsigned(perPixel));
         }
         for (auto& th : pool) th.join();
@@ -435,6 +468,9 @@ void cpuStart(CpuScene&& scene,int threads,const std::string& dir) {
     params.lightCells=cpu.cells.empty()?nullptr:cpu.cells.data();
     std::copy(cpu.lightOrigin,cpu.lightOrigin+3,params.lightOrigin);
     params.env=cpu.env.data(); params.envCdf=cpu.envCdf.data();
+    if (cpu.hdriW>0 && !cpu.hdri.empty()) { params.hdri=cpu.hdri.data(); params.hdriWidth=cpu.hdriW; params.hdriHeight=cpu.hdriH; }
+    params.atlasUvHeight=cpu.atlasUvRows;
+    std::copy(cpu.wavePhase,cpu.wavePhase+WAVE_PHASES,params.wavePhase);
     params.width=cpu.width; params.height=cpu.height; params.flags=cpu.flags; params.bounces=12;
     std::copy(cpu.camera,cpu.camera+32,params.camera); std::copy(cpu.camera,cpu.camera+32,params.previous);
     params.scene=1;
@@ -443,6 +479,14 @@ void cpuStart(CpuScene&& scene,int threads,const std::string& dir) {
     cpuOffline.emitterCdf=cpu.emitterCdf.empty()?nullptr:cpu.emitterCdf.data();
     cpuOffline.emitterHash=cpu.emitterHash.empty()?nullptr:cpu.emitterHash.data();
     cpuOffline.hashMask=cpu.hashMask;
+    // device-side state of the GPU job never reaches the workers (they run unguided, uncapped)
+    cpuOffline.guide=0; cpuOffline.guideTrain=0; cpuOffline.ptImage=0; cpuOffline.candidate=-1; cpuOffline.mltCap=0.f;
+    cpuOffline.guideKeys=nullptr; cpuOffline.guideAccP=nullptr; cpuOffline.guideAccC=cpuOffline.guideAccL=cpuOffline.guideProbC=cpuOffline.guideProbL=nullptr;
+    cpuOffline.guideAlphaC=cpuOffline.guideAlphaL=cpuOffline.guideImp=nullptr; cpuOffline.guideMask=0;
+    cpuOffline.discAcc=nullptr; cpuOffline.discProb=nullptr; cpuOffline.discAlpha=1.f;
+    cpuOffline.candStats=nullptr; cpuOffline.techStats=nullptr;
+    // Adaptive is a GPU driver; CPU workers of such a job add unguided path-tracing samples (unbiased; merged by count)
+    if (cpuOffline.integrator==7) cpuOffline.integrator=0;
     params.offline=&cpuOffline;
     const size_t pixels=size_t(cpu.width)*cpu.height;
     cSum.assign(pixels,F4{}); cSq.assign(pixels,F4{}); cAlb.assign(pixels,F4{}); cNor.assign(pixels,F4{});
@@ -455,7 +499,8 @@ void cpuStart(CpuScene&& scene,int threads,const std::string& dir) {
     }
     if (lo.x>hi.x) { lo=gray(-1.f); hi=gray(1.f); }
     sceneCenter=(lo+hi)*.5f; sceneRadius=fmaxf(1.f,.5f*sqrtf(dot3(hi-lo,hi-lo))*1.01f);
-    stopWorkers=false; nextPass=0;
+    stopWorkers=false; nextPass=0; arrived=0;
+    for (auto& d : cpuDrops) d=0;                   // counts describe this job only
     const unsigned n=unsigned(std::max(1,threads));
     if (cpuOffline.integrator>=2) advancedThread=std::thread(advancedDriver,int(n));
     else for (unsigned i=0;i<n;++i) workers.emplace_back(worker,i,n);

@@ -85,7 +85,7 @@ extern "C" __global__ void exposure(unsigned* bins,float* state,float ev) {
     }
     if(weight<=0.f) return;
     const float average=sum/weight;
-    float target=clampf(log2f(.25f)-.80f*average+ev,-4.f,7.f);
+    float target=clampf(log2f(.25f)-.70f*average+ev,-4.f,7.f);
     target=fminf(target,log2f(3.f)-bright+ev);          // highlight protection
     float now=state[0]>0.f?log2f(state[0]):target;
     if(!(now==now)) now=target;

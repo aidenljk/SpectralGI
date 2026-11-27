@@ -150,7 +150,7 @@ public final class OpticsCheck {
             // D=1/(pi a^2), V=1/4, F=F0.
             double f0=10/255.0, a=Math.pow(1-40/255.0,2), coupling=1-Math.pow(.5,5);
             double brdf=28/(23*Math.PI)*reflectance*(1-f0)*coupling*coupling+f0/(4*Math.PI*a*a);
-            double predicted=4.2*brdf*transmission*Math.exp(-(.085+.014)*(4+3.5));
+            double predicted=12.6*brdf*transmission*Math.exp(-(.085+.014)*(4+3.5));
             double center=flat[4*(H/2*W+W/2)+1];
             System.out.printf("Flat-water linear green radiance: GPU %.6f, independent Fresnel/Beer/GGX+AS %.6f%n",center,predicted);
             System.out.printf("Flat water: photon / analytical straight transmission, mean %.6f, spatial SD %.6f%n",f[0],f[1]);

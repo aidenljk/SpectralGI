@@ -16,8 +16,12 @@ import java.util.zip.GZIPOutputStream;
  * block (relative to the floating origin) and the exposure at capture time. Stored gzip-compressed.
  */
 public final class SceneSnapshot {
-    private static final int MAGIC = 0x4E534753, VERSION = 2;   // "SGSN"; 2 adds the camera medium
+    // "SGSN"; 2 adds the camera medium; 3 adds the HDRI (normalised, as the real-time renderer used it) and the block
+    // atlas height per unit v (entity textures are appended below the block atlas; its own UVs stay valid)
+    private static final int MAGIC = 0x4E534753, VERSION = 3;
     public record Section(int x, int y, int z, int count, ByteBuffer quads) {}
+    /** Section keys of entity quads: the terrain key's y + ENTITY_KEY_Y (native keyY() maps it back). */
+    public static final int ENTITY_KEY_Y = 8192;
 
     public float[] camera = new float[32];
     public int cameraMedium;           // material word of the medium around the camera (0 air)
@@ -25,11 +29,20 @@ public final class SceneSnapshot {
     public float exposure = 1f;
     public int width, height;
     public int atlasW, atlasH, pbrW, pbrH;
+    public int atlasUvRows;            // atlas rows per unit v (0 = atlasH: no entity region)
+    public int hdriW, hdriH;
+    public float[] hdri;               // rgb, hdriW x hdriH (null: no HDRI)
     public ByteBuffer atlas, spec, normal;
     public final List<Section> sections = new ArrayList<>();
 
+    /** Entity texture region of a capture (recordings keep adding to it); not stored. */
+    transient EntityCapture.Region entities;
+
     /** Render thread: copies of the current scene around the camera (radius in sections). */
-    static SceneSnapshot capture(int radius, int width, int height) {
+    static SceneSnapshot capture(int radius, int width, int height) { return capture(radius, width, height, 0); }
+
+    /** reserveRows > 0: a fixed entity texture region (recordings add textures to it later); 0: as large as needed. */
+    static SceneSnapshot capture(int radius, int width, int height, int reserveRows) {
         SceneSnapshot s = new SceneSnapshot();
         float[] lens = SpectralClient.lastLens;
         if (lens == null) throw new IllegalStateException("no traced frame yet");
@@ -47,6 +60,16 @@ public final class SceneSnapshot {
             }
         }
         s.sections.addAll(Scene.snapshot(radius));
+        try {
+            float[] h = NativeBridge.hdriData();
+            if (h != null && h.length >= 2) {
+                s.hdriW = (int)h[0]; s.hdriH = (int)h[1];
+                s.hdri = java.util.Arrays.copyOfRange(h, 2, 2 + 3 * s.hdriW * s.hdriH);
+            }
+        } catch (RuntimeException | UnsatisfiedLinkError e) {
+            SpectralClient.LOG.warn("Snapshot without the HDRI", e);
+        }
+        s.entities = EntityCapture.addTo(s, reserveRows);
         return s;
     }
 
@@ -63,7 +86,10 @@ public final class SceneSnapshot {
             out.writeDouble(originX); out.writeDouble(originZ); out.writeFloat(exposure);
             out.writeInt(width); out.writeInt(height);
             for (float c : camera) out.writeFloat(c);
-        out.writeInt(cameraMedium);
+            out.writeInt(cameraMedium);
+            out.writeInt(atlasUvRows);
+            out.writeInt(hdri == null ? 0 : hdriW); out.writeInt(hdri == null ? 0 : hdriH);
+            if (hdri != null) for (int i = 0; i < 3 * hdriW * hdriH; ++i) out.writeFloat(hdri[i]);
             writeBuffer(out, atlasW, atlasH, atlas);
             writeBuffer(out, pbrW, pbrH, spec); writeBuffer(out, pbrW, pbrH, normal);
             out.writeInt(sections.size());
@@ -81,6 +107,14 @@ public final class SceneSnapshot {
             s.width = in.readInt(); s.height = in.readInt();
             for (int i = 0; i < 32; ++i) s.camera[i] = in.readFloat();
             s.cameraMedium = version >= 2 ? in.readInt() : s.camera[19] > .5f ? 3 : 0;
+            if (version >= 3) {
+                s.atlasUvRows = in.readInt();
+                s.hdriW = in.readInt(); s.hdriH = in.readInt();
+                if (s.hdriW > 0 && s.hdriH > 0) {
+                    s.hdri = new float[3 * s.hdriW * s.hdriH];
+                    for (int i = 0; i < s.hdri.length; ++i) s.hdri[i] = in.readFloat();
+                }
+            }
             s.atlasW = in.readInt(); s.atlasH = in.readInt(); s.atlas = readBytes(in);
             s.pbrW = in.readInt(); s.pbrH = in.readInt(); s.spec = readBytes(in);
             in.readInt(); in.readInt(); s.normal = readBytes(in);
@@ -98,6 +132,8 @@ public final class SceneSnapshot {
         NativeBridge.offlineReset();
         NativeBridge.offlineOrigin(originX, originZ);
         NativeBridge.offlineAtlas(atlasW, atlasH, atlas);
+        NativeBridge.offlineAtlasRows(atlasUvRows);
+        NativeBridge.offlineHdri(hdri == null ? 0 : hdriW, hdri == null ? 0 : hdriH, hdri);
         if (spec != null && normal != null && pbrW == atlasW && pbrH == atlasH) NativeBridge.offlinePbr(pbrW, pbrH, spec, normal);
         for (Section s : sections) NativeBridge.offlineSection(s.x, s.y, s.z, s.quads, s.count);
     }

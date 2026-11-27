@@ -21,6 +21,7 @@ constexpr int CAMERA_FLOATS = 32;
 constexpr int ENV_W = 128, ENV_H = 64;           // Lat-long environment used for lighting.
 constexpr int ENV_CDF = ENV_W*ENV_H + 2*ENV_H + 1;
 constexpr int EXPOSURE_BINS = 64;
+constexpr int WAVE_PHASES = 7;            // see wavePhases() below
 // A camera path segment queued by the primary pass (__raygen__camera) and traced by the walk pass
 // (__raygen__walk, one thread per start), so the walk does not carry the primary pass's state.
 struct PathStart {
@@ -37,13 +38,20 @@ struct PixelInfo { float coverage, guideBase, virtualScale, tintR, tintG, tintB,
 // Offline renderer (photo / cinema / reference): spectral tables, global light distribution, settings and
 // accumulation buffers. Params.offline points to it during offline launches (device memory on the GPU,
 // host memory for the CPU workers).
+// Path guides of the Adaptive integrator (guide.cuh).
+constexpr int GUIDE_BINS=64, GUIDE_STRIDE=66;   // directions per cell; training stride: bins, record count, cell size
+constexpr int GUIDE_DISC=64;                    // sun disc histogram: GUIDE_DISC^2 bins over [-1,1]^2
+constexpr float GUIDE_FLOOR=.1f;                // uniform share inside a trained guide
+constexpr float GUIDE_MIN_RECORDS=32.f;         // records before a cell is guided
+constexpr int GUIDE_PHOTON=0, GUIDE_IMPORTON=1, GUIDE_RADIANCE=2, GUIDE_IMPORTANCE=3;   // record kinds (guide.cuh)
 struct OfflineParams {
     const float* rgbTable;          // RGB_TABLE_RES^3 x 3 sigmoid coefficients (fitted on the host)
     const float* emitterCdf;        // global CDF over params.emitters by power (every emitter has p > 0)
     const unsigned int* emitterHash;// (instance + 1, quad, emitter index + 1) triples, open addressing
     unsigned int hashMask;          // table entries - 1 (power of two)
     F4* sum;                        // per pixel: RGB sum, w = samples
-    F4* sumSq;                      // per pixel: x = sum of luminance^2 (noise estimate)
+    F4* sumSq;                      // per pixel: sums of r^2, g^2, b^2 over w independent estimates (noise statistics;
+                                    // SPPM / MLT publish the equivalent moments n (mean^2 + (n-1) variance))
     F4* albedo;                     // AOVs, summed over samples (w = samples)
     F4* normal;
     F4* motion;                     // cinema: previous-frame pixel position of the first surface (x, y), valid
@@ -64,8 +72,9 @@ struct OfflineParams {
     float largeStep;                // PSSMLT large-step probability
     int manifold;                   // specular manifold sampling of sunlight through the water surface
     unsigned int cameraMedium;      // material word of the medium the camera is in (water with its biome tint, glass, ...)
-    unsigned int* overflow;         // GPU storage limits hit: [0] light vertices beyond 16 (BPT/MLT), [1] VCM vertex buffer,
-                                    // [2] MLT splats beyond 32, [3] VCM connection copy beyond 16 (contributions dropped)
+    unsigned int* overflow;         // fixed-capacity stores that subsampled (reservoirs, unbiased; counts for the manifest):
+                                    // [0] light vertices beyond 16 (BPT/MLT), [1] VCM vertex buffer (grown and redone),
+                                    // [2] MLT splats beyond 31, [3] VCM connection copy beyond 16
     float sceneCenter[3], sceneRadius;   // bounding sphere (infinite lights emit light paths from its disc)
     // GPU bidirectional integrators (offline.cu); device buffers owned by Renderer::bidirIteration.
     F4* image;                      // per-iteration image (BPT/VCM/PPM) or MLT group images
@@ -84,7 +93,10 @@ struct OfflineParams {
     F4* sppmDirect;                 // rgb sum of direct light, w iterations
     F4* sppmTau;                    // rgb tau, w radius^2
     F4* sppmPhi;                    // rgb flux of this iteration, w photon count (atomic)
-    F4* sppmStats;                  // x photon statistic N, y/z sums of per-iteration estimates and squares, w direct now
+    F4* sppmStats;                  // x photon statistic N
+    F4* sppmNow;                    // this iteration's direct light (rgb)
+    F4* sppmInst;                   // sums of the per-iteration estimates (rgb) ...
+    F4* sppmInst2;                  // ... and of their squares (noise statistics only)
     unsigned int* rmaxBits;
     int photons;
     float emitted;
@@ -93,10 +105,42 @@ struct OfflineParams {
     void* mltCur;                   // bidir::SplatList per chain (current state's contributions)
     float* mltFc;                   // current scalar contribution (< 0: not initialised)
     int* mltIter; int* mltLastLarge; unsigned int* mltRng; unsigned int* mltSeed;
-    float* mltLarge;                // per chain: sum of f over large steps, number of large steps (normalisation)
+    float* mltLarge;                // per chain: sum of f, of f^2 over large steps, number of large steps (normalisation)
     int chains, mutations, groups, mltDims;
     float mltB, mltTotal;
+    float mltBRelVar;               // relative variance of the normalisation b (added to the noise statistics)
+    float filmArea;                 // PSSMLT film area (pixels, filter margin included)
+    float mltCap;                   // PSSMLT target cap (0 = none): min(f, cap), from an independent bootstrap half
+    // Adaptive integrator (guided bidirectional transport, guide.cuh): a spatial hash of directional histograms,
+    // trained from the previous iterations' light vertices (radiance guide for camera paths) and camera vertices
+    // (importance guide for light paths), frozen while an iteration runs.
+    unsigned int* guideKeys;        // slot keys (0 = empty), open addressing
+    float* guideAccC; float* guideAccL;     // training sums [slot][GUIDE_STRIDE] (photons / importons)
+    float* guideAccP;                       // training sums of path-traced radiance estimates (L / pdf)
+    float* guideProbC; float* guideProbL;   // sampling tables [slot][GUIDE_BINS] (bin probabilities)
+    float* guideAlphaC; float* guideAlphaL; // BSDF share of the defensive mixture per slot (1 = unguided)
+    float* guideImp;                // importance density per slot (light-path scores for the sun disc)
+    unsigned int guideMask;         // slots - 1
+    int guide;                      // 1: sample and evaluate with the guides
+    int guideTrain;                 // 1: record training data into the sums
+    float* discAcc;                 // sun-disc emission histogram, training [GUIDE_DISC^2]
+    float* discProb;                // sampling table [GUIDE_DISC^2] (bin probabilities over the square)
+    float discAlpha;                // uniform share of the disc mixture (1 = uniform disc)
+    float* candStats;               // Adaptive: per candidate and pixel (luminance sum, sum of squares)
+    int candidate;                  // Adaptive: candidate of this iteration (-1 = none)
+    int ptImage;                    // __raygen__offline writes its samples to `image` (one per pixel) instead of sum
+    float* techStats;               // Adaptive: luminance per technique group [64 slots x 4]
+    int adaptiveMerging;            // Adaptive: 1 = the consistent estimator (VCM candidate allowed), 0 = unbiased only
+    int measureOnly;                // __raygen__accumulate: candidate statistics only, the iteration stays out of the image
+    // Tile-local Adaptive (16x16 pixel tiles): the mode of every tile in this iteration (0 path tracing, 1 bidirectional,
+    // 2 idle), path-tracing samples per pixel of each tile, and the tile list a launch runs over (launch z = list index).
+    const unsigned char* tileMode; const unsigned char* tileK; const unsigned int* tileList;
+    int tilesX, tilesY;
+    int ptTrainLight;               // path-traced camera vertices record importons (off when photons serve other tiles)
+    float* tileStats;               // per tile: relative MSE per sample (PT, bidirectional), samples per pixel (PT, bidir), mean
     float prevCamera[CAMERA_FLOATS];
+    float probe[3];                 // mediumAt query point (__raygen__mediumAt)
+    unsigned int* probeResult;
 };
 struct Params {
     unsigned long long scene;
@@ -167,9 +211,36 @@ struct Params {
     float* envCdf;              // Row CDFs, row sums, marginal CDF, total (ENV_CDF floats).
     const F4* hdri;             // Optional equirectangular HDRI (top row = up), normalized on load.
     int hdriWidth, hdriHeight;
+    float wavePhase[WAVE_PHASES];  // floating-origin phases of the water waves (wavePhases)
+    int atlasUvHeight;          // atlas rows per unit v (0 = atlasHeight); offline snapshots append entity textures below
     unsigned int* histogram;    // EXPOSURE_BINS log-luminance bins.
     float* exposure;            // [0] adapted exposure, [1] metered average luminance.
 };
+// Floating-origin phase offsets of the procedural water waves (waterNormal in optics.cuh): with world = local + origin
+// the waves at a local point equal those at the world point if each sine gets the origin's phase, reduced mod 2 pi
+// in double precision here. [0], [1]: the domain warp along z / x, [2..6]: the five wave trains.
+#if !defined(__CUDACC__) && !defined(__CUDACC_RTC__)
+#include <cmath>
+// The time terms of the waves are folded in here as well (time = camera block C_TIME, seconds): in float on the
+// device, a world time of ~1e4 s added to the position term left a phase resolution of ~1e-3 rad, so the waves became a
+// staircase in position on the scale of the manifold solver's finite differences (noisy, biased caustics) and of
+// real-time pixels. Reduced mod 2 pi in double, every phase stays small.
+inline void wavePhases(double originX, double originZ, double time, float* out) {
+    const double dirX[5]={.96,-.55,.32,-.89,.71}, dirZ[5]={.28,.83,-.95,-.45,.70};
+    const double wavelength[5]={5.3,3.1,1.9,1.17,.73};
+    const double twoPi=6.283185307179586;
+    // The device evaluates these constants in float: use the same float values so the phase is exact.
+    auto f=[](double v) { return double(float(v)); };
+    if (!(time>=0.0)) time=0.0;
+    out[0]=float(std::fmod(f(.21)*originZ+f(.13)*time,twoPi));
+    out[1]=float(std::fmod(f(.19)*originX-f(.11)*time,twoPi));
+    for (int i=0;i<5;++i) {
+        const float kf=2.f*3.14159265358979323846f/float(wavelength[i]);
+        const double k=double(kf), omega=double(.55f*std::sqrt(9.8f*kf));
+        out[2+i]=float(std::fmod(k*(f(dirX[i])*originX+f(dirZ[i])*originZ)-omega*time,twoPi));
+    }
+}
+#endif
 static_assert(sizeof(Quad)==100 && sizeof(Vertex)==24 && sizeof(F4)==16 &&
               sizeof(PhotonCell)==16 && sizeof(Emitter)==128 && sizeof(LightSlot)==8 &&
               sizeof(PathStart)==68 && sizeof(PixelInfo)==32,"Unexpected device ABI");

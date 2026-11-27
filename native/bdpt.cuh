@@ -23,22 +23,36 @@ struct Rng {
 };
 // Primary sample space for PSSMLT: values are mutated lazily (Kelemen et al. 2002, as in pbrt-v3).
 // ------------------------------------------------------------------ scene helpers
+// spec(): lights only (emitters, sky, sun). BSDFs are evaluated per wavelength from reflectance spectra (evalDirS).
 inline SP spec(V rgb,const Wavelengths& w) { return unboundedSpectrum(OFF.rgbTable,rgb,w); }
 inline V toRgb(const SP& s,const Wavelengths& w) { return spectrumToRgb(spFinite(s),w); }
 
+// Film margin: with the Gaussian pixel filter a film point up to `radius` outside the image still reaches the edge
+// pixels, so light tracing accepts it and PSSMLT samples the film over the image grown by the margin.
+// Diagnostics (non-strict only, clampRadiance): -5 camera paths alone (s = 0), -6 light sampling alone (s = 1),
+// -7 light tracing alone (t = 1), each with weight 1 (connections s,t >= 2 off). Each one alone is unbiased for the
+// paths it can produce.
+SG int bidirOnly() {
+    if (OFF.strict) return 0;
+    return OFF.clampRadiance==-5.f?1:OFF.clampRadiance==-6.f || OFF.clampRadiance==-8.f || OFF.clampRadiance==-9.f?2:OFF.clampRadiance==-7.f?3:0;
+}
+SG float filmMargin() { return OFF.filterRadius>.5f?OFF.filterRadius:0.f; }
 struct Camera {
-    V pos,fwd,right,up; float tanY=1.f,aspect=1.f,plane=1.f; int W=1,H=1;
+    V pos,fwd,right,up; float tanY=1.f,aspect=1.f,plane=1.f,margin=0.f; int W=1,H=1;
     void init() {
         pos=read3(params.camera); fwd=read3(params.camera+3); right=read3(params.camera+6); up=read3(params.camera+9);
         tanY=params.camera[12]; aspect=params.camera[13]; W=params.width; H=params.height; plane=H/(2.f*tanY);
+        margin=filmMargin();
     }
     bool raster(V p,float& px,float& py) const {
         const V rel=p-pos; const float z=dot3(rel,fwd);
         if (z<=1e-5f) return false;
         px=(dot3(rel,right)/(z*tanY*aspect)+1.f)*.5f*W;
         py=(dot3(rel,up)/(z*tanY)+1.f)*.5f*H;
-        return px>=0.f && py>=0.f && px<W && py<H;
+        return px>=-margin && py>=-margin && px<W+margin && py<H+margin;
     }
+    // Film area PSSMLT samples camera positions over (pixel units).
+    float filmArea() const { return (W+2.f*margin)*(H+2.f*margin); }
     // Pixel-area pdf of a direction (image plane at `plane` pixels): (plane/cos)^2 / cos.
     float pixelPdfW(V dir) const { const float c=dot3(fwd,dir); return c>0.f?(plane/c)*(plane/c)/c:0.f; }
 };
@@ -48,10 +62,16 @@ struct Lights {
     float pSun=0.f, pEnv=0.f, pEmit=0.f;
     V center; float radius=1.f;
 };
+// Infinite lights emit from a disc perpendicular to their direction that covers the scene's bounding sphere AND the
+// atmosphere around the camera (haze sphere, fog sphere; see offline.cuh), so every medium vertex a camera path can
+// produce can also be produced by a light path (MIS support). With fog on this makes the disc much larger than the
+// geometry and light paths of the sun/sky less efficient: the price of a complete strategy.
 inline Lights makeLights(V center,float radius) {
     Lights L; const LightPick s=lightStrategies();
     L.key=keyLight(); L.sun=s.sun; L.env=s.env; L.emit=s.emitters;
-    L.pSun=s.pSun; L.pEnv=s.pEnv; L.pEmit=s.pEmitters; L.center=center; L.radius=radius;
+    L.pSun=s.pSun; L.pEnv=s.pEnv; L.pEmit=s.pEmitters; L.center=center;
+    const V toCamera=cameraOrigin()-center;
+    L.radius=fmaxf(radius,sqrtf(dot3(toCamera,toCamera))+atmosphereRadius())+16.f;
     return L;
 }
 inline float emitterPick(const Lights& L,int i) { return L.pEmit*globalEmitterProbability(i); }
@@ -68,16 +88,14 @@ inline V cosineHemisphere(V n,float u1,float u2) {
     return toWorld(f,vec(r*cosf(phi),r*sinf(phi),sqrtf(fmaxf(0.f,1.f-u1))));
 }
 
-struct Emission { V origin,dir; SP Le; float emissionPdfW,directPdfA,cosLight; bool finite; unsigned medium; };
-// Medium a lamp emits into: under a water surface (first hit straight up is a water face seen from below) the
-// light path starts in that (biome-tinted) water, else in air. Water faces next to a lamp are culled by the game,
-// so the path would otherwise never enter the water.
-template<class T> unsigned emitterMedium(const T& tracer,V point,V n) {
-    const V o=point+n*2e-3f, up=vec(0.f,1.f,0.f);
-    const Hit h=tracer.closest(o,up,offlineFar());
-    if (h.t<0.f) return 0u;
-    const Surface sf=unpack(h,o,up);
-    return kind(sf.material)==3 && dot3(up,sf.ng)>0.f ? sf.material : 0u;
+struct Emission { V origin,dir; SP Le; float emissionPdfW,directPdfA,cosLight; bool finite; unsigned medium; int discBin=-1; };
+// Medium a lamp face emits into (the water faces next to a lamp are culled by the game, so a light path that started
+// in air would never enter the water around it). The mod stores the medium outside each emitter face, queried from
+// the world (Emitter.ident.z: 0 air, a water material word); faces of older data are probed (mediumAt).
+template<class T> unsigned emitterMedium(const T& tracer,int index,V point,V n) {
+    const unsigned m=__float_as_uint(params.emitters[index].ident.z);
+    if (m!=EMITTER_MEDIUM_UNKNOWN) return m;
+    return mediumAt(tracer,point+n*.05f);
 }
 // Starts a light subpath: light chosen by the strategy probabilities (emitters by power).
 template<class T,class S> bool emit(const T& tracer,const Lights& L,S& rng,const Wavelengths& w,Emission& e) {
@@ -85,16 +103,25 @@ template<class T,class S> bool emit(const T& tracer,const Lights& L,S& rng,const
     const float u=rng.next();
     if (L.sun && u<L.pSun) {
         unsigned sd=rng.seed();
-        const V toSun=sampleCone(L.key.dir,L.key.cosMax,sd);
-        const V Le=keyRadiance(L.key,toSun);
+        const V toSun=sampleKeyCone(L.key,sd);
+        const V Le=keyRadianceSampled(L.key,toSun);
         if (maximum(Le)<=0.f) return false;
-        float dx,dy; concentric(rng.next(),rng.next(),dx,dy);
+        // origin on the disc: uniform, or (Adaptive) the guided mixture over disc bins (guide.cuh, sunDiscDensity)
+        float dx,dy;
+        if (OFF.guide && OFF.discProb && OFF.discAlpha<1.f && rng.next()>=OFF.discAlpha) {
+            constexpr int N=GUIDE_DISC*GUIDE_DISC;
+            const int b=min(N-1,upperBound(OFF.discProb,N,rng.next()));
+            if (!(OFF.discProb[b]-(b?OFF.discProb[b-1]:0.f)>0.f)) return false;
+            dx=-1.f+2.f*(float(b%GUIDE_DISC)+rng.next())/GUIDE_DISC; dy=-1.f+2.f*(float(b/GUIDE_DISC)+rng.next())/GUIDE_DISC;
+            if (dx*dx+dy*dy>1.f) return false;                       // a bin's corner beyond the disc: no path
+        } else concentric(rng.next(),rng.next(),dx,dy);
         const Frame f=frameOf(toSun);
         e.origin=L.center+toSun*L.radius+(f.t*dx+f.b*dy)*L.radius;
         e.dir=-toSun; e.Le=spec(Le,w);
         const float pdfW=L.pSun/L.key.solid;
-        e.directPdfA=pdfW; e.emissionPdfW=pdfW/(PI*L.radius*L.radius); e.cosLight=1.f; e.finite=false;
-        return true;
+        e.directPdfA=pdfW; e.emissionPdfW=pdfW*sunDiscDensity(dx,dy,L.radius); e.cosLight=1.f; e.finite=false;
+        e.discBin=sunDiscBin(dx,dy);
+        return e.emissionPdfW>0.f;
     }
     if (L.env && u<L.pSun+L.pEnv) {
         unsigned sd=rng.seed(); V toSky, Le; float pdf;
@@ -119,7 +146,7 @@ template<class T,class S> bool emit(const T& tracer,const Lights& L,S& rng,const
     if (c<=1e-6f) return false;
     const float pick=emitterPick(L,index), area=fmaxf(em.corner.w,1e-12f);
     e.origin=offsetPoint(point,n,d); e.dir=d; e.Le=spec(Le,w);
-    e.medium=emitterMedium(tracer,point,n);
+    e.medium=emitterMedium(tracer,index,point,n);
     e.directPdfA=pick/area; e.emissionPdfW=pick/area*c*(1.f/PI); e.cosLight=c; e.finite=true;
     return true;
 }
@@ -128,12 +155,15 @@ struct Illum { V dir, end; float dist,directPdfW,emissionPdfW,cosAtLight; SP Le;
 // Light sampling from p (the s=1 strategy): same choice probabilities as emit().
 template<class S> bool illuminate(const Lights& L,V p,S& rng,const Wavelengths& w,Illum& il) {
     const float u=rng.next();
+    if (!OFF.strict && OFF.clampRadiance==-8.f && !(L.sun && u<L.pSun)) return false;        // diagnostics: sun only
+    if (!OFF.strict && OFF.clampRadiance==-9.f && (L.sun && u<L.pSun)) return false;         // diagnostics: no sun
     if (L.sun && u<L.pSun) {
         unsigned sd=rng.seed();
-        il.dir=sampleCone(L.key.dir,L.key.cosMax,sd);
-        const V Le=keyRadiance(L.key,il.dir);
+        il.dir=sampleKeyCone(L.key,sd);
+        const V Le=keyRadianceSampled(L.key,il.dir);
         if (maximum(Le)<=0.f) return false;
-        il.Le=spec(Le,w); il.directPdfW=L.pSun/L.key.solid; il.emissionPdfW=il.directPdfW/(PI*L.radius*L.radius);
+        float dx,dy; sunDiscCoords(p,il.dir,L.center,L.radius,dx,dy);
+        il.Le=spec(Le,w); il.directPdfW=L.pSun/L.key.solid; il.emissionPdfW=il.directPdfW*sunDiscDensity(dx,dy,L.radius);
         il.cosAtLight=1.f; il.dist=RAY_INFINITE; il.finite=false;
         return true;
     }
@@ -163,6 +193,11 @@ template<class S> bool illuminate(const Lights& L,V p,S& rng,const Wavelengths& 
 }
 
 // ------------------------------------------------------------------ vertices and scattering
+// Vertices keep the ORIGINAL shading normal (makeBsdfRaw). The fallback to the geometric normal (a shading normal
+// facing away from the viewer) is applied per evaluation from the CAMERA-SIDE direction: `from` for radiance
+// evaluation, `to` for importance. Both ends of a connection therefore evaluate one function of the direction pair,
+// whichever end reached the vertex first; sampling and its pdf use the side the path arrived from, the reverse pdf
+// the other side, exactly as the reverse path would sample.
 inline Bsdf orient(const Bsdf& b,V w) {
     Bsdf r=b;
     if (dot3(r.ng,w)<0.f) { r.ng=-r.ng; r.ns=-r.ns; }
@@ -170,18 +205,28 @@ inline Bsdf orient(const Bsdf& b,V w) {
     r.pSpec=specularProbability(r.diffuse,r.f0,fabsf(dot3(r.ns,w)));
     return r;
 }
-// value: f(from,to) |ns.to| (medium: phase), pdf: density of sampling `to` given `from`.
-inline BsdfEval evalDir(const Scatter& v,V from,V to) {
-    if (v.medium) { const float ph=henyeyGreenstein(dot3(-from,to),v.g); return {gray(ph),ph,gray(0.f)}; }
-    return evalBsdf(orient(v.bsdf,from),from,to);
+// value: f(from,to) |ns.to| per wavelength (medium: phase), pdf: density of sampling `to` given `from`.
+inline SpecEval evalDirS(const Scatter& v,V from,V to,const Wavelengths& w) {
+    if (v.medium) { const float ph=henyeyGreenstein(dot3(-from,to),v.g); return {sp(ph),ph}; }
+    const Bsdf b=orient(v.bsdf,from);
+    const BsdfParts p=evalBsdfParts(b,from,to);
+    return {bsdfSpectrum(b,p,w),p.pdf};
 }
+inline float pdfDir(const Scatter& v,V from,V to) {
+    if (v.medium) return henyeyGreenstein(dot3(-from,to),v.g);
+    return evalBsdfParts(orient(v.bsdf,from),from,to).pdf;
+}
+// Sampling pdf of `to` at v as the subpath type that samples it there: camera-type (radiance guide) or light-type
+// (importance guide) mixture with the BSDF (guide.cuh); the BSDF pdf alone without guiding.
+inline float mixPdf(const Scatter& v,V from,V to,bool camera) { return guideMix(pdfDir(v,from,to),v,to,camera); }
 inline float cosAt(const Scatter& v,V d) { return v.medium?1.f:fabsf(dot3(v.bsdf.ng,d)); }
 // Light-subpath (importance) factor toward `to`: f(to,wo)|ns.wo| |ng.to|/|ng.wo| (shading-normal adjoint).
-inline V importanceValue(const Scatter& v,V to) {
-    if (v.medium) return gray(henyeyGreenstein(dot3(-v.wo,to),v.g));
-    const BsdfEval e=evalBsdf(orient(v.bsdf,to),to,v.wo);
+inline SP importanceS(const Scatter& v,V to,const Wavelengths& w) {
+    if (v.medium) return sp(henyeyGreenstein(dot3(-v.wo,to),v.g));
+    const Bsdf b=orient(v.bsdf,to);
+    const BsdfParts p=evalBsdfParts(b,to,v.wo);
     const float go=fabsf(dot3(v.bsdf.ng,v.wo));
-    return go>1e-6f?e.value*(fabsf(dot3(v.bsdf.ng,to))/go):gray(0.f);
+    return go>1e-6f?bsdfSpectrum(b,p,w)*(fabsf(dot3(v.bsdf.ng,to))/go):sp(0.f);
 }
 template<class S> bool sampleScatter(const Scatter& v,S& rng,V& wi) {
     if (v.medium) { unsigned sd=rng.seed(); wi=sampleHenyeyGreenstein(-v.wo,v.g,sd); return true; }
@@ -196,65 +241,32 @@ inline float albedoOf(const Scatter& v) {
 
 struct Vertex {                         // stored light-subpath vertex
     V p; SP beta; Scatter sc; float dVCM,dVC,dVM; int len; bool single, mergeable;
+    bool delta;                         // its light passed a specular event since the emission (caustic light)
 };
 struct State {
     V o,d; SP beta; Wavelengths w; Media media; int len; bool finite, specular, light;
     float dVCM,dVC,dVM, carry;
 };
 enum Event { ESCAPE, VERTEX, SPECULAR, DEAD };
-struct Hitinfo { V p; Surface sf; Scatter sc; float dist; bool front, medium, film; Boundary b; Interface f; };
+// nopt: the normal a dielectric interface was actually solved with (water: the wave normal, or the face where the
+// wave normal fell back), for the shading-normal adjoint of light paths (specularEvent).
+struct Hitinfo { V p; Surface sf; Scatter sc; float dist; bool front, medium, film; Boundary b; Interface f; V nopt; };
 
-// Follows the state's ray to its next event: media (spectral tracking, height fog by delta tracking),
-// thin-film transmission (continues), dielectric or film reflection (SPECULAR), opaque surface or medium
-// scattering (VERTEX), or escape. Infinite-light paths see the haze only over the last openDepth blocks of
-// their first segment, as camera rays that escape see it over their first openDepth blocks.
+// Follows the state's ray to its next event: media (freeFlight in offline.cuh: the same spatial regions and event
+// rules as the path tracer and the shadow rays), thin-film transmission (continues), dielectric or film reflection
+// (SPECULAR), opaque surface or medium scattering (VERTEX), or escape.
 template<class T,class S> Event advance(const T& tracer,State& st,S& rng,Hitinfo& hi) {
     for (int films=0;;) {
         const Hit h=tracer.closest(st.o,st.d,offlineFar());
         const bool hit=h.t>=0.f;
         const MediumSpec ms=mediumSpectral(st.media.current,st.w);
-        const float tmax=hit?h.t:openDepth(st.media.current);
-        const float skip=(st.light && !st.finite && st.len==1 && !st.media.current)?fmaxf(0.f,tmax-openDepth(0u)):0.f;
-        float tScatter=1e30f, mass=0.f; SP pick;
-        for (int i=0;i<NW;++i) { pick.v[i]=st.w.pdf[i]>0.f?fmaxf(st.beta.v[i],0.f):0.f; mass+=pick.v[i]; }
-        if (mass>0.f) {
-            for (int i=0;i<NW;++i) pick.v[i]/=mass;
-            const float u=rng.next(); float acc=0.f; int c=NW-1;
-            for (int i=0;i<NW;++i) { acc+=pick.v[i]; if (u<acc) { c=i; break; } }
-            if (ms.sigmaS.v[c]>0.f) tScatter=skip-logf(fmaxf(1.f-rng.next(),1e-12f))/ms.sigmaS.v[c];
-        }
-        float tFog=1e30f;
-        if (!st.media.current && OFF.volumes && OFF.fogDensity>0.f) {
-            const float reach=fogReach(st.o,st.d,hit?h.t:1e4f);
-            float t=0.f;
-            for (int i=0;i<4096 && reach>0.f;++i) {
-                t-=logf(fmaxf(1.f-rng.next(),1e-12f))/OFF.fogDensity;
-                if (t>=reach) break;
-                if (rng.next()*OFF.fogDensity<fogAt(st.o+st.d*t)) { tFog=t; break; }
-            }
-        }
-        // Escaping rays: haze/water over openDepth, height fog up to its top (as in shadow rays).
-        const float tmaxFog=hit?h.t:1e4f;
-        const float tc=fminf(tScatter,tFog);
-        const bool inMedium=tFog<tScatter?tFog<tmaxFog:tScatter<tmax;
-        const float travel=inMedium?tc:tmax, span=fmaxf(0.f,fminf(travel,tmax)-skip);
-        {
-            const SP Ta=spExp(ms.sigmaA*(-span)), Sx=spExp(ms.sigmaS*(-span));
-            float pdf=0.f;
-            if (inMedium && tScatter<tFog) {
-                for (int i=0;i<NW;++i) pdf+=pick.v[i]*ms.sigmaS.v[i]*Sx.v[i];
-                st.beta=st.beta*ms.sigmaS*Ta*Sx*(1.f/fmaxf(pdf,1e-30f));
-            } else if (mass>0.f && spMax(ms.sigmaS)>0.f) {
-                for (int i=0;i<NW;++i) pdf+=pick.v[i]*Sx.v[i];
-                st.beta=st.beta*Ta*Sx*(1.f/fmaxf(pdf,1e-30f));
-            } else st.beta=st.beta*Ta;
-        }
-        if (inMedium) {
-            hi.p=st.o+st.d*travel; hi.dist=st.carry+travel; hi.medium=true; hi.film=false;
-            hi.sc.medium=true; hi.sc.wo=-st.d; hi.sc.g=tScatter<tFog?ms.g:OFF.fogAnisotropy;
+        const FreeFlight ff=freeFlight(ms,st.media.current,st.o,st.d,hit,h.t,st.beta,st.w,rng);
+        if (ff.medium) {
+            hi.p=st.o+st.d*ff.t; hi.dist=st.carry+ff.t; hi.medium=true; hi.film=false;
+            hi.sc.medium=true; hi.sc.wo=-st.d; hi.sc.g=ff.fog?OFF.fogAnisotropy:ms.g; hi.sc.cell=guideFind(hi.p);
             return VERTEX;
         }
-        if (!hit) { hi.dist=st.carry+tmax; return ESCAPE; }
+        if (!hit) { hi.dist=st.carry; return ESCAPE; }
         Surface sf=unpack(h,st.o,st.d);
         hi.sf=sf; hi.p=sf.point; hi.dist=st.carry+h.t; hi.front=dot3(st.d,sf.ng)<0.f; hi.medium=false;
         if (thinFilm(sf.material)) {
@@ -269,11 +281,11 @@ template<class T,class S> Event advance(const T& tracer,State& st,S& rng,Hitinfo
         if (transmissive(sf.material) && !(sf.coverage>0.f && rng.next()<sf.coverage)) {
             hi.film=false;
             hi.b=boundary(st.media,sf.material,hi.front,sf.contact);
-            hi.f=interfaceSpectral(st.d,sf.ng,sf.point,sf.material,hi.b,st.w.l[0],params.camera[C_TIME]);
+            hi.f=interfaceSpectralN(st.d,sf.ng,sf.point,sf.material,hi.b,st.w.l[0],params.camera[C_TIME],hi.nopt);
             return SPECULAR;
         }
         hi.film=false;
-        hi.sc.medium=false; hi.sc.wo=-st.d; hi.sc.bsdf=makeBsdf(sf,-st.d); hi.sc.g=0.f;
+        hi.sc.medium=false; hi.sc.wo=-st.d; hi.sc.bsdf=makeBsdfRaw(sf,-st.d); hi.sc.g=0.f; hi.sc.cell=guideFind(hi.p);
         return VERTEX;
     }
     return DEAD;
@@ -305,6 +317,15 @@ template<class S> bool specularEvent(State& st,const Hitinfo& hi,S& rng) {
             newDir=f.refracted; st.media=hi.b.next;
             if (!st.light) st.beta=st.beta*(f.eta*f.eta);    // radiance across the interface; importance unscaled
         }
+        // Importance through a delta interface solved on a shading normal Ns (water waves) that is not the face Ng:
+        // the adjoint carries |wo.Ns||wi.Ng| / (|wo.Ng||wi.Ns|) (reflection and refraction alike; 1 on flat faces).
+        // Radiance (camera paths) needs no factor. Photons and VCM light vertices pass the same code.
+        if (st.light) {
+            const V wo=-st.d;
+            const float num=fabsf(dot3(wo,hi.nopt))*fabsf(dot3(newDir,hi.sf.ng));
+            const float den=fabsf(dot3(wo,hi.sf.ng))*fabsf(dot3(newDir,hi.nopt));
+            st.beta=den>0.f?st.beta*(num/den):sp(0.f);
+        }
     }
     const float c=fabsf(dot3(hi.sf.ng,newDir));
     st.dVCM=0.f; st.dVC*=c; st.dVM*=c;
@@ -313,22 +334,28 @@ template<class S> bool specularEvent(State& st,const Hitinfo& hi,S& rng) {
     return deepRoulette(st,rng);
 }
 
+// lightPaths: light subpaths per iteration (connections, merging), or for PSSMLT the film area its camera positions
+// are drawn over (pixel units, margin included), which need not be an integer.
 struct Config {
     bool useVC=true, useVM=false, ppm=false;
     float vmFactor=0.f, vcFactor=0.f, vmNorm=0.f, radius2=0.f;
-    int lightPaths=1, maxLen=MAX_VERTICES;
+    float lightPaths=1.f;
 };
 
 // Scattering from a non-specular vertex (camera: radiance, light: importance), with the MIS update.
 template<class S> bool scatter(State& st,const Hitinfo& hi,S& rng,const Config& cfg) {
     V wi;
-    if (!sampleScatter(hi.sc,rng,wi)) return false;
-    const BsdfEval fwd=evalDir(hi.sc,hi.sc.wo,wi);
+    const bool camera=!st.light;
+    const float a=guideMixture(hi.sc,camera);
+    if (a<1.f && rng.next()>=a) guideSample(hi.sc,camera,rng,wi);       // the guide part of the mixture
+    else if (!sampleScatter(hi.sc,rng,wi)) return false;
+    SpecEval fwd=evalDirS(hi.sc,hi.sc.wo,wi,st.w);
+    fwd.pdf=guideMix(fwd.pdf,hi.sc,wi,camera);
     if (!(fwd.pdf>0.f)) return false;
-    const float rev=evalDir(hi.sc,wi,hi.sc.wo).pdf;
+    const float rev=mixPdf(hi.sc,wi,hi.sc.wo,!camera);
     SP f;
-    if (st.light) f=spec(importanceValue(hi.sc,wi),st.w)*(1.f/fwd.pdf);
-    else f=spec(fwd.value,st.w)*(1.f/fwd.pdf);
+    if (st.light) f=importanceS(hi.sc,wi,st.w)*(1.f/fwd.pdf);
+    else f=fwd.value*(1.f/fwd.pdf);
     if (spMax(f)<=0.f) return false;
     st.beta=st.beta*f;
     // Russian roulette on the throughput (unbiased; not part of the MIS pdfs, consistently for all strategies)
@@ -375,18 +402,19 @@ template<class T> bool connectCamera(const T& tracer,const Camera& cam,const Sta
     toCam=toCam*(1.f/d);
     const float cosCam=dot3(cam.fwd,-toCam);
     if (cosCam<=0.f) return false;
-    const V value=importanceValue(hi.sc,toCam);
-    if (maximum(value)<=0.f) return false;
-    const float rev=evalDir(hi.sc,toCam,hi.sc.wo).pdf;
+    const SP value=importanceS(hi.sc,toCam,st.w);
+    if (spMax(value)<=0.f) return false;
+    const float rev=mixPdf(hi.sc,toCam,hi.sc.wo,true);
     const float c=cosAt(hi.sc,toCam);
     const float imageToSolid=(cam.plane/cosCam)*(cam.plane/cosCam)/cosCam;
     const float cameraPdfA=imageToSolid*c/d2;
     const bool merge=!hi.medium && cfg.useVM;
     const float wLight=(cameraPdfA/cfg.lightPaths)*((merge?cfg.vmFactor:0.f)+st.dVCM+st.dVC*rev);
-    const float mis=cfg.useVC?1.f/(wLight+1.f):1.f;
+    float mis=cfg.useVC?1.f/(wLight+1.f):1.f;
+    if (bidirOnly()) mis=bidirOnly()==3?1.f:0.f;
     const SP Tr=visibility(tracer,startOf(hi,toCam),cam.pos,st.media,st.w,hash32(__float_as_uint(px)*31u^__float_as_uint(py)));
     if (spZero(Tr)) return false;
-    const SP contrib=st.beta*spec(value,st.w)*Tr*(mis*imageToSolid/(d2*cfg.lightPaths));
+    const SP contrib=st.beta*value*Tr*(mis*imageToSolid/(d2*cfg.lightPaths));
     out={px,py,toRgb(contrib,st.w)};
     return true;
 }
@@ -396,24 +424,30 @@ template<class T,class S> V directLight(const T& tracer,const Lights& L,const St
     Illum il;
     if (!illuminate(L,hi.p,rng,st.w,il)) return gray(0.f);
     if (!il.finite && st.media.current) return gray(0.f);      // the sun and sky are not reached straight from a medium
-    const BsdfEval e=evalDir(hi.sc,hi.sc.wo,il.dir);
-    if (maximum(e.value)<=0.f) return gray(0.f);
-    const float rev=evalDir(hi.sc,il.dir,hi.sc.wo).pdf;
+    const SpecEval e=evalDirS(hi.sc,hi.sc.wo,il.dir,st.w);
+    if (spMax(e.value)<=0.f) return gray(0.f);
+    const float rev=mixPdf(hi.sc,il.dir,hi.sc.wo,false);
     const float cosToLight=cosAt(hi.sc,il.dir);
-    const float wLight=e.pdf/il.directPdfW;
+    const float wLight=guideMix(e.pdf,hi.sc,il.dir,true)/il.directPdfW;
     const bool merge=!hi.medium && cfg.useVM;
     const float wCamera=(il.emissionPdfW*cosToLight/(il.directPdfW*il.cosAtLight))*((merge?cfg.vmFactor:0.f)+st.dVCM+st.dVC*rev);
-    const float mis=1.f/(wLight+1.f+wCamera);
+    float mis=1.f/(wLight+1.f+wCamera);
+    if (bidirOnly()) mis=bidirOnly()==2?1.f:0.f;
     const V from=startOf(hi,il.dir);
     unsigned sd=rng.seed();
     const SP Tr=il.finite?visibility(tracer,from,il.end,st.media,st.w,sd):shadowSpectral(tracer,from,il.dir,RAY_INFINITE,st.media,st.w,sd);
     if (spZero(Tr)) return gray(0.f);
-    return toRgb(st.beta*spec(e.value,st.w)*il.Le*Tr*(mis/il.directPdfW),st.w);
+    const V out=toRgb(st.beta*e.value*il.Le*Tr*(mis/il.directPdfW),st.w);
+#ifdef SPECTRALGI_OPTIX
+    if (OFF.techStats) { float* t=OFF.techStats+(il.finite?0:il.directPdfW>1000.f?4:8); atomicAdd(t,1.f); atomicAdd(t+1,luminance(out)); atomicAdd(t+2,mis); atomicAdd(t+3,il.directPdfW); }
+#endif
+    return out;
 }
 
 // Emission found by a camera path (s=0), MIS against light sampling and light subpaths.
 inline float emitterWeight(const Lights& L,const State& st,const Hitinfo& hi) {
     if (st.len==1) return 1.f;
+    if (bidirOnly()) return bidirOnly()==1?1.f:0.f;
     const int index=emitterIndexOf(hi.sf.instance,hi.sf.quad);
     if (index<0) return 1.f;
     const Emitter& em=params.emitters[index];
@@ -425,13 +459,22 @@ inline float emitterWeight(const Lights& L,const State& st,const Hitinfo& hi) {
 // Sky and sun seen by an escaping camera path (s=0).
 inline V escapeRadiance(const Lights& L,const State& st,const Config& cfg) {
     const V sky=skyRadiance(st.d), sun=st.media.current?gray(0.f):keyRadiance(L.key,st.d);
-    if (st.len==1) return toRgb(st.beta*(spec(sky,st.w)+spec(sun,st.w)),st.w);     // each light spectralised on its own
+    // Primary rays, and escapes from inside a medium (water beyond the traced geometry: neither light sampling nor a
+    // light path from the sky disc reaches these paths) belong to this strategy alone.
+    if (st.len==1 || st.media.current) return toRgb(st.beta*(spec(sky,st.w)+spec(sun,st.w)),st.w);   // each light spectralised on its own
     if (!cfg.useVC && !st.specular) return gray(0.f);                  // PPM: merging owns these paths
     const float disc=PI*L.radius*L.radius;
     float wSky=0.f, wSun=0.f;
     if (L.env) { const float p=L.pEnv*envPdf(st.d); wSky=1.f/(1.f+p*st.dVCM+p/disc*st.dVC); }
-    if (L.sun && maximum(sun)>0.f) { const float p=L.pSun/L.key.solid; wSun=1.f/(1.f+p*st.dVCM+p/disc*st.dVC); }
+    if (L.sun && maximum(sun)>0.f) {
+        // origin density of the light path that would produce this escape (its start projected onto the disc; the
+        // ray origin is offset 1e-4 from its surface: a disc bin boundary between the two is a ~1e-5 event)
+        float dx,dy; sunDiscCoords(st.o,st.d,L.center,L.radius,dx,dy);
+        const float p=L.pSun/L.key.solid;
+        wSun=1.f/(1.f+p*st.dVCM+p*sunDiscDensity(dx,dy,L.radius)*st.dVC);
+    }
     if (!cfg.useVC) wSky=wSun=1.f;
+    if (bidirOnly()) wSky=wSun=bidirOnly()==1?1.f:0.f;
     return toRgb(st.beta*(spec(sky,st.w)*wSky+spec(sun,st.w)*wSun),st.w);
 }
 
@@ -440,22 +483,23 @@ template<class T> V connect(const T& tracer,const State& st,const Hitinfo& hi,co
     V dir=lv.p-hi.p; const float d2=dot3(dir,dir);
     if (d2<1e-10f) return gray(0.f);
     const float dist=sqrtf(d2); dir=dir*(1.f/dist);
-    const BsdfEval ce=evalDir(hi.sc,hi.sc.wo,dir);
-    if (maximum(ce.value)<=0.f || !(ce.pdf>0.f)) return gray(0.f);
-    const float cRev=evalDir(hi.sc,dir,hi.sc.wo).pdf;
-    const V lval=importanceValue(lv.sc,-dir);
-    if (maximum(lval)<=0.f) return gray(0.f);
-    const float lFwd=evalDir(lv.sc,lv.sc.wo,-dir).pdf, lRev=evalDir(lv.sc,-dir,lv.sc.wo).pdf;
+    const Wavelengths w=combined(st.w,lv.single);
+    const SpecEval ce=evalDirS(hi.sc,hi.sc.wo,dir,w);
+    if (spMax(ce.value)<=0.f || !(ce.pdf>0.f)) return gray(0.f);
+    const float cFwd=guideMix(ce.pdf,hi.sc,dir,true);
+    const float cRev=mixPdf(hi.sc,dir,hi.sc.wo,false);
+    const SP lval=importanceS(lv.sc,-dir,w);
+    if (spMax(lval)<=0.f) return gray(0.f);
+    const float lFwd=mixPdf(lv.sc,lv.sc.wo,-dir,false), lRev=mixPdf(lv.sc,-dir,lv.sc.wo,true);
     const float cosCam=cosAt(hi.sc,dir), cosLight=cosAt(lv.sc,-dir);
-    const float camPdfA=ce.pdf*cosLight/d2, lightPdfA=lFwd*cosCam/d2;
+    const float camPdfA=cFwd*cosLight/d2, lightPdfA=lFwd*cosCam/d2;
     const bool camMerge=!hi.medium && cfg.useVM, lightMerge=lv.mergeable && cfg.useVM;
     const float wLight=camPdfA*((lightMerge?cfg.vmFactor:0.f)+lv.dVCM+lv.dVC*lRev);
     const float wCamera=lightPdfA*((camMerge?cfg.vmFactor:0.f)+st.dVCM+st.dVC*cRev);
-    const float mis=1.f/(wLight+1.f+wCamera);
-    const Wavelengths w=combined(st.w,lv.single);
+    const float mis=bidirOnly()?0.f:1.f/(wLight+1.f+wCamera);
     const SP Tr=visibility(tracer,startOf(hi,dir),startOf(lv,-dir),st.media,w,seed);
     if (spZero(Tr)) return gray(0.f);
-    SP c=st.beta*spec(ce.value,w)*spec(lval,w)*lv.beta*Tr*(mis/d2);
+    SP c=st.beta*ce.value*lval*lv.beta*Tr*(mis/d2);
     if (singleWavelength(w)) c=heroOnly(c);
     return toRgb(c,w);
 }
@@ -504,16 +548,29 @@ template<class T,class S,class Sink> void lightSubpath(const T& tracer,const Lig
     st.dVC=(e.finite?e.cosLight:1.f)/e.emissionPdfW;
     st.dVM=st.dVC*cfg.vcFactor;
     Hitinfo hi;
+    // Adaptive: photons train the radiance guide; a sun path's score (its flux times the importance density of the
+    // cells it reaches) trains the disc it started from. Both only feed the NEXT iterations' tables.
+    float score=0.f; bool delta=false;      // delta: a specular event since the emission (light sampling cannot)
+    bool lastDelta=false;                   // a specular event since the previous vertex
+    struct Scored { int bin; float& s; ~Scored() { discRecord(bin,s); } } scored{e.discBin,score};
     for (;;) {
         const Event ev=advance(tracer,st,rng,hi);
         if (ev==ESCAPE || ev==DEAD) return;
         hitUpdate(st,hi);
-        if (ev==SPECULAR) { if (!specularEvent(st,hi,rng)) return; continue; }
+        if (ev==SPECULAR) { delta=true; lastDelta=true; if (!specularEvent(st,hi,rng)) return; continue; }
+        if (OFF.guideTrain) {
+            const float wgt=guideWeight(st.beta);
+            // the first light vertex only says where the light is (light sampling's job): no direction record
+            // (unless the light came through a dielectric or mirror: then nothing else finds it)
+            if (st.len>1 || delta) guideRecord(hi.p,hi.sc.wo,wgt,GUIDE_PHOTON);
+            if (hi.sc.cell>=0 && OFF.guideImp) score+=wgt*OFF.guideImp[hi.sc.cell];
+        }
         if (cfg.useVC || cfg.useVM) {
             Vertex v; v.p=hi.p; v.beta=st.beta; v.sc=hi.sc; v.dVCM=st.dVCM; v.dVC=st.dVC; v.dVM=st.dVM; v.len=st.len;
-            v.single=singleWavelength(st.w); v.mergeable=!hi.medium;
+            v.single=singleWavelength(st.w); v.mergeable=!hi.medium; v.delta=delta;
             sink.vertex(v);
         }
+        lastDelta=false;
         if (sink.wantsSplats() && cfg.useVC) { Splat s; if (connectCamera(tracer,cam,st,hi,cfg,s)) sink.splat(s); }
         if (!scatter(st,hi,rng,cfg)) return;
     }
@@ -530,6 +587,7 @@ template<class T,class S,class Own,class Merger> V cameraSubpath(const T& tracer
     st.dVCM=cfg.lightPaths/fmaxf(cam.pixelPdfW(st.d),1e-30f); st.dVC=0.f; st.dVM=0.f;
     V color=gray(0.f);
     Hitinfo hi;
+    bool delta=false;                        // a specular event since the camera (importons, see below)
     for (;;) {
         const Event ev=advance(tracer,st,rng,hi);
         if (ev==DEAD) break;
@@ -539,14 +597,21 @@ template<class T,class S,class Own,class Merger> V cameraSubpath(const T& tracer
             const float wE=cfg.useVC?emitterWeight(L,st,hi):1.f;
             color=color+toRgb(st.beta*spec(hi.sf.emission,st.w)*wE,st.w);
         }
-        if (ev==SPECULAR) { if (!specularEvent(st,hi,rng)) break; continue; }
+        if (ev==SPECULAR) { delta=true; if (!specularEvent(st,hi,rng)) break; continue; }
+        // importons (light-path guide); the first camera vertex only points at the camera (light tracing's job): it
+        // counts for the cell's importance (sun disc scores) but not for directions
+        if (OFF.guideTrain) guideRecord(hi.p,hi.sc.wo,guideWeight(st.beta),st.len>1 || delta?GUIDE_IMPORTON:GUIDE_IMPORTANCE);
         if (cfg.useVC) {
             color=color+directLight(tracer,L,st,hi,rng,cfg);
+            // own.scale(): a fixed-capacity store keeps a uniform subset of the light vertices (reservoir); each kept
+            // one stands for seen/K of them, so every connection strategy stays unbiased.
+            V connected=gray(0.f);
             for (int i=0;i<own.count();++i) {
                 const Vertex& lv=own.at(i);
                 if (OFF.maxDepth>0 && st.len+lv.len>OFF.maxDepth+1) continue;
-                color=color+connect(tracer,st,hi,lv,cfg,rng.seed());
+                connected=connected+connect(tracer,st,hi,lv,cfg,rng.seed());
             }
+            color=color+connected*own.scale();
         }
         if (cfg.useVM && !hi.medium) {
             color=color+merger.merge(st,hi,cfg);
@@ -557,17 +622,36 @@ template<class T,class S,class Own,class Merger> V cameraSubpath(const T& tracer
     return color;
 }
 
-// Fixed-capacity storage usable on the GPU (local memory) and the CPU.
+// Fixed-capacity storage usable on the GPU (local memory) and the CPU: reservoirs (Algorithm R) instead of
+// truncation. Beyond the capacity every item is kept with probability K/seen, and the kept ones are weighted
+// seen/K (scale()), so the stored subset estimates the full sum without bias. The replacement choice hashes the
+// item itself, so the result stays a deterministic function of the random numbers (PSSMLT primary samples).
 constexpr int LOCAL_VERTICES=16, MLT_SPLATS=32;
+SG unsigned reservoirSlot(V p,unsigned seen) {
+    return hash32(__float_as_uint(p.x)*0x9e3779b9u^__float_as_uint(p.y)*0x85ebca6bu^__float_as_uint(p.z)*0xc2b2ae35u^seen*0x27d4eb2fu)%seen;
+}
 template<int K> struct LocalVertices {
-    Vertex v[K]; int n=0, dropped=0;                     // dropped: vertices beyond K (reported, never silent)
-    void vertex(const Vertex& x) { if (n<K) v[n++]=x; else ++dropped; }
+    Vertex v[K]; int n=0, seen=0;
+    void vertex(const Vertex& x) {
+        ++seen;
+        if (n<K) { v[n++]=x; return; }
+        const unsigned j=reservoirSlot(x.p,unsigned(seen));
+        if (j<unsigned(K)) v[j]=x;
+    }
     int count() const { return n; }
     const Vertex& at(int i) const { return v[i]; }
+    float scale() const { return seen>K?float(seen)/float(K):1.f; }
+    int subsampled() const { return seen>K?seen-K:0; }     // vertices represented by others (reported only)
 };
 template<int N> struct SplatList {
-    Splat s[N]; int n=0, dropped=0, droppedVertices=0;
-    void splat(const Splat& x) { if (n<N) s[n++]=x; else ++dropped; }
+    Splat s[N]; int n=0, seen=0, subsampled=0, subsampledVertices=0;
+    void splat(const Splat& x) {
+        ++seen;
+        if (n<N) { s[n++]=x; return; }
+        const unsigned j=reservoirSlot(vec(x.x,x.y,x.rgb.x),unsigned(seen));
+        if (j<unsigned(N)) s[j]=x;
+    }
+    float scale() const { return seen>N?float(seen)/float(N):1.f; }
 };
 template<class Vs,class Ps> struct PairSink {
     Vs* vs; Ps* ps;
@@ -576,29 +660,42 @@ template<class Vs,class Ps> struct PairSink {
     bool wantsSplats() const { return ps!=nullptr; }
 };
 struct NoMerger { V merge(const State&,const Hitinfo&,const Config&) { return gray(0.f); } };
-struct NoVertices { int count() const { return 0; } const Vertex& at(int) const { return *static_cast<const Vertex*>(nullptr); } };
+struct NoVertices { int count() const { return 0; } const Vertex& at(int) const { return *static_cast<const Vertex*>(nullptr); } float scale() const { return 1.f; } };
 
-// PSSMLT evaluation over BPT: one light subpath (at most LOCAL_VERTICES stored) and one camera subpath from the
-// primary samples; contributions (camera pixel + light-tracing splats, at most MLT_SPLATS) and their luminance.
-// MIS and splats are in the measure of one pixel sample among W*H (expected contribution = pixel value / pixels).
+// PSSMLT evaluation over BPT: one light subpath (reservoir of LOCAL_VERTICES connectable vertices) and one camera
+// subpath from the primary samples; contributions (the camera splat + a reservoir of MLT_SPLATS-1 light-tracing
+// splats, weighted) and their luminance. The camera position is uniform over the film grown by the filter margin
+// (Camera::filmArea), so pixels at the image border receive every film point their filter reaches; MIS and splats
+// are in the measure of one film sample over that area (expected contribution = pixel value / area).
 template<class T,class S> float mltEvaluate(const T& tracer,const Lights& L,const Camera& cam,S& ps,SplatList<MLT_SPLATS>& out) {
-    out.n=0;
-    Config cfg; cfg.useVC=true; cfg.useVM=false; cfg.lightPaths=cam.W*cam.H;
+    out.n=0; out.seen=0;
+    Config cfg; cfg.useVC=true; cfg.useVM=false; cfg.lightPaths=cam.filmArea();
     const Wavelengths w=sampleWavelengths(ps.next());
-    const float px=ps.next()*cam.W, py=ps.next()*cam.H;
+    const float px=-cam.margin+ps.next()*(cam.W+2.f*cam.margin), py=-cam.margin+ps.next()*(cam.H+2.f*cam.margin);
     LocalVertices<LOCAL_VERTICES> own;
-    SplatList<MLT_SPLATS> splats;
-    PairSink<LocalVertices<LOCAL_VERTICES>,SplatList<MLT_SPLATS>> sink{&own,&splats};
+    SplatList<MLT_SPLATS-1> splats;
+    PairSink<LocalVertices<LOCAL_VERTICES>,SplatList<MLT_SPLATS-1>> sink{&own,&splats};
     lightSubpath(tracer,L,cam,ps,w,cfg,sink);
     NoMerger nm;
     const V c=cameraSubpath(tracer,L,cam,ps,w,px,py,cfg,own,nm);
     out.splat({px,py,finite3(c)});
-    for (int i=0;i<splats.n;++i) out.splat({splats.s[i].x,splats.s[i].y,finite3(splats.s[i].rgb)});
-    out.dropped+=splats.dropped; out.droppedVertices=own.dropped;
+    const float k=splats.scale();
+    for (int i=0;i<splats.n;++i) out.splat({splats.s[i].x,splats.s[i].y,finite3(splats.s[i].rgb)*k});
+    out.subsampled=splats.seen>splats.n?splats.seen-splats.n:0; out.subsampledVertices=own.subsampled();
+    // Target function: luminance weights on the ABSOLUTE channel values. A few hero wavelengths give RGB with
+    // negative channels (deep blue samples: negative red/green), so the plain luminance of a sample with real
+    // contributions can be <= 0; such states were never accepted and their light was lost (sunlit water: blue
+    // -50%, the pool floor at 13-23% of PT). Any f > 0 wherever a splat is non-zero keeps PSSMLT unbiased.
     float f=0.f;
-    for (int i=0;i<out.n;++i) f+=luminance(out.s[i].rgb);
-    return fmaxf(f,0.f);
+    for (int i=0;i<out.n;++i) { const V c=out.s[i].rgb; f+=.2126f*fabsf(c.x)+.7152f*fabsf(c.y)+.0722f*fabsf(c.z); }
+    return isfinite(f)?f:0.f;
 }
+// Markov chains target min(f, cap) instead of f (any target that is > 0 wherever a contribution is non-zero keeps
+// PSSMLT unbiased: image = b' E[splat / f'] with b' = E[f']). Uncapped, one sunlit path through the water surface
+// (f ~ 1e5 times a typical path) took most chains at the bootstrap and kept them: one pixel held the image's energy.
+// The cap comes from one half of the bootstrap; the other half seeds the chains and estimates b' (independent).
+SG float mltTarget(float f) { return OFF.mltCap>0.f?fminf(f,OFF.mltCap):f; }
+// The cap: 4x the 99th percentile of the non-zero raw values of the even bootstrap samples (host.cpp, offline.cpp).
 
 
 // ------------------------------------------------------------------ SPPM paths (shared)
@@ -626,20 +723,20 @@ template<class T,class S> V sppmCamera(const T& tracer,const Lights& L,const Cam
         {
             Illum il;
             if (illuminate(L,hi.p,rng,st.w,il) && (il.finite || !st.media.current)) {
-                const BsdfEval e=evalDir(hi.sc,hi.sc.wo,il.dir);
-                if (maximum(e.value)>0.f) {
+                const SpecEval e=evalDirS(hi.sc,hi.sc.wo,il.dir,st.w);
+                if (spMax(e.value)>0.f) {
                     unsigned sd=rng.seed();
                     const V from=startOf(hi,il.dir);
                     const SP Tr=il.finite?visibility(tracer,from,il.end,st.media,st.w,sd):shadowSpectral(tracer,from,il.dir,RAY_INFINITE,st.media,st.w,sd);
                     const float mis=misWeight(il.directPdfW,e.pdf);
-                    if (!spZero(Tr)) direct=direct+toRgb(st.beta*spec(e.value,st.w)*il.Le*Tr*(mis/il.directPdfW),st.w);
+                    if (!spZero(Tr)) direct=direct+toRgb(st.beta*e.value*il.Le*Tr*(mis/il.directPdfW),st.w);
                 }
             }
             V wi;
             if (sampleScatter(hi.sc,rng,wi)) {
-                const BsdfEval e=evalDir(hi.sc,hi.sc.wo,wi);
-                if (e.pdf>0.f && maximum(e.value)>0.f) {
-                    State probe=st; probe.d=wi; probe.o=startOf(hi,wi); probe.beta=st.beta*spec(e.value,st.w)*(1.f/e.pdf);
+                const SpecEval e=evalDirS(hi.sc,hi.sc.wo,wi,st.w);
+                if (e.pdf>0.f && spMax(e.value)>0.f) {
+                    State probe=st; probe.d=wi; probe.o=startOf(hi,wi); probe.beta=st.beta*e.value*(1.f/e.pdf);
                     Hitinfo h2;
                     Event e2=advance(tracer,probe,rng,h2);
                     bool delta=false;            // went through dielectric / film reflections (light sampling cannot)
@@ -649,9 +746,11 @@ template<class T,class S> V sppmCamera(const T& tracer,const Lights& L,const Cam
                         delta=true;
                         e2=advance(tracer,probe,rng,h2);
                     }
-                    if (e2==ESCAPE && !probe.media.current) {
-                        const V dir=probe.d, sky=skyRadiance(dir), sun=keyRadiance(L.key,dir);
-                        const float ws=delta?1.f:L.env?misWeight(e.pdf,L.pEnv*envPdf(dir)):1.f;
+                    if (e2==ESCAPE) {
+                        // from inside a medium (water beyond the geometry) light sampling cannot reach the sky: weight 1
+                        const bool inside=probe.media.current!=0u;
+                        const V dir=probe.d, sky=skyRadiance(dir), sun=inside?gray(0.f):keyRadiance(L.key,dir);
+                        const float ws=delta || inside?1.f:L.env?misWeight(e.pdf,L.pEnv*envPdf(dir)):1.f;
                         const float wsun=delta?1.f:L.sun?misWeight(e.pdf,L.pSun/L.key.solid):1.f;
                         direct=direct+toRgb(probe.beta*(spec(sky,probe.w)*ws+spec(sun,probe.w)*wsun),probe.w);
                     } else if (e2==VERTEX && !h2.medium && kind(h2.sf.material)==5 && h2.front && delta) {
@@ -700,11 +799,11 @@ template<class T,class S,class D> void sppmPhoton(const T& tracer,const Lights& 
 // value = f |Ns.wi|, so the merge uses value / |Ng.wi| (not f alone). Either end may have collapsed to the hero
 // wavelength: the product then keeps only the hero and the compensation is applied once.
 inline V sppmFlux(const VisiblePoint& vp,const Hitinfo& hi,const State& st) {
-    const BsdfEval e=evalDir(vp.sc,vp.sc.wo,hi.sc.wo);
+    const SpecEval e=evalDirS(vp.sc,vp.sc.wo,hi.sc.wo,vp.w);
     const float cg=fabsf(dot3(vp.sc.bsdf.ng,hi.sc.wo));
-    if (maximum(e.value)<=0.f || cg<1e-5f) return gray(0.f);
+    if (spMax(e.value)<=0.f || cg<1e-5f) return gray(0.f);
     const bool single=singleWavelength(vp.w) || singleWavelength(st.w);
-    SP phi=vp.beta*spec(e.value*(1.f/cg),vp.w)*st.beta;
+    SP phi=vp.beta*e.value*(1.f/cg)*st.beta;
     if (single) phi=heroOnly(phi);
     return finite3(toRgb(phi,single?combined(vp.w,true):vp.w));
 }

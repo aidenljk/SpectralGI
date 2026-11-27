@@ -63,6 +63,14 @@ public final class Scene {
             if (mesh == EMPTY) {
                 current.remove(key);
                 pending.remove(key);
+                // A real deletion (the section's last block is gone) is part of the recorded scene state: replay
+                // removes it (count 0). Sections leaving the camera's range are not deletions and are not recorded.
+                if (gpu.containsKey(key) && Cinema.recording()) {
+                    synchronized (Cinema.pendingChanges) {
+                        Cinema.pendingChanges.add(new SceneSnapshot.Section(ChunkSectionPos.unpackX(key), ChunkSectionPos.unpackY(key),
+                                ChunkSectionPos.unpackZ(key), 0, ByteBuffer.allocateDirect(0)));
+                    }
+                }
                 evict(key);
             } else {
                 current.put(key, mesh);
@@ -102,6 +110,7 @@ public final class Scene {
                 if (other != null) around[side] = other.faces();
             }
             mesh.write(staging, around);
+            EmitterMedia.mark(staging, mesh.quadCount, ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k));
             NativeBridge.section(ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k),
                     staging, mesh.quadCount);
             if (Cinema.recording()) {
@@ -136,6 +145,7 @@ public final class Scene {
             }
             ByteBuffer buffer = ByteBuffer.allocateDirect(mesh.quadCount * SectionMesh.QUAD_BYTES + 64).order(ByteOrder.nativeOrder());
             mesh.write(buffer, around);
+            EmitterMedia.mark(buffer, mesh.quadCount, ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k));
             ByteBuffer exact = ByteBuffer.allocateDirect(mesh.quadCount * SectionMesh.QUAD_BYTES).order(ByteOrder.nativeOrder());
             ByteBuffer src = buffer.duplicate(); src.position(0).limit(exact.capacity()); exact.put(src).flip();
             out.add(new SceneSnapshot.Section(ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k), mesh.quadCount, exact));

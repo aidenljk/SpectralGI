@@ -76,7 +76,7 @@ SG void followPhoton(V origin,V dir,Hit hit,Media media,V flux,int band,unsigned
             else flux=flux*s.albedo;
         } else {
             Boundary b=boundary(media,s.material,dot3(dir,s.ng)<0.f,s.contact);
-            Interface f=interfaceAt(dir,s.ng,s.point,s.material,b,band,params.camera[C_TIME]);
+            Interface f=interfaceAt(dir,s.ng,s.point,s.material,b,band,params.camera[C_TIME],params.wavePhase);
             // Photon transport carries flux. Fresnel Russian roulette already weights
             // the branches; an eta-squared factor here would overlight a flat pool.
             if(random01(seed)<f.fresnel) dir=f.reflected;
@@ -175,7 +175,7 @@ SG V shadowRay(V o,V dir,float limit,float extra,Media medium,V bend,bool& cross
                 if(entering && !entered) { entered=true; entry=face; }
                 else if(leaving && entered && fabsf(dot3(face,entry))>.9999f) entered=false;
                 else return gray(0.f);
-                Interface f=interfaceAt(optical,s.ng,s.point,s.material,b,1,params.camera[C_TIME]);
+                Interface f=interfaceAt(optical,s.ng,s.point,s.material,b,1,params.camera[C_TIME],params.wavePhase);
                 if(f.fresnel>=1.f) return gray(0.f);
                 transmission=transmission*(1.f-f.fresnel);
                 optical=f.refracted;
@@ -339,7 +339,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                         } else band=1;
                     }
                     Boundary b=boundary(media,s.material,front,s.contact);
-                    Interface f=interfaceAt(dir,s.ng,s.point,s.material,b,band,params.camera[C_TIME]);
+                    Interface f=interfaceAt(dir,s.ng,s.point,s.material,b,band,params.camera[C_TIME],params.wavePhase);
                     if(random01(seed)<f.fresnel) { dir=f.reflected; bent=true; exitState=2; }
                     else {
                         V face=front?s.ng:-s.ng;
@@ -400,6 +400,10 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
         // continues: further scattering vertices follow. Either way one BSDF sample leaves this
         // vertex (at the cap it only collects emission), so light samples always use MIS weights.
         bool continues=(params.flags&GI) && scatterCount+1<maxScatter;
+        // Real time with GI and light sampling stops at the cap without the terminal BSDF segment: light sampling is
+        // then the only strategy for direct light at this vertex and takes the whole weight (a MIS share left to a
+        // BSDF sample that is never traced was simply lost).
+        const bool soleNee=!continues && !strict && (params.flags&GI) && !(params.flags&NO_NEE);
         // One shadow ray per vertex: every light strategy (key light, emitter RIS, environment) offers its
         // candidate to a streaming reservoir weighted by the unshadowed contribution; the one kept is
         // scaled by sum / weight (unbiased one-sample combination of the strategies).
@@ -431,12 +435,12 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
             radiance=radiance+c; diffuseRadiance=diffuseRadiance+c*(split?gray(1.f):share);
         }
         if(maximum(k.E)>1e-7f && !((params.flags&SUN_ONLY) && !k.sun)) {
-            V wi=sampleCone(k.dir,k.cosMax,seed);
+            V wi=sampleKeyCone(k,seed);
             BsdfEval e=evalScatter(vertex,wi);
             if(maximum(e.value)>0.f) {
                 // L/pdf = (E/solid)/(1/solid). Through a dielectric inside the photon footprint
                 // the photon map owns the diffuse lobe; the glossy lobe keeps this ray.
-                float w=powerHeuristic(1.f/k.solid,e.pdf);
+                float w=soleNee?1.f:powerHeuristic(1.f/k.solid,e.pdf);
                 V full=throughput*e.value*k.E*w, fullD=throughput*e.diffuse*k.E*w;
                 V glassy=strict?full:throughput*(e.value-e.diffuse*mapped)*k.E;
                 V glassyD=strict?fullD:throughput*e.diffuse*k.E*(1.f-mapped);
@@ -465,7 +469,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
             }
             if(chosen>0.f) {
                 {
-                    float w=powerHeuristic(pdf,e.pdf)*wsum/((scatterCount?1.f:4.f)*chosen);
+                    float w=(soleNee?1.f:powerHeuristic(pdf,e.pdf))*wsum/((scatterCount?1.f:4.f)*chosen);
                     V c=throughput*e.value*L*w, d=split?throughput*e.diffuse*L*w:c*share;
                     // Visibility runs between the offset receiver and the sampled emitter point lifted
                     // off its surface, so an occluder right in front of the lamp is still found; the
@@ -486,7 +490,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
             if(sampleEnv(seed,wi,L,pdf)) {
                 BsdfEval e=evalScatter(vertex,wi);
                 if(maximum(e.value)>0.f) {
-                    float w=powerHeuristic(pdf,e.pdf)/pdf;
+                    float w=(soleNee?1.f:powerHeuristic(pdf,e.pdf))/pdf;
                     V c=throughput*e.value*L*w, d=split?throughput*e.diffuse*L*w:c*share;
                     offer({inMedium?origin:offsetPoint(origin,ng,wi),wi,c,c,d,d,gray(0.f),FAR_RAY,0.f});
                 }
@@ -523,7 +527,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                     // Density of `way` (solid angle), and of the line the sample was drawn along.
                     float light=job.lamp/fmaxf(slabSpread(tangent,height-pane,pane,n)*fmaxf(0.f,-dot3(lampNormal,way)),1e-20f);
                     float drawn=job.lamp*far*far/fmaxf(-dot3(lampNormal,line),1e-6f);
-                    float w=light<1e19f?powerHeuristic(light,e.pdf)*drawn/light:0.f;
+                    float w=light<1e19f?(soleNee?1.f:powerHeuristic(light,e.pdf))*drawn/light:0.f;
                     c=job.base*e.value*through*w;
                     d=split?job.base*e.diffuse*through*w:c*share;
                 }
@@ -578,7 +582,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
         // ---- continue the path
         ++scatterCount;
         // Real time with GI and light sampling: the cap is a declared truncation (no terminal segment).
-        if(!continues && !strict && (params.flags&GI) && !(params.flags&NO_NEE)) break;
+        if(soleNee) break;
         last=!continues;
         fromWater=!strict && kind(media.current)==3; exitState=0;
         V wi;
@@ -665,7 +669,7 @@ extern "C" __global__ void __raygen__camera() {
     float jy=reference?random01(seed):params.dlssOn?params.jitter[1]:.5f;
     V eye=cameraOrigin(),dir=rayDirection(params.camera,id.x+jx,id.y+jy);
     float radius=params.camera[C_RADIUS]>0.f?params.camera[C_RADIUS]:FAR_RAY;
-    Hit h=trace(eye,dir,radius*1.75f);
+    Hit h=trace(eye,dir,radius*1.75f,OPTIX_RAY_FLAG_NONE,VIS_PRIMARY);   // entities: rasterized by vanilla
     Media medium={params.camera[C_UNDERWATER]>.5f?3u:0u,0u};
     V sigmaS,sigmaT; float g;
     bool cameraScatters=scatteringMedium(medium.current,sigmaS,sigmaT,g);
@@ -709,7 +713,7 @@ extern "C" __global__ void __raygen__camera() {
     else {
         bool front=dot3(dir,first.ng)<0.f;
         b=boundary(medium,first.material,front,first.contact);
-        Interface green=interfaceAt(dir,first.ng,first.point,first.material,b,1,params.camera[C_TIME]);
+        Interface green=interfaceAt(dir,first.ng,first.point,first.material,b,1,params.camera[C_TIME],params.wavePhase);
         const V through=cameraScatters?mediumTransmittance(medium.current,h.t):beer(b.from,h.t);
         // Denoiser guides follow the stronger branch: the mirror image above 50% reflectance (grazing
         // views, total internal reflection), otherwise what is seen through the interface. Through a
@@ -721,8 +725,8 @@ extern "C" __global__ void __raygen__camera() {
         // Total reflection is decided per band: just past green's critical angle (glass to air,
         // 41.19 to 41.33 degrees) red still transmits about 30%, so green must not veto the split.
         bool split=(params.flags&DISPERSION) && kind(first.material)!=3 && (green.fresnel<1.f ||
-            interfaceAt(dir,first.ng,first.point,first.material,b,0,params.camera[C_TIME]).fresnel<1.f ||
-            interfaceAt(dir,first.ng,first.point,first.material,b,2,params.camera[C_TIME]).fresnel<1.f);
+            interfaceAt(dir,first.ng,first.point,first.material,b,0,params.camera[C_TIME],params.wavePhase).fresnel<1.f ||
+            interfaceAt(dir,first.ng,first.point,first.material,b,2,params.camera[C_TIME],params.wavePhase).fresnel<1.f);
         // Parallel slab (pane, wall of glass blocks, ice sheet) entered from the camera's medium: the
         // exit face is probed once and the whole slab is resolved in closed form, internal reflections
         // and absorption included: T = (1-F1)(1-F2)a / (1 - F1 F2 a^2), R = F1 + (1-F1)^2 F2 a^2 / (1 - F1 F2 a^2)
@@ -739,7 +743,7 @@ extern "C" __global__ void __raygen__camera() {
         // also ends the split: there the bands land within 0.4% of the glass thickness of each other.
         if(kind(first.material)!=3 && green.fresnel<1.f && front) {
             V inside=offsetPoint(first.point,first.ng,green.refracted);
-            Hit exit=trace(inside,green.refracted,8.f);
+            Hit exit=trace(inside,green.refracted,8.f,OPTIX_RAY_FLAG_NONE,VIS_PRIMARY);
             if(exit.t>0.f) {
                 Surface back=unpack(exit,inside,green.refracted);
                 if(fabsf(dot3(back.ng,first.ng))>.9999f) {
@@ -747,7 +751,7 @@ extern "C" __global__ void __raygen__camera() {
                     Boundary bo=boundary(b.next,back.material,dot3(green.refracted,back.ng)<0.f,back.contact);
                     if(front && dielectric(back.material) && back.coverage<=0.f &&
                        bo.to==medium.current && bo.next.current==medium.current && !bo.next.outer) {
-                        Interface out=interfaceAt(green.refracted,back.ng,back.point,back.material,bo,1,params.camera[C_TIME]);
+                        Interface out=interfaceAt(green.refracted,back.ng,back.point,back.material,bo,1,params.camera[C_TIME],params.wavePhase);
                         if(out.fresnel<1.f) {
                             V a=beer(b.next.current,exit.t);
                             float f1=green.fresnel,f2=out.fresnel, scale=green.eta*green.eta*out.eta*out.eta;
@@ -769,7 +773,7 @@ extern "C" __global__ void __raygen__camera() {
         Interface bands[3];
         bands[1]=green;
         if(split) for(int k=0;k<3;k+=2) {
-            bands[k]=interfaceAt(dir,first.ng,first.point,first.material,b,k,params.camera[C_TIME]);
+            bands[k]=interfaceAt(dir,first.ng,first.point,first.material,b,k,params.camera[C_TIME],params.wavePhase);
             if(k==0) fresnel.x=bands[k].fresnel; else fresnel.z=bands[k].fresnel;
         }
         // Sun glitter (real time): water's capillary roughness spreads the sun's mirror image into
@@ -1121,7 +1125,7 @@ extern "C" __global__ void __raygen__exposure() {
     bins[EXPOSURE_BINS]=bins[EXPOSURE_BINS+1]=0u;
     if(weight<=0.f) return;
     float average=sum/weight;
-    float target=clampf(log2f(.30f)-.80f*average+params.camera[C_EV],-4.f,7.f);
+    float target=clampf(log2f(.30f)-.70f*average+params.camera[C_EV],-4.f,7.f);
     float now=state[0]>0.f?log2f(state[0]):target;
     if(!(now==now)) now=target;
     now+=(target-now)*(target>now?.035f:.07f);

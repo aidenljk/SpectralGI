@@ -152,18 +152,23 @@ SG float slabSpread(float tangent,float air,float thick,float n) {
     float q=n*n+(n*n-1.f)*tangent*tangent, r=sqrtf(q);
     return 1.f/(fmaxf((air+thick/r)*(air+thick*n*n/(q*r)),1e-12f)*(1.f+tangent*tangent));
 }
-SG V waterNormal(V n,V p,float time) {
+// phase: WAVE_PHASES offsets of the floating origin (wavePhases() in shared.h), so the waves are a function of the
+// world position and do not jump when the origin moves; null = origin at 0.
+SG V waterNormal(V n,V p,float time,const float* phase) {
     if(fabsf(n.y)<.92f || time<0.f) return n;
     // Directional gravity waves with deep-water dispersion (omega^2 = g k, 1 block = 1 m),
     // slowed for sheltered pools. Steepness is the slope amplitude A*k of each train.
+    // (Constants shared with wavePhases() in shared.h: keep them in step.)
     const float dirX[5]={.96f,-.55f,.32f,-.89f,.71f}, dirZ[5]={.28f,.83f,-.95f,-.45f,.70f};
     const float wavelength[5]={5.3f,3.1f,1.9f,1.17f,.73f};
     const float steepness[5]={.030f,.026f,.019f,.013f,.008f};
-    float x=p.x+.35f*sinf(.21f*p.z+.13f*time), z=p.z+.35f*sinf(.19f*p.x-.11f*time);
+    // With `phase` the time terms are already in it (wavePhases, double precision on the host); without, the old form.
+    const float pa=phase?phase[0]:.13f*time, pb=phase?phase[1]:-.11f*time;
+    float x=p.x+.35f*sinf(.21f*p.z+pa), z=p.z+.35f*sinf(.19f*p.x+pb);
     float dx=0.f,dz=0.f;
     for(int i=0;i<5;++i) {
         float k=2.f*PI/wavelength[i], omega=.55f*sqrtf(9.8f*k);
-        float s=steepness[i]*cosf(k*(dirX[i]*x+dirZ[i]*z)-omega*time+1.7f*i);
+        float s=steepness[i]*cosf(k*(dirX[i]*x+dirZ[i]*z)+1.7f*i+(phase?phase[2+i]:-omega*time));
         dx+=s*dirX[i]; dz+=s*dirZ[i];
     }
     V out=unit(vec(-dx,1.f,-dz));
@@ -180,9 +185,9 @@ SG Interface solveInterface(V in,V normal,float ni,float nt) {
     float rp=(nt*cosI-ni*cosT)/fmaxf(1.e-8f,nt*cosI+ni*cosT);
     return {reflected,in*eta+normal*(eta*cosI-cosT),.5f*(rs*rs+rp*rp),eta};
 }
-SG Interface interfaceAt(V dir,V ng,V point,unsigned material,Boundary b,int band,float time) {
+SG Interface interfaceAt(V dir,V ng,V point,unsigned material,Boundary b,int band,float time,const float* phase) {
     V face=dot3(dir,ng)<0.f?ng:-ng;
-    V optical=kind(material)==3?waterNormal(face,point,time):face;
+    V optical=kind(material)==3?waterNormal(face,point,time,phase):face;
     float ni=indexOf(b.from,band),nt=indexOf(b.to,band);
     Interface f=solveInterface(dir,optical,ni,nt);
     // Bump mapping cannot move a ray across the opposite geometric hemisphere.

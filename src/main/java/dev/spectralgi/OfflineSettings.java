@@ -8,10 +8,18 @@ import java.util.Properties;
  * otherwise consistent options (radiance clamp, merging integrators) may be enabled and are reported as biased.
  */
 public final class OfflineSettings {
+    /** Manual integrators; their ordinals are the native ids (Adaptive is native id 7, see toNative). */
     enum Integrator { PATH, BRANCHED, BDPT, VCM, PPM, SPPM, MLT }
+    static final int ADAPTIVE_ID = 7;
     enum Denoiser { NONE, OIDN, OPTIX_TEMPORAL }
     enum Devices { GPU, CPU, BOTH }
 
+    /** Integrator mode: Adaptive (guided, picks PT / BPT / VCM by measured efficiency) or a manual integrator. */
+    boolean adaptive = true;
+    /** Adaptive estimator: true = consistent (VCM merging allowed: every caustic), false = unbiased only (PT, BPT). */
+    boolean adaptiveMerging = true;
+    /** Tests only (property adaptiveForce): 2 all tiles path traced, 3 all BPT-style, 4 all VCM; 0 = adaptive. */
+    int adaptiveForce = 0;
     Integrator integrator = Integrator.PATH;
     Denoiser denoiser = Denoiser.OIDN;
     Devices devices = Devices.GPU;
@@ -46,11 +54,18 @@ public final class OfflineSettings {
     /** Layout read by NativeBridge.offlineBegin (host.cpp). */
     /** cameraMedium: material word of the medium the camera starts in (0 air). Strict mode never caps bounces. */
     float[] toNative(int cameraMedium) {
+        // Adaptive runs its own configuration: plain light sampling, no branching, no manifold sampling, no clamp,
+        // no bounce cap (its path-tracing candidate is the guided unbiased tracer).
+        if (adaptive)
+            return new float[]{0, rrDepth, 1, 1, 0, splitBudget, dispersion ? 1 : 0, waterDispersion ? 1 : 0, volumes ? 1 : 0, 1,
+                    fogDensity, fogHeight, fogFalloff, fogAnisotropy, waterTurbidity, filterRadius, 0, seed,
+                    ADAPTIVE_ID, mergeRadius, mergeAlpha, largeStep, 0, cameraMedium & 0xFFFF, cameraMedium >>> 16,
+                    adaptiveForce >= 2 ? adaptiveForce : adaptiveMerging ? 1 : 0};
         return new float[]{strict ? 0 : maxDepth, rrDepth, lightSamples, integrator == Integrator.BRANCHED ? Math.max(2, bsdfSplits) : bsdfSplits,
                 integrator == Integrator.BRANCHED ? Math.max(1, splitDepth) : splitDepth, splitBudget,
                 dispersion ? 1 : 0, waterDispersion ? 1 : 0, volumes ? 1 : 0, strict ? 1 : 0,
                 fogDensity, fogHeight, fogFalloff, fogAnisotropy, waterTurbidity, filterRadius, strict ? 0 : clampRadiance, seed,
-                integrator.ordinal(), mergeRadius, mergeAlpha, largeStep, manifold ? 1 : 0, cameraMedium & 0xFFFF, cameraMedium >>> 16};
+                integrator.ordinal(), mergeRadius, mergeAlpha, largeStep, manifold ? 1 : 0, cameraMedium & 0xFFFF, cameraMedium >>> 16, 0};
     }
 
     /**
@@ -59,6 +74,7 @@ public final class OfflineSettings {
      * consistent; a radiance clamp makes any of them biased. Denoised outputs are never ground truth.
      */
     String estimatorKey() {
+        if (adaptive) return adaptiveMerging ? "consistent" : "unbiased";
         if (!strict && (clampRadiance > 0 || maxDepth > 0)) return "biased";      // clamp or bounce cap: truncated estimate
         return switch (integrator) {
             case PATH, BRANCHED, BDPT -> strict ? "unbiased" : "unbiased_fast";
@@ -66,17 +82,20 @@ public final class OfflineSettings {
         };
     }
 
+    /** Readable class; "unbiased" is relative to the scene model (see the manifest's model and subsampled lines). */
     String estimator() {
         return switch (estimatorKey()) {
-            case "unbiased" -> "unbiased";
-            case "unbiased_fast" -> "unbiased (non-strict options)";
+            case "unbiased" -> "unbiased (relative to the scene model)";
+            case "unbiased_fast" -> "unbiased (relative to the scene model; non-strict options)";
             case "consistent" -> "consistent (biased for finite samples)";
-            default -> "biased (radiance clamp)";
+            default -> "biased (radiance clamp or bounce cap)";
         };
     }
 
     Properties save() {
         Properties p = new Properties();
+        p.setProperty("mode", adaptive ? "ADAPTIVE" : "MANUAL"); p.setProperty("adaptiveMerging", "" + adaptiveMerging);
+        if (adaptiveForce != 0) p.setProperty("adaptiveForce", "" + adaptiveForce);
         p.setProperty("integrator", integrator.name()); p.setProperty("denoiser", denoiser.name()); p.setProperty("devices", devices.name());
         p.setProperty("strict", "" + strict); p.setProperty("samples", "" + samples); p.setProperty("timeLimit", "" + timeLimit);
         p.setProperty("noiseThreshold", "" + noiseThreshold); p.setProperty("maxDepth", "" + maxDepth); p.setProperty("rrDepth", "" + rrDepth);
@@ -99,6 +118,12 @@ public final class OfflineSettings {
             s.denoiser = Denoiser.valueOf(p.getProperty("denoiser", s.denoiser.name()));
             s.devices = Devices.valueOf(p.getProperty("devices", s.devices.name()));
         } catch (IllegalArgumentException ignored) {}
+        // Files from before the mode existed: a non-default integrator was chosen by hand (stays manual), the old
+        // default (path tracing) becomes Adaptive.
+        String mode = p.getProperty("mode");
+        s.adaptive = mode != null ? mode.equals("ADAPTIVE") : s.integrator == Integrator.PATH;
+        s.adaptiveMerging = b(p, "adaptiveMerging", s.adaptiveMerging);
+        s.adaptiveForce = i(p, "adaptiveForce", 0);
         s.strict = b(p, "strict", s.strict); s.samples = i(p, "samples", s.samples); s.timeLimit = i(p, "timeLimit", s.timeLimit);
         s.noiseThreshold = f(p, "noiseThreshold", s.noiseThreshold); s.maxDepth = i(p, "maxDepth", s.maxDepth); s.rrDepth = i(p, "rrDepth", s.rrDepth);
         s.lightSamples = i(p, "lightSamples", s.lightSamples); s.bsdfSplits = i(p, "bsdfSplits", s.bsdfSplits); s.splitDepth = i(p, "splitDepth", s.splitDepth);

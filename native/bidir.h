@@ -105,20 +105,20 @@ inline V mergeAt(const State& st,const Hitinfo& hi,const std::vector<Vertex>& li
         const Vertex& lv=lights[i];
         const V d=lv.p-hi.p;
         if (dot3(d,d)>cfg.radius2) return;
-        if (cfg.maxLen>0 && st.len+lv.len>cfg.maxLen+1) return;
+        if (OFF.maxDepth>0 && st.len+lv.len>OFF.maxDepth+1) return;     // the same length rule as connections (GPU too)
         const V wl=lv.sc.wo;
-        const BsdfEval e=evalDir(hi.sc,hi.sc.wo,wl);
-        if (maximum(e.value)<=0.f) return;
+        const SpecEval e=evalDirS(hi.sc,hi.sc.wo,wl,st.w);
+        if (spMax(e.value)<=0.f) return;
         const float c=fabsf(dot3(hi.sc.bsdf.ng,wl));            // geometric area density (see sppmFlux)
         if (c<1e-5f) return;
-        const float rev=evalDir(hi.sc,wl,hi.sc.wo).pdf;
+        const float rev=pdfDir(hi.sc,wl,hi.sc.wo);
         float mis=1.f;
         if (!cfg.ppm) {
             const float wLight=lv.dVCM*cfg.vcFactor+lv.dVM*e.pdf;
             const float wCamera=st.dVCM*cfg.vcFactor+st.dVM*rev;
             mis=1.f/(wLight+1.f+wCamera);
         }
-        const SP f=spec(e.value*(1.f/c),st.w)*lv.beta*mis;          // value/|Ng.wl|: shading-normal kernel over geometric area
+        const SP f=e.value*(1.f/c)*lv.beta*mis;          // value/|Ng.wl|: shading-normal kernel over geometric area
         if (lv.single) sumHero=sumHero+heroOnly(f); else sum=sum+f;
     });
     V rgb=toRgb(st.beta*sum*cfg.vmNorm,st.w);
@@ -138,6 +138,7 @@ struct VectorOwn {
     const std::vector<Vertex>* v;
     int count() const { return v?int(v->size()):0; }
     const Vertex& at(int i) const { return (*v)[size_t(i)]; }
+    float scale() const { return 1.f; }                    // complete storage
 };
 struct GridMerger {
     const std::vector<Vertex>* all; const Grid* grid;
@@ -232,7 +233,7 @@ template<class T> void vcmIteration(const T& tracer,const Lights& L,const Camera
 struct SppmPixel {
     V direct=gray(0.f); V tau=gray(0.f); V phi=gray(0.f); float r2=0.f, n=0.f; int m=0;
     V directNow=gray(0.f);                 // this iteration's direct light
-    double inst=0.0, inst2=0.0;            // per-iteration estimates (noise statistics only)
+    double inst[3]{}, inst2[3]{};          // per-iteration estimates per channel and their squares (noise statistics only)
 };
 
 template<class T> void sppmIteration(const T& tracer,const Lights& L,const Camera& cam,int iteration,unsigned seed,int threads,
@@ -241,6 +242,7 @@ template<class T> void sppmIteration(const T& tracer,const Lights& L,const Camer
     Rng wr{hash32(seed^0x51ed270bu)};
     const Wavelengths w=sampleWavelengths(wr.next());
     std::vector<VisiblePoint> vp(static_cast<size_t>(pixels));
+    (void)iteration;
     parallel(threads,[&](int t) {
         for (int y=t;y<H && !stop.load();y+=threads) for (int x=0;x<W;++x) {
             const int at=y*W+x;
@@ -283,15 +285,15 @@ template<class T> void sppmIteration(const T& tracer,const Lights& L,const Camer
     const float alpha=OFF.mergeAlpha;
     for (int i=0;i<pixels;++i) {
         SppmPixel& p=px[i];
-        const double now=luminance(p.directNow)+(p.r2>0.f?luminance(p.phi)/(double(photons)*PI*p.r2):0.0);
-        p.inst+=now; p.inst2+=now*now;
+        const double k=p.r2>0.f?1.0/(double(photons)*PI*p.r2):0.0;
+        const double now[3]={p.directNow.x+p.phi.x*k,p.directNow.y+p.phi.y*k,p.directNow.z+p.phi.z*k};
+        for (int c=0;c<3;++c) { p.inst[c]+=now[c]; p.inst2[c]+=now[c]*now[c]; }
         if (p.m>0) {
             const float n=p.n+alpha*p.m, r2=p.r2*n/(p.n+p.m);
             p.tau=(p.tau+p.phi)*(r2/p.r2); p.n=n; p.r2=r2;
         }
         p.phi=gray(0.f); p.m=0;
     }
-    (void)iteration;
 }
 
 } // namespace bidir

@@ -83,6 +83,35 @@ SG BsdfEval evalBsdf(const Bsdf& m,V wo,V wi) {
     }
     return {value,pdf,diffuse};
 }
+// The same BSDF split into scalar factors, so that it can be evaluated per wavelength from reflectance spectra
+// (offline renderer): for a channel (or wavelength) with diffuse reflectance d and normal-incidence Fresnel f0,
+//   value = spec * (fres + (1 - fres) f0) + diff * d * (1 - f0).
+// Each channel of evalBsdf is exactly this with d = diffuse.c, f0 = f0.c, so a material that is passive for every
+// d, f0 in [0,1] stays passive per wavelength when d(lambda), f0(lambda) are reflectance spectra in [0,1].
+struct BsdfParts { float spec, fres, diff, pdf; };
+SG BsdfParts evalBsdfParts(const Bsdf& m,V wo,V wi) {
+    float nv=dot3(m.ns,wo), nl=dot3(m.ns,wi), gl=dot3(m.ng,wi);
+    BsdfParts r{0.f,0.f,0.f,0.f};
+    const float a2=m.alpha*m.alpha;
+    const float k=(28.f/(23.f*PI))*coupling(nv)*coupling(fabsf(nl));
+    if(gl>0.f && nl>0.f) {
+        V h=unit(wo+wi);
+        float nh=sat(dot3(m.ns,h)), vh=sat(dot3(wo,h));
+        float D=ggxD(nh,a2);
+        r.spec=D*smithVis(nl,nv,a2)*nl; r.fres=pow5(1.f-vh);
+        r.diff=k*(1.f-m.translucency)*nl;
+        r.pdf=m.pSpec*smithG1(nv,a2)*D/(4.f*nv)+(1.f-m.pSpec)*(1.f-m.translucency)*nl*(1.f/PI);
+    } else if(gl<0.f && nl<0.f && m.translucency>0.f) {
+        r.diff=k*m.translucency*-nl;
+        r.pdf=(1.f-m.pSpec)*m.translucency*-nl*(1.f/PI);
+    }
+    if(!(gl>0.f && nl>0.f) && m.pSpec>0.f) {
+        V h=unit(wo+wi);
+        float nh=dot3(m.ns,h);
+        if(nh>0.f && dot3(wo,h)>0.f) r.pdf+=m.pSpec*smithG1(nv,a2)*ggxD(nh,a2)/(4.f*nv);
+    }
+    return r;
+}
 // Returns false when the sampled direction carries no energy.
 SG bool sampleBsdf(const Bsdf& m,V wo,unsigned& seed,V& wi) {
     float u=random01(seed),u1=random01(seed),u2=random01(seed);
