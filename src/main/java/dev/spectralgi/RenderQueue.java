@@ -30,12 +30,43 @@ public final class RenderQueue {
         public Path scene;
         public OfflineSettings settings = OfflineSettings.photo();
         public volatile double progress;
+        public volatile boolean progressEstimated;  // progress from the error's convergence (no sample / time budget)
         public volatile int samples;
         public volatile double noise = -1;          // last relative standard error of the image mean
+        public volatile double relMse = -1, mape = -1, rmse = -1, seconds = -1;   // estimated errors (metrics)
+        public volatile Preview preview;            // live image of a running photo job (worker thread)
+        public int order;                           // queue position (lower renders first)
+        volatile float exposure = 1;                // the snapshot's exposure (preview display curve)
         Path output() { return RENDERS.resolve(id); }
+    }
+    /** Tone-mapped live image (ABGR, top row first) and its version (screens re-upload when it changes). */
+    record Preview(int w, int h, int[] abgr, long version) {}
+    /**
+     * Error estimates of the current image, all from the estimator's own per-pixel variance of the mean V (sums
+     * of n estimates and their squares): no reference image is needed, and for unbiased estimators they estimate
+     * the expected error against the exact image (consistent ones: variance only, the merging bias is not in V).
+     *  noise:  max(p95, p99.5 / 4) of sqrt(V) / max(|mean|, floor)  (the stop criterion so far)
+     *  relMSE: mean of V / (mean^2 + floor^2)
+     *  MAPE:   mean of sqrt(2/pi) sqrt(V) / max(|mean|, floor)  (expected |error| of a Gaussian mean)
+     *  RMSE:   sqrt(mean V) / image average  (relative to the image's average luminance)
+     * floor = 2% of the image's average luminance. V per pixel: sum_c Y_c Var_c (luminance weights, so colour noise
+     * counts as well).
+     */
+    record Metrics(double noise, double relMse, double mape, double rmse) {
+        double of(OfflineSettings.Metric m) {
+            return switch (m) { case NOISE -> noise; case RELMSE -> relMse; case MAPE -> mape; case RMSE -> rmse; };
+        }
+        /** Estimated fraction of the work done to reach `threshold`: errors fall as 1/sqrt(n) (relMSE as 1/n). */
+        double progress(OfflineSettings.Metric m, double threshold) {
+            double v = of(m);
+            if (!(v > 0) || !(threshold > 0)) return 0;
+            double f = m == OfflineSettings.Metric.RELMSE ? threshold / v : (threshold / v) * (threshold / v);
+            return Math.min(1, f);
+        }
     }
 
     private static final List<Job> jobs = new ArrayList<>();
+    private static long previewVersion;
     private static Thread worker;
     private static volatile boolean stopRequested;
 
@@ -48,9 +79,95 @@ public final class RenderQueue {
 
     static synchronized void add(Job job) {
         if (jobs.isEmpty()) load();
+        job.order = jobs.stream().mapToInt(j -> j.order + 1).max().orElse(0);
         jobs.add(job);
         save(job);
     }
+
+    /** Moves a job up (delta < 0) or down in the queue; the worker always takes the first pending job. */
+    static synchronized void move(Job job, int delta) {
+        int i = jobs.indexOf(job), k = Math.clamp(i + delta, 0, jobs.size() - 1);
+        if (i < 0 || k == i) return;
+        jobs.remove(i);
+        jobs.add(k, job);
+        for (int n = 0; n < jobs.size(); ++n) if (jobs.get(n).order != n) { jobs.get(n).order = n; save(jobs.get(n)); }
+    }
+
+    // ---- export / import: one zip (.sgjob) holding the job file and its scene (snapshot file or recording folder)
+    static final Path EXPORTS = ROOT.resolve("exports"), IMPORTED = ROOT.resolve("imported");
+
+    static void exportJob(Job job, Path target) throws IOException {
+        Files.createDirectories(target.toAbsolutePath().getParent());
+        Properties p = job.settings.save();
+        p.setProperty("type", job.type); p.setProperty("id", job.id);
+        try (var zip = new java.util.zip.ZipOutputStream(Files.newOutputStream(target))) {
+            zip.putNextEntry(new java.util.zip.ZipEntry("job.properties"));
+            var bytes = new java.io.ByteArrayOutputStream(); p.store(bytes, "SpectralGI exported render job"); zip.write(bytes.toByteArray());
+            zip.closeEntry();
+            if (Files.isDirectory(job.scene)) {
+                try (Stream<Path> files = Files.walk(job.scene)) {
+                    for (Path f : files.filter(Files::isRegularFile).toList()) {
+                        zip.putNextEntry(new java.util.zip.ZipEntry("scene/" + job.scene.relativize(f).toString().replace('\\', '/')));
+                        Files.copy(f, zip); zip.closeEntry();
+                    }
+                }
+            } else {
+                zip.putNextEntry(new java.util.zip.ZipEntry("scene.sgscene"));
+                Files.copy(job.scene, zip); zip.closeEntry();
+            }
+        }
+    }
+
+    /** A new pending job from an exported zip; its scene goes to spectralgi/imported/<new id>[.sgscene]. */
+    static synchronized Job importJob(Path source) throws IOException {
+        if (jobs.isEmpty()) load();
+        Properties p = new Properties();
+        Path tmp = Files.createTempDirectory("spectralgi-import");
+        try {
+            boolean folder = false;
+            try (var zip = new java.util.zip.ZipInputStream(Files.newInputStream(source))) {
+                for (var e = zip.getNextEntry(); e != null; e = zip.getNextEntry()) {
+                    if (e.isDirectory()) continue;
+                    Path out = tmp.resolve(e.getName()).normalize();
+                    if (!out.startsWith(tmp)) throw new IOException("bad entry " + e.getName());    // no path escapes
+                    Files.createDirectories(out.getParent());
+                    Files.copy(zip, out, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    if (e.getName().startsWith("scene/")) folder = true;
+                }
+            }
+            Path props = tmp.resolve("job.properties");
+            if (!Files.isRegularFile(props)) throw new IOException("not a SpectralGI job export (job.properties missing)");
+            try (Reader in = Files.newBufferedReader(props)) { p.load(in); }
+            String base = p.getProperty("id", "imported").replaceAll("[^A-Za-z0-9._-]", "_");
+            String id = base;
+            for (int n = 2; Files.exists(QUEUE.resolve(id + ".job")) || jobExists(id); ++n) id = base + "-" + n;
+            Files.createDirectories(IMPORTED);
+            Path scene;
+            if (folder) {
+                scene = IMPORTED.resolve(id);
+                Path src = tmp.resolve("scene");
+                try (Stream<Path> files = Files.walk(src)) {
+                    for (Path f : files.filter(Files::isRegularFile).toList()) {
+                        Path to = scene.resolve(src.relativize(f).toString());
+                        Files.createDirectories(to.getParent());
+                        Files.copy(f, to, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    }
+                }
+            } else {
+                Path src = tmp.resolve("scene.sgscene");
+                if (!Files.isRegularFile(src)) throw new IOException("the export holds no scene");
+                scene = IMPORTED.resolve(id + ".sgscene");
+                Files.copy(src, scene, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+            Job j = new Job();
+            j.id = id; j.type = p.getProperty("type", "photo"); j.scene = scene; j.settings = OfflineSettings.load(p);
+            add(j);
+            return j;
+        } finally {
+            try (Stream<Path> files = Files.walk(tmp)) { files.sorted(Comparator.reverseOrder()).forEach(f -> { try { Files.delete(f); } catch (IOException ignored) {} }); }
+        }
+    }
+    private static boolean jobExists(String id) { return jobs.stream().anyMatch(j -> j.id.equals(id)); }
 
     static synchronized void remove(Job job) {
         jobs.remove(job);
@@ -69,6 +186,7 @@ public final class RenderQueue {
             SpectralClient.LOG.warn("Could not keep the previous outputs of {}", job.id, e);
         }
         job.status = "pending"; job.message = ""; job.progress = 0; job.samples = 0; job.noise = -1;
+        job.relMse = job.mape = job.rmse = job.seconds = -1; job.preview = null; job.progressEstimated = false;
         save(job);
     }
 
@@ -85,6 +203,7 @@ public final class RenderQueue {
             ++n;
         }
         copy.type = job.type; copy.scene = job.scene; copy.settings = job.settings.copy();
+        copy.order = jobs.stream().mapToInt(j -> j.order + 1).max().orElse(0);
         jobs.add(copy);
         save(copy);
         return copy;
@@ -156,6 +275,7 @@ public final class RenderQueue {
         OfflineSettings s = job.settings;
         int w = s.width > 0 ? s.width : scene.width, h = s.height > 0 ? s.height : scene.height;
         scene.camera[13] = (float)w / h;
+        job.exposure = scene.exposure;
         scene.upload();
         NativeBridge.offlineBegin(w, h, s.toNative(scene.cameraMedium), scene.camera, null, true);
         // a paused job continues from its checkpoint (same settings and size only)
@@ -183,9 +303,22 @@ public final class RenderQueue {
         ByteBuffer sum, sq, alb, nor; int pass, iteration; double seconds;
 
         static Path file(Job job) { return job.output().resolve("checkpoint.bin"); }
+        /** Settings that do not change the estimate (stop conditions, outputs, denoiser) are not part of it: a new stop
+         *  option once made every saved checkpoint unusable. */
+        static final java.util.Set<String> NOT_IMAGE = java.util.Set.of("samples", "timeLimit", "noiseThreshold", "stopMetric",
+                "denoiser", "png", "exr", "fps", "devices");
         static String signature(OfflineSettings s, int w, int h) {
-            return new java.util.TreeMap<>(s.save()).toString() + "@" + w + "x" + h;
+            java.util.TreeMap<Object, Object> p = new java.util.TreeMap<>(s.save());
+            NOT_IMAGE.forEach(p::remove);
+            return p + "@" + w + "x" + h;
         }
+        /** The old form (every property): checkpoints written before the stop options existed. */
+        static String legacySignature(OfflineSettings s, int w, int h) {
+            java.util.TreeMap<Object, Object> p = new java.util.TreeMap<>(s.save());
+            p.remove("stopMetric");
+            return p + "@" + w + "x" + h;
+        }
+        static String fullSignature(OfflineSettings s, int w, int h) { return new java.util.TreeMap<>(s.save()).toString() + "@" + w + "x" + h; }
         static void write(Job job, OfflineSettings s, int w, int h, int pass, int iteration, double seconds,
                           ByteBuffer sum, ByteBuffer sq, ByteBuffer alb, ByteBuffer nor) {
             try {
@@ -207,7 +340,9 @@ public final class RenderQueue {
             if (!Files.isRegularFile(f)) return null;
             try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.BufferedInputStream(
                     new java.util.zip.GZIPInputStream(Files.newInputStream(f), 1 << 16)))) {
-                if (in.readInt() != MAGIC || in.readInt() != VERSION || !in.readUTF().equals(signature(s, w, h))) return null;
+                if (in.readInt() != MAGIC || in.readInt() != VERSION) return null;
+                String stored = in.readUTF();
+                if (!stored.equals(signature(s, w, h)) && !stored.equals(legacySignature(s, w, h)) && !stored.equals(fullSignature(s, w, h))) return null;
                 Checkpoint c = new Checkpoint();
                 c.pass = in.readInt(); c.iteration = in.readInt(); c.seconds = in.readDouble();
                 ByteBuffer[] b = new ByteBuffer[4];
@@ -223,7 +358,7 @@ public final class RenderQueue {
 
     /** samples: GPU passes (PT: samples per pixel; bidirectional: iterations); cpuPasses: CPU iterations or passes. */
     record Accumulation(float[] beauty, float[] albedo, float[] normal, float[] motion, int samples,
-                        boolean gpu, boolean cpu, int cpuPasses, double seconds, double noise) {}
+                        boolean gpu, boolean cpu, int cpuPasses, double seconds, double noise, Metrics metrics) {}
 
     static Accumulation progressive(Job job, int w, int h, OfflineSettings s) { return progressive(job, w, h, s, null); }
 
@@ -267,16 +402,18 @@ public final class RenderQueue {
             double seconds = (System.nanoTime() - start) * 1e-9;
             boolean done = s.samples > 0 && pass >= s.samples;
             if (s.timeLimit > 0 && seconds >= s.timeLimit) done = true;
-            // Noise threshold: GPU and CPU accumulations together (CPU integrators keep their own sums), checked
-            // every 16 GPU passes or every 2 s when CPU workers are involved (their pass counter advances unevenly).
-            boolean check = s.noiseThreshold > 0 && pass >= 16
-                    && (cpu ? System.nanoTime() - lastCheck >= 2_000_000_000L : pass % 16 == 0);
-            if (check) {
+            job.seconds = seconds;
+            // Error estimates (and the error threshold): GPU and CPU accumulations together (CPU integrators keep
+            // their own sums), every 2 s (also the live preview); the threshold counts from 16 passes on.
+            Metrics metrics = null;
+            if (pass >= 2 && System.nanoTime() - lastCheck >= 2_000_000_000L) {
                 lastCheck = System.nanoTime();
                 NativeBridge.offlineRead(sum, sq, null, null, null);
                 if (cpu) NativeBridge.offlineCpuRead(sum, sq, null, null);
-                job.noise = relativeError(sum.asFloatBuffer(), sq.asFloatBuffer(), w * h);
-                if (job.noise <= s.noiseThreshold) done = true;
+                metrics = metrics(sum.asFloatBuffer(), sq.asFloatBuffer(), w * h);
+                job.noise = metrics.noise(); job.relMse = metrics.relMse(); job.mape = metrics.mape(); job.rmse = metrics.rmse();
+                if (job.type.equals("photo")) job.preview = preview(sum.asFloatBuffer(), w, h, job.exposure, ++previewVersion);
+                if (s.noiseThreshold > 0 && pass >= 16 && metrics.of(s.stopMetric) <= s.noiseThreshold) done = true;
             }
             // every 5 minutes a checkpoint as well (a crash or a closed game resumes from it, see Checkpoint)
             if (resumable(s) && job.type.equals("photo") && System.nanoTime() - lastSave > 300_000_000_000L) {
@@ -289,23 +426,30 @@ public final class RenderQueue {
             // progress in the game log every 30 s (stdout: no game classes here, the queue also runs headless)
             if (System.nanoTime() - lastLog > 30_000_000_000L) {
                 lastLog = System.nanoTime();
-                System.out.printf(java.util.Locale.ROOT, "[SpectralGI] render %s: %d samples, %.0f s, noise %.4f%s%n", job.id, pass, seconds,
-                        job.noise, s.adaptive ? " | " + NativeBridge.offlineAdaptive() : "");
+                System.out.printf(java.util.Locale.ROOT, "[SpectralGI] render %s: %d samples, %.0f s, noise %.4f relMSE %.3g MAPE %.4f RMSE %.4f%s%n",
+                        job.id, pass, seconds, job.noise, job.relMse, job.mape, job.rmse, s.adaptive ? " | " + NativeBridge.offlineAdaptive() : "");
             }
-            job.progress = s.samples > 0 ? Math.min(1, pass / (double)s.samples)
-                         : s.timeLimit > 0 ? Math.min(1, seconds / s.timeLimit) : 0;
+            // progress: the larger of the budgets' fractions; with only an error threshold, its estimated fraction
+            double budget = Math.max(s.samples > 0 ? Math.min(1, pass / (double)s.samples) : 0, s.timeLimit > 0 ? Math.min(1, seconds / s.timeLimit) : 0);
+            if (s.samples == 0 && s.timeLimit == 0 && s.noiseThreshold > 0) {
+                if (metrics != null) { job.progress = Math.min(.999, metrics.progress(s.stopMetric, s.noiseThreshold)); job.progressEstimated = true; }
+            } else { job.progress = budget; job.progressEstimated = false; }
             if (done) break;
         }
         ByteBuffer alb = direct(w, h), nor = direct(w, h), mot = direct(w, h);
         NativeBridge.offlineRead(sum, sq, alb, nor, mot);
         if (cpu) { NativeBridge.offlineCpuStop(); NativeBridge.offlineCpuRead(sum, sq, alb, nor); }
+        Metrics last = metrics(sum.asFloatBuffer(), sq.asFloatBuffer(), w * h);           // the final image's estimates
+        job.noise = last.noise(); job.relMse = last.relMse(); job.mape = last.mape(); job.rmse = last.rmse();
+        job.seconds = (System.nanoTime() - start) * 1e-9;
+        if (job.type.equals("photo")) job.preview = preview(sum.asFloatBuffer(), w, h, job.exposure, ++previewVersion);
         // paused: keep the state for a later resume (the outputs below are still written: the image so far)
         if (stopRequested && resumable(s) && job.type.equals("photo"))
             Checkpoint.write(job, s, w, h, pass, NativeBridge.offlineIteration(), (System.nanoTime() - start) * 1e-9, sum, sq, alb, nor);
         else try { Files.deleteIfExists(Checkpoint.file(job)); } catch (IOException ignored) {}
         return new Accumulation(mean(sum.asFloatBuffer(), w * h), mean(alb.asFloatBuffer(), w * h),
                                 mean(nor.asFloatBuffer(), w * h), raw(mot.asFloatBuffer(), w * h), pass,
-                                gpu, cpu, cpu ? NativeBridge.offlineCpuPasses() : 0, (System.nanoTime() - start) * 1e-9, job.noise);
+                                gpu, cpu, cpu ? NativeBridge.offlineCpuPasses() : 0, (System.nanoTime() - start) * 1e-9, job.noise, last);
     }
 
     /**
@@ -318,7 +462,9 @@ public final class RenderQueue {
      * (a caustic, a patch of water) still holds the render. For consistent estimators (VCM, PPM, SPPM) this
      * measures the variance, not the merging bias.
      */
-    static double relativeError(FloatBuffer sum, FloatBuffer sq, int pixels) {
+    static double relativeError(FloatBuffer sum, FloatBuffer sq, int pixels) { return metrics(sum, sq, pixels).noise(); }
+
+    static Metrics metrics(FloatBuffer sum, FloatBuffer sq, int pixels) {
         final double[] weight = {.2126, .7152, .0722};
         double average = 0; int counted = 0;
         for (int i = 0; i < pixels; ++i) {
@@ -329,13 +475,14 @@ public final class RenderQueue {
                 average += y; ++counted;
             }
         }
-        if (counted == 0) return 1;
+        if (counted == 0) return new Metrics(1, 1, 1, 1);
         average /= counted;
-        if (!(average > 0)) return 1;
+        if (!(average > 0)) return new Metrics(1, 1, 1, 1);
         final double floor = .02 * average;
         final int bins = 512;                          // log-spaced 1e-5 .. 10
         int[] histogram = new int[bins];
-        int total = 0;
+        int total = 0, valid = 0;
+        double relSum = 0, apeSum = 0, varSum = 0;
         for (int i = 0; i < pixels; ++i) {
             double n = sq.get(4 * i + 3), c = sum.get(4 * i + 3);
             if (n < 2 || !(c > 0)) { histogram[bins - 1]++; ++total; continue; }
@@ -349,8 +496,40 @@ public final class RenderQueue {
             if (!Double.isFinite(rel)) rel = 10;
             int b = (int)Math.floor((Math.log10(Math.max(rel, 1e-5)) + 5) / 6 * bins);
             histogram[Math.clamp(b, 0, bins - 1)]++; ++total;
+            if (Double.isFinite(var)) {
+                relSum += var / (y * y + floor * floor);
+                apeSum += Math.sqrt(2 / Math.PI) * rel;
+                varSum += var; ++valid;
+            }
         }
-        return Math.max(percentile(histogram, total, .95, bins), .25 * percentile(histogram, total, .995, bins));
+        double noise = Math.max(percentile(histogram, total, .95, bins), .25 * percentile(histogram, total, .995, bins));
+        if (valid == 0) return new Metrics(noise, 1, 1, 1);
+        return new Metrics(noise, relSum / valid, apeSum / valid, Math.sqrt(varSum / valid) / average);
+    }
+
+    /** Live image for the queue screens: box-filtered down to at most 480 x 270, the PNG's display curve. */
+    static Preview preview(FloatBuffer sum, int w, int h, float exposure, long version) {
+        int f = Math.max(1, Math.max((w + 479) / 480, (h + 269) / 270)), pw = Math.max(1, w / f), ph = Math.max(1, h / f);
+        int[] out = new int[pw * ph];
+        for (int y = 0; y < ph; ++y) for (int x = 0; x < pw; ++x) {
+            double r = 0, g = 0, b = 0; int k = 0;
+            for (int dy = 0; dy < f; ++dy) for (int dx = 0; dx < f; ++dx) {
+                int sx = x * f + dx, sy = h - 1 - (y * f + dy);       // the sums are bottom row first
+                if (sx >= w || sy < 0) continue;
+                int i = 4 * (sy * w + sx); float c = Math.max(1f, sum.get(i + 3));
+                r += sum.get(i) / c; g += sum.get(i + 1) / c; b += sum.get(i + 2) / c; ++k;
+            }
+            k = Math.max(1, k);
+            out[y * pw + x] = 0xFF000000 | display(b / k, exposure) << 16 | display(g / k, exposure) << 8 | display(r / k, exposure);
+        }
+        return new Preview(pw, ph, out, version);
+    }
+    static int display(double value, float exposure) {
+        float v = (float)Math.max(0, value) * exposure;
+        if (!Float.isFinite(v)) v = 0;
+        float film = Math.min(1, Math.max(0, (v * (2.51f * v + .03f)) / (v * (2.43f * v + .59f) + .14f)));
+        float g = film <= .0031308f ? 12.92f * film : (float)(1.055 * Math.pow(film, 1 / 2.4) - .055);
+        return Math.round(Math.min(1, Math.max(0, g)) * 255);
     }
 
     private static double percentile(int[] histogram, int total, double q, int bins) {
@@ -406,7 +585,9 @@ public final class RenderQueue {
             put.accept("adaptive", a == null || a.isEmpty() ? "no GPU iterations" : a);
             put.accept("adaptive_rules", "per 16x16 tile per iteration one technique set (guided path tracing with k samples, or guided"
                     + " bidirectional: VCM, or connections + light tracing when unbiased), fixed from finished iterations only; MIS over the"
-                    + " pixel's own set (light-tracing splats only reach bidirectional pixels); guides frozen during an iteration, defensive"
+                    + " pixel's own set; consistent setting: path-traced pixels hand the paths whose last non-delta vertex is followed by"
+                    + " specular events and a small light to photon estimators of the shared light pass (merging; connections and light"
+                    + " tracing of medium photons with MIS), a partition by that vertex; guides frozen during an iteration, defensive"
                     + " BSDF mixture >= 0.5 with a uniform floor; measuring iterations stay out of the image; samples averaged per pixel");
         }
         put.accept("devices_requested", s.devices);
@@ -429,9 +610,18 @@ public final class RenderQueue {
         put.accept("radiance_clamp", pt && !s.strict && s.clampRadiance > 0 ? s.clampRadiance : "off");
         if (merging) put.accept("merge_radius", s.mergeRadius + " shrinking with alpha " + s.mergeAlpha);
         if (!s.adaptive && s.integrator == OfflineSettings.Integrator.MLT) put.accept("large_step", s.largeStep);
-        put.accept("noise_threshold", s.noiseThreshold > 0 ? s.noiseThreshold
-                + " (max of the 95th and 1/4 of the 99.5th percentile of the per-pixel relative error, all channels; heuristic, not a convergence proof)" : "off");
+        put.accept("error_threshold", s.noiseThreshold > 0 ? s.stopMetric + " <= " + s.noiseThreshold : "off");
+        put.accept("noise_definition", "max of the 95th and 1/4 of the 99.5th percentile of the per-pixel relative standard error, all channels");
         if (acc.noise() >= 0) put.accept("noise_reached", String.format(java.util.Locale.ROOT, "%.4f", acc.noise()));
+        if (acc.metrics() != null) {
+            Metrics m = acc.metrics();
+            put.accept("relmse_estimated", String.format(java.util.Locale.ROOT, "%.4g", m.relMse()));
+            put.accept("mape_estimated", String.format(java.util.Locale.ROOT, "%.4f", m.mape()));
+            put.accept("rmse_estimated_relative", String.format(java.util.Locale.ROOT, "%.4f", m.rmse()));
+            put.accept("error_estimates", "from the estimator's own per-pixel variance (no reference image): expected error against the exact"
+                    + " image for unbiased estimators; consistent ones (merging) exclude the merging bias. relMSE = mean V/(mean^2+floor^2),"
+                    + " MAPE = mean sqrt(2/pi) sqrt(V)/max(mean,floor), RMSE = sqrt(mean V)/image average, floor = 2% of the image average");
+        }
         int[] o = NativeBridge.offlineOverflow();
         put.accept("subsampled", o[0] + o[1] + o[2] + o[3] == 0 ? "none"
                 : "light_vertices>16:" + o[0] + " vcm_buffer_regrown:" + o[1] + " mlt_splats>31:" + o[2] + " vcm_copy>16:" + o[3]
@@ -482,6 +672,11 @@ public final class RenderQueue {
             p.setProperty("samplesDone", Integer.toString(job.samples));
             p.setProperty("progressDone", Double.toString(job.progress));
             if (job.noise >= 0) p.setProperty("noiseReached", Double.toString(job.noise));
+            if (job.relMse >= 0) p.setProperty("relMseReached", Double.toString(job.relMse));
+            if (job.mape >= 0) p.setProperty("mapeReached", Double.toString(job.mape));
+            if (job.rmse >= 0) p.setProperty("rmseReached", Double.toString(job.rmse));
+            if (job.seconds >= 0) p.setProperty("secondsDone", Double.toString(job.seconds));
+            p.setProperty("order", Integer.toString(job.order));
             try (Writer out = Files.newBufferedWriter(QUEUE.resolve(job.id + ".job"))) { p.store(out, "SpectralGI render job"); }
         } catch (IOException e) {
             SpectralClient.LOG.warn("Could not save render job {}", job.id, e);
@@ -504,9 +699,15 @@ public final class RenderQueue {
                     j.samples = Integer.parseInt(p.getProperty("samplesDone", "0"));
                     j.progress = Double.parseDouble(p.getProperty("progressDone", "0"));
                     j.noise = Double.parseDouble(p.getProperty("noiseReached", "-1"));
+                    j.relMse = Double.parseDouble(p.getProperty("relMseReached", "-1"));
+                    j.mape = Double.parseDouble(p.getProperty("mapeReached", "-1"));
+                    j.rmse = Double.parseDouble(p.getProperty("rmseReached", "-1"));
+                    j.seconds = Double.parseDouble(p.getProperty("secondsDone", "-1"));
+                    j.order = Integer.parseInt(p.getProperty("order", Integer.toString(jobs.size())));
                 } catch (NumberFormatException ignored) {}
                 jobs.add(j);
             }
+            jobs.sort(Comparator.comparingInt((Job j) -> j.order));       // stable: equal orders keep the file order
         } catch (IOException e) {
             SpectralClient.LOG.warn("Could not read the render queue", e);
         }

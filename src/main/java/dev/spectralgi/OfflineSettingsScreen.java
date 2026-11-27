@@ -24,11 +24,16 @@ import net.minecraft.text.Text;
 final class OfflineSettingsScreen extends GameOptionsScreen {
     private final RenderQueue.Job job;
     final OfflineSettings s;
+    /** A job that is rendering: its settings can be looked at, not changed (every option inactive, nothing saved). */
+    private final boolean readOnly;
 
-    OfflineSettingsScreen(Screen parent, RenderQueue.Job job) {
-        super(parent, MinecraftClient.getInstance().options, Lang.text("spectralgi.offline.title"));
+    OfflineSettingsScreen(Screen parent, RenderQueue.Job job) { this(parent, job, false); }
+
+    OfflineSettingsScreen(Screen parent, RenderQueue.Job job, boolean readOnly) {
+        super(parent, MinecraftClient.getInstance().options, Lang.text(readOnly ? "spectralgi.offline.title_view" : "spectralgi.offline.title"));
         this.job = job;
         this.s = job != null ? job.settings : Settings.offlineDefaults();
+        this.readOnly = readOnly;
     }
 
     OfflineSettingsScreen(Screen parent, OfflineSettings ignored) { this(parent, (RenderQueue.Job)null); }
@@ -38,6 +43,7 @@ final class OfflineSettingsScreen extends GameOptionsScreen {
         super(parent, MinecraftClient.getInstance().options, Lang.text("spectralgi.offline.title"));
         this.job = job;
         this.s = same;
+        this.readOnly = false;
     }
 
     private void relayout() { MinecraftClient.getInstance().setScreen(new OfflineSettingsScreen(parent, job, s)); }
@@ -66,6 +72,7 @@ final class OfflineSettingsScreen extends GameOptionsScreen {
             refreshEstimator();
         }).width(150).build();
         b.setTooltip(Tooltip.of(Text.literal(l("spectralgi.offline." + key + ".tip"))));
+        if (readOnly) b.active = false;
         return b;
     }
 
@@ -132,8 +139,12 @@ final class OfflineSettingsScreen extends GameOptionsScreen {
                 e -> e.samples = next(e.samples, new int[]{16, 64, 256, 1024, 4096, 16384, 0})));
         stop.add(option("time", e -> e.timeLimit == 0 ? l("spectralgi.value.none") : e.timeLimit + " s",
                 e -> e.timeLimit = next(e.timeLimit, new int[]{0, 30, 60, 300, 900, 1800, 3600, 7200})));
-        stop.add(option("noise", e -> e.noiseThreshold == 0 ? l("spectralgi.value.off") : String.format("%.3f", e.noiseThreshold),
-                e -> e.noiseThreshold = next(e.noiseThreshold, new float[]{0f, .1f, .05f, .02f, .01f, .005f})));
+        stop.add(option("stop_metric", e -> l("spectralgi.metric." + e.stopMetric.name()), e -> {
+            e.stopMetric = OfflineSettings.Metric.values()[(e.stopMetric.ordinal() + 1) % OfflineSettings.Metric.values().length];
+            float[] t = OfflineSettings.thresholds(e.stopMetric);
+            if (e.noiseThreshold > 0) e.noiseThreshold = t[Math.min(3, t.length - 1)];       // a typical value of the new metric
+        }, true));
+        stop.add(option("noise", e -> thresholdLabel(e), e -> e.noiseThreshold = next(e.noiseThreshold, OfflineSettings.thresholds(e.stopMetric))));
         stop.add(option("devices", e -> l("spectralgi.devices." + e.devices.name()),
                 e -> e.devices = OfflineSettings.Devices.values()[(e.devices.ordinal() + 1) % OfflineSettings.Devices.values().length]));
         section("budget", stop);
@@ -168,6 +179,14 @@ final class OfflineSettingsScreen extends GameOptionsScreen {
         scene.add(option("prebake", e -> on(e.prebake), e -> e.prebake = !e.prebake));
         section("scene", scene);
     }
+    static String thresholdLabel(OfflineSettings e) {
+        if (e.noiseThreshold == 0) return l("spectralgi.value.off");
+        return switch (e.stopMetric) {
+            case NOISE -> String.format("%.3f", e.noiseThreshold);
+            case RELMSE -> String.format("%.0e", e.noiseThreshold);
+            case MAPE, RMSE -> String.format("%.1f%%", 100 * e.noiseThreshold);
+        };
+    }
     private Text estimator = Text.empty();
     private void refreshEstimator() {
         estimator = Text.literal(l("spectralgi.offline.class", l("spectralgi.class." + s.estimatorKey()))
@@ -191,6 +210,7 @@ final class OfflineSettingsScreen extends GameOptionsScreen {
 
     @Override
     public void close() {
+        if (readOnly) { super.close(); return; }
         if (job != null) RenderQueue.save(job); else Settings.saveOfflineDefaults(s);
         super.close();
     }

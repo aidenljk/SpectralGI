@@ -242,6 +242,11 @@ inline float albedoOf(const Scatter& v) {
 struct Vertex {                         // stored light-subpath vertex
     V p; SP beta; Scatter sc; float dVCM,dVC,dVM; int len; bool single, mergeable;
     bool delta;                         // its light passed a specular event since the emission (caustic light)
+    bool caustic;                       // pure caustic photon: sun / moon / lamp -> one or more specular events -> this
+                                        // vertex (the first non-delta vertex of the path). Adaptive PT tiles merge the surface
+                                        // ones and connect to / light-trace the medium ones (offline.cu PtCaustics)
+    bool causticScatter;                // surface vertex reached straight from a pure caustic MEDIUM vertex (merged in PT
+                                        // tiles with MIS against the connection to that medium vertex; 1/dVCM = its area pdf)
 };
 struct State {
     V o,d; SP beta; Wavelengths w; Media media; int len; bool finite, specular, light;
@@ -338,6 +343,8 @@ template<class S> bool specularEvent(State& st,const Hitinfo& hi,S& rng) {
 // are drawn over (pixel units, margin included), which need not be an integer.
 struct Config {
     bool useVC=true, useVM=false, ppm=false;
+    bool causticOnly=false;             // light pass for pure caustic photons only (ends at the first non-delta vertex)
+    float rel=1.f;                      // camera paths: relMSE weight of their importance records (Adaptive tiles)
     float vmFactor=0.f, vcFactor=0.f, vmNorm=0.f, radius2=0.f;
     float lightPaths=1.f;
 };
@@ -394,7 +401,12 @@ inline Wavelengths combined(const Wavelengths& w,bool single) {
 inline SP heroOnly(const SP& s) { SP r=s; for (int i=1;i<NW;++i) r.v[i]=0.f; return r; }
 
 // Light tracing (t=1): a light vertex seen by the camera.
-template<class T> bool connectCamera(const T& tracer,const Camera& cam,const State& st,const Hitinfo& hi,const Config& cfg,Splat& out) {
+#ifdef SPECTRALGI_OPTIX
+SG void ptCausticSplat(const Splat& s,float wLight);   // offline.cu: light-tracing splat into path-traced pixels (MIS)
+#endif
+// unweighted: weight 1 instead of the VCM MIS weight, and *wLightOut = the camera-side pdf ratio wLight (the PT tiles'
+// caustic estimators weight it per pixel themselves, see lightSubpath)
+template<class T> bool connectCamera(const T& tracer,const Camera& cam,const State& st,const Hitinfo& hi,const Config& cfg,Splat& out,bool unweighted=false,float* wLightOut=nullptr) {
     float px,py;
     if (!cam.raster(hi.p,px,py)) return false;
     V toCam=cam.pos-hi.p; const float d2=dot3(toCam,toCam), d=sqrtf(d2);
@@ -412,6 +424,8 @@ template<class T> bool connectCamera(const T& tracer,const Camera& cam,const Sta
     const float wLight=(cameraPdfA/cfg.lightPaths)*((merge?cfg.vmFactor:0.f)+st.dVCM+st.dVC*rev);
     float mis=cfg.useVC?1.f/(wLight+1.f):1.f;
     if (bidirOnly()) mis=bidirOnly()==3?1.f:0.f;
+    if (unweighted) mis=1.f;
+    if (wLightOut) *wLightOut=(cameraPdfA/cfg.lightPaths)*(st.dVCM+st.dVC*rev);   // (medium vertex: no merging term)
     const SP Tr=visibility(tracer,startOf(hi,toCam),cam.pos,st.media,st.w,hash32(__float_as_uint(px)*31u^__float_as_uint(py)));
     if (spZero(Tr)) return false;
     const SP contrib=st.beta*value*Tr*(mis*imageToSolid/(d2*cfg.lightPaths));
@@ -552,24 +566,40 @@ template<class T,class S,class Sink> void lightSubpath(const T& tracer,const Lig
     // cells it reaches) trains the disc it started from. Both only feed the NEXT iterations' tables.
     float score=0.f; bool delta=false;      // delta: a specular event since the emission (light sampling cannot)
     bool lastDelta=false;                   // a specular event since the previous vertex
+    bool scattered=false;                   // a non-delta vertex since the emission (no pure caustic photon after it)
+    bool afterCausticMedium=false;          // the previous vertex was a pure caustic medium vertex
+    const bool smallSource=e.finite || e.discBin>=0;     // lamps and the key light (sun / moon); not the sky
     struct Scored { int bin; float& s; ~Scored() { discRecord(bin,s); } } scored{e.discBin,score};
     for (;;) {
         const Event ev=advance(tracer,st,rng,hi);
         if (ev==ESCAPE || ev==DEAD) return;
         hitUpdate(st,hi);
         if (ev==SPECULAR) { delta=true; lastDelta=true; if (!specularEvent(st,hi,rng)) return; continue; }
+        const bool caustic=delta && !scattered && smallSource;
+        const bool causticScatter=afterCausticMedium && !lastDelta && !hi.medium;
         if (OFF.guideTrain) {
             const float wgt=guideWeight(st.beta);
             // the first light vertex only says where the light is (light sampling's job): no direction record
-            // (unless the light came through a dielectric or mirror: then nothing else finds it)
-            if (st.len>1 || delta) guideRecord(hi.p,hi.sc.wo,wgt,GUIDE_PHOTON);
+            // (unless the light came through a dielectric or mirror: then nothing else finds it). Pure caustic
+            // photons are left out where merging owns that light (OFF.causticOwned): camera paths need not go there.
+            if ((st.len>1 || delta) && !((caustic || causticScatter) && OFF.causticOwned)) guideRecord(hi.p,hi.sc.wo,wgt,GUIDE_PHOTON);
             if (hi.sc.cell>=0 && OFF.guideImp) score+=wgt*OFF.guideImp[hi.sc.cell];
         }
         if (cfg.useVC || cfg.useVM) {
             Vertex v; v.p=hi.p; v.beta=st.beta; v.sc=hi.sc; v.dVCM=st.dVCM; v.dVC=st.dVC; v.dVM=st.dVM; v.len=st.len;
-            v.single=singleWavelength(st.w); v.mergeable=!hi.medium; v.delta=delta;
+            v.single=singleWavelength(st.w); v.mergeable=!hi.medium; v.delta=delta; v.caustic=caustic; v.causticScatter=causticScatter;
             sink.vertex(v);
         }
+#ifdef SPECTRALGI_OPTIX
+        // Path-traced tiles with caustic merging: the camera seeing a pure caustic MEDIUM vertex straight (camera ->
+        // medium -> specular chain -> small light) is shared by light tracing and the path tracer's own camera path,
+        // MIS (balance) with the path tracer's k samples per pixel (ptCausticSplat / PtCaustics::sunWeight).
+        if (caustic && hi.medium && OFF.ptCaustics && !(OFF.ptcOff&1)) { Splat s; float wl=0.f; if (connectCamera(tracer,cam,st,hi,cfg,s,true,&wl)) ptCausticSplat(s,wl); }
+#endif
+        scattered=true;
+        afterCausticMedium=caustic && hi.medium;
+        // nothing after the first non-delta vertex is a pure caustic photon (one more vertex after a medium one)
+        if (cfg.causticOnly && !afterCausticMedium) return;
         lastDelta=false;
         if (sink.wantsSplats() && cfg.useVC) { Splat s; if (connectCamera(tracer,cam,st,hi,cfg,s)) sink.splat(s); }
         if (!scatter(st,hi,rng,cfg)) return;
@@ -600,7 +630,8 @@ template<class T,class S,class Own,class Merger> V cameraSubpath(const T& tracer
         if (ev==SPECULAR) { delta=true; if (!specularEvent(st,hi,rng)) break; continue; }
         // importons (light-path guide); the first camera vertex only points at the camera (light tracing's job): it
         // counts for the cell's importance (sun disc scores) but not for directions
-        if (OFF.guideTrain) guideRecord(hi.p,hi.sc.wo,guideWeight(st.beta),st.len>1 || delta?GUIDE_IMPORTON:GUIDE_IMPORTANCE);
+        // (cfg.rel: relMSE weight of the pixel's tile, Adaptive; 1 otherwise)
+        if (OFF.guideTrain) guideRecord(hi.p,hi.sc.wo,guideWeight(st.beta)*cfg.rel,st.len>1 || delta?GUIDE_IMPORTON:GUIDE_IMPORTANCE);
         if (cfg.useVC) {
             color=color+directLight(tracer,L,st,hi,rng,cfg);
             // own.scale(): a fixed-capacity store keeps a uniform subset of the light vertices (reservoir); each kept

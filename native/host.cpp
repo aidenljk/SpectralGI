@@ -519,7 +519,8 @@ private:
                           OMltBootstrap, OMltChain, OMltPublish, OMediumAt, OGuideBuild, OTilePT, OTileBidir, OTileStats };
     // Adaptive integrator (mode 7): guide tables, sun-disc histogram, candidate statistics and the schedule state.
     Buffer gKeys, gAccC, gAccL, gAccP, gProbC, gProbL, gAlphaC, gAlphaL, gImp, gDiscAcc, gDiscProb, gCand,
-           gTileMode, gTileK, gTileList, gTileStats;
+           gTileMode, gTileK, gTileList, gTileStats, gTileRel, bCausticHead, bCausticNext, bCausticCount, bCausticMedium, bCausticMediumCount, bMediumHead;
+    unsigned lastCausticPhotons=0;   // pure caustic photons stored by the last light pass (Adaptive)
     // Tile-local Adaptive state (offline mode 7): per 16x16 tile the decided mode (0 PT, 1 bidirectional) and the
     // path-tracing samples per pixel; costs per sample from timed launches.
     struct AdaptiveState {
@@ -527,6 +528,14 @@ private:
         int start=0;                 // global iteration this run (or resumed run) started at: the schedule is relative
         int tilesX=0, tilesY=0, imageIterations=0, nextBuild=1, vcmIterations=0, decisions=0, forced=-1, parity=0;
         double cPT=0, cBD=0;         // ms per path-traced sample, per bidirectional pixel (light pass included), EMA
+        bool caustics=false;         // PT tiles merge pure caustic photons (consistent setting) ...
+        int causticEmpty=0;          // ... until 8 light passes in a row stored none (re-checked every 64 iterations)
+        double causticPhotons=0;     // mean pure caustic photons per light pass (summary)
+        double cCausticPath=0;       // ms per light path of a caustic-only light pass (EMA)
+        double msFullPass=0;         // ms of a full (bidirectional) light pass (EMA), paths in fullPaths
+        int fullPaths=0;
+        double cBDcam=0;             // ms per bidirectional pixel, camera pass only (EMA)
+        int nextMeasure=28, period=8;  // next measuring iteration (relative); image iterations between them (8..64)
         std::vector<unsigned char> mode, k, lastMode, lastK;
         std::string log;
     } adaptive;
@@ -1765,6 +1774,9 @@ void Renderer::bidirIteration() {
         offline.gridHead=bGridHead.as<unsigned>(); offline.gridMask=size-1;
     };
     if (it==0) aovPass(false);
+    if (mode!=7) { offline.ptCaustics=0; offline.causticOwned=0; offline.causticHead=nullptr; offline.causticNext=nullptr; offline.causticCount=nullptr; offline.tileRel=nullptr;
+                   offline.mediumHead=nullptr; offline.mediumRadius=0.f;
+                   offline.causticMedium=nullptr; offline.causticMediumCount=nullptr; offline.causticMediumCapacity=0; }
     if (mode==2 || mode==3 || mode==4) {
         bImage.reserve(gpu,f4);
         if (it==0) CU(cuMemsetD8Async(bImage.get(),0,f4,gpu.stream));
@@ -1901,8 +1913,22 @@ void Renderer::vcmPass(float radius,int lightPaths,bool camera) {
         unsigned size=1; while (size<entries*2+16) size<<=1;
         bGridHead.reserve(gpu,size_t(size)*4); CU(cuMemsetD32Async(bGridHead.get(),0xffffffffu,size,gpu.stream));
         offline.gridHead=bGridHead.as<unsigned>(); offline.gridMask=size-1;
+        if (offline.ptCaustics) {       // pure caustic photons chained apart (path-traced tiles of the Adaptive integrator)
+            bCausticHead.reserve(gpu,size_t(size)*4); CU(cuMemsetD32Async(bCausticHead.get(),0xffffffffu,size,gpu.stream));
+            bCausticNext.reserve(gpu,size_t(entries)*4); bCausticCount.reserve(gpu,4); CU(cuMemsetD32Async(bCausticCount.get(),0,1,gpu.stream));
+            offline.causticHead=bCausticHead.as<unsigned>(); offline.causticNext=bCausticNext.as<unsigned>(); offline.causticCount=bCausticCount.as<unsigned>();
+            // medium ones in a list as long as the vertex store (none is ever dropped while the store holds them)
+            bCausticMedium.reserve(gpu,size_t(entries)*4); bCausticMediumCount.reserve(gpu,4); CU(cuMemsetD32Async(bCausticMediumCount.get(),0,1,gpu.stream));
+            offline.causticMedium=bCausticMedium.as<unsigned>(); offline.causticMediumCount=bCausticMediumCount.as<unsigned>(); offline.causticMediumCapacity=entries;
+            // their grid for volume merging (cell 2 mediumRadius, set by the caller), same hash size
+            if (offline.mediumRadius>0.f) {
+                bMediumHead.reserve(gpu,size_t(size)*4); CU(cuMemsetD32Async(bMediumHead.get(),0xffffffffu,size,gpu.stream));
+                offline.mediumHead=bMediumHead.as<unsigned>(); offline.mediumCell=2.f*offline.mediumRadius;
+            } else offline.mediumHead=nullptr;
+        } else { offline.causticHead=nullptr; offline.causticNext=nullptr; offline.causticCount=nullptr; offline.causticMedium=nullptr; offline.causticMediumCount=nullptr; offline.causticMediumCapacity=0; offline.mediumHead=nullptr; }
     };
-    const unsigned capacity=std::max(offline.vertexCapacity,unsigned(lightPaths)*12u);
+    // caustic-only passes (bidirMode 4) store a few vertices per path at most
+    const unsigned capacity=std::max(offline.vertexCapacity,unsigned(lightPaths)*(offline.bidirMode==4?2u:12u));
     const size_t vb=offline::vertexBytes();
     bVertices.reserve(gpu,size_t(capacity)*vb); bCount.reserve(gpu,4); bPathHead.reserve(gpu,size_t(lightPaths)*4);
     bPathNext.reserve(gpu,size_t(capacity)*4); bGridNext.reserve(gpu,size_t(capacity)*4);
@@ -1917,7 +1943,9 @@ void Renderer::vcmPass(float radius,int lightPaths,bool camera) {
     // The vertex buffer must hold every light vertex of the iteration: on overflow grow it and redo the
     // light pass (its splats are discarded with the image), so no strategy silently loses vertices.
     for (int retry=0; retry<4; ++retry) {
-        unsigned used=0; CU(cuMemcpyDtoHAsync(&used,bCount.get(),4,gpu.stream)); CU(cuStreamSynchronize(gpu.stream));
+        unsigned used=0; CU(cuMemcpyDtoHAsync(&used,bCount.get(),4,gpu.stream));
+        if (offline.causticCount) CU(cuMemcpyDtoHAsync(&lastCausticPhotons,bCausticCount.get(),4,gpu.stream));
+        CU(cuStreamSynchronize(gpu.stream));
         if (used<=offline.vertexCapacity) break;
         const unsigned grown=std::max(offline.vertexCapacity*2u,used+used/4u);
         bVertices.reserve(gpu,size_t(grown)*vb); bPathNext.reserve(gpu,size_t(grown)*4); bGridNext.reserve(gpu,size_t(grown)*4);
@@ -1946,9 +1974,12 @@ void Renderer::vcmPass(float radius,int lightPaths,bool camera) {
 // relative to the tile's brightness, times the measured cost per sample; the mode with the better efficiency wins
 // (with hysteresis and a preference for the unbiased path tracer). Path-traced tiles take k = sqrt((R/c) / (R/c of a
 // typical bidirectional tile)) samples (the Lagrange optimum n ~ sqrt(R/c) of sum R/n at a fixed cost), 1..4.
-// Schedule (iterations relative to the start): 0-3 all bidirectional, 4-7 all path traced (measuring, also trains the
-// guides), then cycles of 8 image iterations and one measuring iteration in which half of the tiles (alternating
-// checkerboard) run their other mode; decisions after every second measuring iteration.
+// Schedule (iterations relative to the start): 0-3 all bidirectional, 4-19 all path traced (measuring, also trains the
+// guides), then image iterations with a measuring iteration every `period` (8, doubling to 64 while decisions change
+// nothing) in which half of the tiles (alternating checkerboard) run their other mode; decisions after every second
+// measuring iteration. In the consistent setting path-traced tiles also own the caustic paths through photon
+// estimators of the shared light pass (offline.cu PtCaustics, offline.cuh NoPtMerge): a partition by the path's last
+// non-delta vertex, so no MIS between the two tile types is needed.
 void Renderer::adaptiveIteration() {
     const int W=offlineW, H=offlineH, pixels=W*H, it=bidirIterations;
     const size_t f4=size_t(pixels)*sizeof(F4);
@@ -1958,7 +1989,8 @@ void Renderer::adaptiveIteration() {
         const int resumedImage=it>0?int(offline.pass):0;      // a resumed job keeps counting its image iterations
         A=AdaptiveState{};
         A.ready=true; A.start=it; A.nextBuild=it+1; A.imageIterations=resumedImage;
-        if (offline.adaptiveMerging>=2) A.forced=offline.adaptiveMerging==2?0:1;   // tests: 2 all PT, 3/4 all bidirectional
+        // tests: 2 all PT (with caustic merging), 5 all PT without it, 3 / 4 all bidirectional (BPT-style / VCM)
+        if (offline.adaptiveMerging>=2) A.forced=offline.adaptiveMerging==2 || offline.adaptiveMerging==5?0:1;
         A.tilesX=(W+15)/16; A.tilesY=(H+15)/16;
         const int T=A.tilesX*A.tilesY;
         A.mode.assign(size_t(T),1); A.k.assign(size_t(T),1);
@@ -1972,6 +2004,7 @@ void Renderer::adaptiveIteration() {
         gDiscProb.reserve(gpu,GUIDE_DISC*GUIDE_DISC*4);
         gCand.reserve(gpu,size_t(2)*pixels*20); CU(cuMemsetD32Async(gCand.get(),0,size_t(2)*pixels*5,gpu.stream));
         gTileMode.reserve(gpu,size_t(T)); gTileK.reserve(gpu,size_t(T)); gTileList.reserve(gpu,size_t(T)*4); gTileStats.reserve(gpu,size_t(T)*48);
+        gTileRel.reserve(gpu,size_t(T)*4);
         bImage.reserve(gpu,f4); CU(cuMemsetD8Async(bImage.get(),0,f4,gpu.stream));
         offline.discAlpha=1.f;
     }
@@ -1982,7 +2015,16 @@ void Renderer::adaptiveIteration() {
     offline.guideAlphaC=gAlphaC.as<float>(); offline.guideAlphaL=gAlphaL.as<float>(); offline.guideImp=gImp.as<float>();
     offline.discAcc=gDiscAcc.as<float>(); offline.discProb=offline.discAlpha<1.f?gDiscProb.as<float>():nullptr;
     offline.candStats=gCand.as<float>(); offline.tileStats=gTileStats.as<float>();
+    offline.tileRel=A.decisions>0?gTileRel.as<float>():nullptr;      // relMSE weights once tile brightness is known
     offline.guide=1; offline.guideTrain=local<256?1:0; offline.ptTrainLight=0;   // importons only from bidirectional pixels
+    // Path-traced guide training (SPECTRALGI_GUIDE_MODE): 0 mean (default), 1 second moment (variance-aware, Rath et al.
+    // 2020), 2 second moment without the throughput factor; all with the relMSE weight. Measured (median per-pixel error,
+    // equal time): room mean .029 / second moment .033-.0335, pools equal: with the caustic light owned by the photon
+    // estimators the guide only sees smooth indirect light, which the square root flattens.
+    static const int guideMode=std::getenv("SPECTRALGI_GUIDE_MODE")?std::atoi(std::getenv("SPECTRALGI_GUIDE_MODE")):0;
+    offline.guideSecondMoment=guideMode;
+    static const int ptcOff=std::getenv("SPECTRALGI_PTC_OFF")?std::atoi(std::getenv("SPECTRALGI_PTC_OFF")):0;
+    offline.ptcOff=ptcOff;
     offline.image=bImage.as<F4>();
     offline.tilesX=A.tilesX; offline.tilesY=A.tilesY;
     // ---- this iteration's modes
@@ -1991,8 +2033,9 @@ void Renderer::adaptiveIteration() {
     if (A.forced>=0) std::fill(mode.begin(),mode.end(),(unsigned char)A.forced);
     else if (local<4) { std::fill(mode.begin(),mode.end(),(unsigned char)1); measuring=true; }
     else if (local<20) { std::fill(mode.begin(),mode.end(),(unsigned char)0); measuring=true; decideAfter=local==19; }
-    else if ((local-20)%9==8) {
+    else if (local>=A.nextMeasure) {
         measuring=true;
+        A.nextMeasure=local+1+A.period;
         for (int t=0;t<T;++t) {
             const int tx=t%A.tilesX, ty=t/A.tilesX;
             mode[size_t(t)]=((tx+ty)&1)==A.parity?(unsigned char)(1-A.mode[size_t(t)]):(unsigned char)2;
@@ -2015,34 +2058,69 @@ void Renderer::adaptiveIteration() {
     }
     offline.tileMode=gTileMode.as<unsigned char>(); offline.tileK=gTileK.as<unsigned char>();
     offline.measureOnly=measuring?1:0;
-    // ---- launches, timed per mode
-    CUevent ev[4]{};
+    // ---- caustic merging in path-traced tiles (consistent setting; forced 2 = all PT with it, 5 = all PT without)
+    const bool consistent=offline.adaptiveMerging==1 || offline.adaptiveMerging==2 || offline.adaptiveMerging==4;
+    const bool causticAllowed=offline.adaptiveMerging==1 || offline.adaptiveMerging==2;
+    if (causticAllowed && (local==0 || (!A.caustics && local%64==0))) { A.caustics=true; A.causticEmpty=0; }
+    const bool ptCaustics=causticAllowed && A.caustics && !listPT.empty();
+    offline.ptCaustics=ptCaustics?1:0;
+    offline.causticOwned=consistent?1:0;
+    // ---- launches, timed: light pass (shared by bidirectional tiles and the PT tiles' caustic merging), PT, bidirectional
+    CUevent ev[5]{};
     for (auto& e : ev) CU(cuEventCreate(&e,CU_EVENT_DEFAULT));
     CU(cuEventRecord(ev[0],gpu.stream));
+    const size_t mergePixels=256*(listBD.size()+(ptCaustics?listPT.size():0));
+    if (!listBD.empty() || ptCaustics) {
+        offline.bidirMode=listBD.empty()?4:offline.adaptiveMerging==0 || offline.adaptiveMerging==3?3:1;
+        const float radius=offline.mergeRadius*std::pow(float(A.vcmIterations+1),.5f*(offline.mergeAlpha-1.f));
+        // volume merging (water vertices of PT tiles): 3x the surface radius, shrinking as a 3D kernel (r^3 ~ i^(alpha-1))
+        static const float volScale=std::getenv("SPECTRALGI_VOL_SCALE")?float(std::atof(std::getenv("SPECTRALGI_VOL_SCALE"))):3.f;   // tests
+        offline.mediumRadius=ptCaustics?std::max(volScale*offline.mergeRadius*std::pow(float(A.vcmIterations+1),(offline.mergeAlpha-1.f)/3.f),1e-4f):0.f;
+        // one light path per merging pixel (at least 32768, at most 262144)
+        const int lightPaths=int(std::clamp<size_t>(mergePixels,32768,262144));
+        lastCausticPhotons=0;
+        vcmPass(std::max(radius,1e-5f),lightPaths,false);
+        if (offline.bidirMode!=3) ++A.vcmIterations;          // merging iterations: the radius schedule
+        if (ptCaustics) {
+            A.causticPhotons=A.causticPhotons>0?.9*A.causticPhotons+.1*lastCausticPhotons:double(lastCausticPhotons);
+            A.causticEmpty=lastCausticPhotons==0?A.causticEmpty+1:0;
+            if (A.causticEmpty>=8) A.caustics=false;            // no caustic light here: PT keeps those paths again
+        }
+    }
+    CU(cuEventRecord(ev[1],gpu.stream));
     if (!listPT.empty()) {
         offline.tileList=gTileList.as<unsigned>();
         launchOffline3(OTilePT,16,16,unsigned(listPT.size()));
     }
-    CU(cuEventRecord(ev[1],gpu.stream));
+    CU(cuEventRecord(ev[2],gpu.stream));
     if (!listBD.empty()) {
-        offline.bidirMode=offline.adaptiveMerging==0 || offline.adaptiveMerging==3?3:1;
-        const float radius=offline.mergeRadius*std::pow(float(A.vcmIterations+1),.5f*(offline.mergeAlpha-1.f));
-        // one light path per bidirectional pixel (at least 32768, at most 262144): photons serve only those pixels
-        const int lightPaths=int(std::clamp<size_t>(listBD.size()*256,32768,262144));
-        vcmPass(std::max(radius,1e-5f),lightPaths,false);
         offline.tileList=gTileList.as<unsigned>()+listPT.size();
         launchOffline3(OTileBidir,16,16,unsigned(listBD.size()));
-        ++A.vcmIterations;
     }
-    CU(cuEventRecord(ev[2],gpu.stream));
+    CU(cuEventRecord(ev[3],gpu.stream));
     launchOffline(OAccumulate,unsigned(W),unsigned(H));
-    CU(cuEventRecord(ev[3],gpu.stream)); CU(cuEventSynchronize(ev[3]));
-    float msPT=0, msBD=0;
-    CU(cuEventElapsedTime(&msPT,ev[0],ev[1])); CU(cuEventElapsedTime(&msBD,ev[1],ev[2]));
+    CU(cuEventRecord(ev[4],gpu.stream)); CU(cuEventSynchronize(ev[4]));
+    float msLight=0, msPT=0, msBD=0;
+    CU(cuEventElapsedTime(&msLight,ev[0],ev[1])); CU(cuEventElapsedTime(&msPT,ev[1],ev[2])); CU(cuEventElapsedTime(&msBD,ev[2],ev[3]));
     for (auto& e : ev) cuEventDestroy(e);
+    offline.ptCaustics=0;
     auto ema=[](double& v,double x) { v=v>0?.8*v+.2*x:x; };
-    if (ptSamples>0) ema(A.cPT,msPT/ptSamples);
-    if (!listBD.empty()) ema(A.cBD,msBD/(256.0*listBD.size()));
+    // The light pass is charged to the pixels it serves, each mode at the cost of what it needs: path-traced tiles a
+    // caustic-only pass (measured whenever one runs alone, per light path), bidirectional tiles the rest of the full
+    // pass. (Charging by pixel share made a measuring iteration's full VCM pass for two bidirectional tiles look like
+    // path-tracing cost: PT measured 2.3x its real per-sample cost and lost every decision.)
+    const int passPaths=int(std::clamp<size_t>(mergePixels,32768,262144));
+    if (ptCaustics && listBD.empty() && msLight>0) ema(A.cCausticPath,msLight/passPaths);
+    double ptLight=0;
+    if (ptCaustics) ptLight=listBD.empty()?msLight:std::min<double>(msLight,A.cCausticPath*passPaths*double(256*listPT.size())/double(mergePixels));
+    const double bdLight=std::max(0.0,double(msLight)-ptLight);
+    const double bdShare=msLight>0?bdLight/msLight:0.0;
+    // costs per sample only from launches over enough tiles: a launch over a handful of tiles is dominated by its
+    // fixed overhead (6 PT tiles measured 5x the per-sample cost of a full-frame PT launch)
+    const size_t minTiles=std::min<size_t>(size_t(T),std::max<size_t>(8,size_t(T)/8));
+    if (ptSamples>0 && listPT.size()>=minTiles) ema(A.cPT,(msPT+msLight*(1.0-bdShare))/ptSamples);
+    if (!listBD.empty() && listBD.size()>=minTiles) { ema(A.cBD,(msBD+msLight*bdShare)/(256.0*listBD.size())); ema(A.cBDcam,msBD/(256.0*listBD.size())); }
+    if (!listBD.empty() && msLight>0) { ema(A.msFullPass,msLight); A.fullPaths=passPaths; }
     offline.measureOnly=0; offline.tileList=nullptr;
     if (!measuring) A.imageIterations++;
     // ---- guides for the next iterations (frozen until then)
@@ -2077,10 +2155,12 @@ std::string Renderer::adaptiveSummary() const {
         const int m=A.forced>=0?A.forced:A.mode[t];
         if (m) ++bd; else { ++pt; kSum+=A.k[t]; }
     }
-    char line[320];
+    char line[400];
     std::snprintf(line,sizeof(line),"tile-local: %d image iterations (measuring ones excluded); tiles bidirectional %d / path traced %d"
-                  " (mean %.2f samples/iteration); cost %.3g ms per PT sample, %.3g ms per bidirectional pixel; sun disc guided %s; ",
-                  A.imageIterations,bd,pt,pt?kSum/pt:0.0,A.cPT*1e3,A.cBD*1e3,offline.discAlpha<1.f?"yes":"no");
+                  " (mean %.2f samples/iteration); cost %.3g ms per PT sample, %.3g ms per bidirectional pixel; sun disc guided %s;"
+                  " PT caustic merging %s (%.0f pure caustic photons per pass); ",
+                  A.imageIterations,bd,pt,pt?kSum/pt:0.0,A.cPT*1e3,A.cBD*1e3,offline.discAlpha<1.f?"yes":"no",
+                  A.caustics?"on":"off",A.causticPhotons);
     return std::string(line)+(A.log.empty()?"no decision yet":A.log);
 }
 void Renderer::adaptiveDecide() {
@@ -2089,7 +2169,28 @@ void Renderer::adaptiveDecide() {
     launchOffline(OTileStats,unsigned(T),1);
     std::vector<float> s(size_t(T)*12);
     CU(cuMemcpyDtoHAsync(s.data(),gTileStats.get(),s.size()*4,gpu.stream)); CU(cuStreamSynchronize(gpu.stream));
+    {   // relMSE weights of the guide training: 1 / tile brightness, floored at 5% of the mean tile brightness
+        double mean=0; int n=0;
+        for (int t=0;t<T;++t) { const float m=s[12*size_t(t)+4]; if (m>0.f && std::isfinite(m)) { mean+=m; ++n; } }
+        mean=n?mean/n:0.0;
+        std::vector<float> rel(size_t(T),1.f);
+        if (mean>0) for (int t=0;t<T;++t) {
+            const double m=s[12*size_t(t)+4];
+            rel[size_t(t)]=float(mean/std::max(std::isfinite(m)?m:0.0,.05*mean));   // relative to the mean (O(1) values)
+        }
+        upload(gTileRel,rel.data(),rel.size()*4);
+    }
     if (!(A.cPT>0) || !(A.cBD>0)) return;
+    // Bidirectional cost per pixel with the full light pass's FIXED extra cost (over a caustic-only pass) shared by the
+    // bidirectional tiles there are: a handful of them must pay for a whole VCM light pass every iteration (a pool
+    // scene kept 6 of 70 tiles bidirectional and ran 4x fewer iterations than all-PT for nothing).
+    int bdNow=0; for (unsigned char m : A.mode) bdNow+=m;
+    double cBD=A.cBD;
+    if (A.cBDcam>0 && A.msFullPass>0) {
+        // (without caustic merging the path-traced tiles need no light pass at all: all of it is overhead)
+        const double overhead=std::max(0.0,A.msFullPass-(A.caustics?A.cCausticPath*A.fullPaths:0.0));
+        cBD=std::max(A.cBD,A.cBDcam+overhead/(256.0*std::max(1,bdNow)));
+    }
     // typical bidirectional work per unit of error: R/c of the median bidirectional tile (after this decision)
     std::vector<double> bdRef, ptRef;
     int toBD=0, toPT=0;
@@ -2097,7 +2198,7 @@ void Renderer::adaptiveDecide() {
         const float* v=s.data()+12*size_t(t);
         const double relPT=v[0], relBD=v[1], nPT=v[2], nBD=v[3];
         if (nPT<2 || nBD<2 || !(relPT>=0) || !(relBD>=0)) continue;
-        double r=(1.0/std::max(1e-12,relBD*A.cBD))/(1.0/std::max(1e-12,relPT*A.cPT));
+        double r=(1.0/std::max(1e-12,relBD*cBD))/(1.0/std::max(1e-12,relPT*A.cPT));
         // Means must agree within their errors; the mode significantly darker (z > 3) is missing rare large
         // contributions, so its variance is not to be trusted: it is out for this decision.
         const double z=(double(v[6])-v[5])/std::sqrt(std::max(1e-30,double(v[7])+v[8]));
@@ -2110,7 +2211,9 @@ void Renderer::adaptiveDecide() {
         // emitted (water surface, glass; also when they scattered in the water afterwards). The path
         // tracer reaches that light only by hitting a small source through the specular chain (heavy tails that a
         // few samples do not show), so such tiles stay bidirectional.
-        if (offline.adaptiveMerging==1 && v[11]>.1f) r=std::max(r,1e30);
+        // With caustic merging in path-traced tiles those paths are merged there too (pure caustic photons), so the
+        // rule applies only while it is off (no caustic photons found).
+        if (offline.adaptiveMerging==1 && v[11]>.1f && !A.caustics) r=std::max(r,1e30);
         // Every tile starts bidirectional (it finds every kind of path); path tracing has to prove itself: at least 16
         // samples per pixel measured and 1.25x the efficiency. Its heavy tails (rare fireflies through water and glass)
         // hide in few samples: deciding on 4 put fireflies into the image of an underwater scene. Back to
@@ -2118,7 +2221,7 @@ void Renderer::adaptiveDecide() {
         unsigned char m=A.mode[size_t(t)];
         if (m==1 && r<.8 && nPT>=16) { m=0; ++toPT; } else if (m==0 && r>1.1) { m=1; ++toBD; }
         A.mode[size_t(t)]=m;
-        (m?bdRef:ptRef).push_back(m?relBD/A.cBD:relPT/A.cPT);
+        (m?bdRef:ptRef).push_back(m?relBD/cBD:relPT/A.cPT);
     }
     auto median=[](std::vector<double>& v) { if (v.empty()) return 0.0; std::nth_element(v.begin(),v.begin()+v.size()/2,v.end()); return v[v.size()/2]; };
     const double ref=!bdRef.empty()?median(bdRef):median(ptRef);
@@ -2132,6 +2235,9 @@ void Renderer::adaptiveDecide() {
         kMean+=A.k[size_t(t)]; ++nk;
     }
     ++A.decisions;
+    // stable decisions measure less often (8 -> 16 -> 32 -> 64 image iterations between measuring ones), any change
+    // returns to 8: measuring iterations are pure overhead once every tile has settled
+    A.period=toBD+toPT==0?std::min(64,2*A.period):8;
     int bd=0; for (unsigned char m : A.mode) bd+=m;
     char line[256];
     std::snprintf(line,sizeof(line),"decision %d: %d/%d tiles bidirectional (%+d / -%d), path-traced tiles %.2f samples/iteration",

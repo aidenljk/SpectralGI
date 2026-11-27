@@ -13,12 +13,17 @@ public final class OfflineSettings {
     static final int ADAPTIVE_ID = 7;
     enum Denoiser { NONE, OIDN, OPTIX_TEMPORAL }
     enum Devices { GPU, CPU, BOTH }
+    /** Stop criterion of the error threshold (all estimated from the estimator's own variance, RenderQueue.metrics):
+     *  NOISE p95 relative standard error, RELMSE mean relative MSE, MAPE mean absolute percentage error, RMSE root mean
+     *  square error relative to the image mean. Thresholds per metric: thresholds(). */
+    enum Metric { NOISE, RELMSE, MAPE, RMSE }
 
     /** Integrator mode: Adaptive (guided, picks PT / BPT / VCM by measured efficiency) or a manual integrator. */
     boolean adaptive = true;
     /** Adaptive estimator: true = consistent (VCM merging allowed: every caustic), false = unbiased only (PT, BPT). */
     boolean adaptiveMerging = true;
-    /** Tests only (property adaptiveForce): 2 all tiles path traced, 3 all BPT-style, 4 all VCM; 0 = adaptive. */
+    /** Tests only (property adaptiveForce): 2 all tiles path traced (with caustic merging), 3 all BPT-style, 4 all VCM,
+     *  5 all path traced without caustic merging; 0 = adaptive. */
     int adaptiveForce = 0;
     Integrator integrator = Integrator.PATH;
     Denoiser denoiser = Denoiser.OIDN;
@@ -26,7 +31,16 @@ public final class OfflineSettings {
     boolean strict = true;              // unbiased reference estimator
     public int samples = 1024;                 // fixed sample budget per pixel (0 = until time / noise)
     int timeLimit = 0;                  // seconds, 0 = none
-    float noiseThreshold = 0f;          // relative standard error of the image mean (0 = off)
+    float noiseThreshold = 0f;          // threshold of stopMetric (0 = off); the name is kept for old job files
+    Metric stopMetric = Metric.NOISE;
+    static float[] thresholds(Metric m) {
+        return switch (m) {
+            case NOISE -> new float[]{0f, .1f, .05f, .02f, .01f, .005f};
+            case RELMSE -> new float[]{0f, 1e-2f, 3e-3f, 1e-3f, 3e-4f, 1e-4f, 3e-5f};
+            case MAPE -> new float[]{0f, .05f, .02f, .01f, .005f, .002f};
+            case RMSE -> new float[]{0f, .05f, .02f, .01f, .005f, .002f};
+        };
+    }
     int maxDepth = 0;                   // scattering vertices, 0 = unlimited (Russian roulette)
     int rrDepth = 3;
     int lightSamples = 1;
@@ -98,7 +112,7 @@ public final class OfflineSettings {
         if (adaptiveForce != 0) p.setProperty("adaptiveForce", "" + adaptiveForce);
         p.setProperty("integrator", integrator.name()); p.setProperty("denoiser", denoiser.name()); p.setProperty("devices", devices.name());
         p.setProperty("strict", "" + strict); p.setProperty("samples", "" + samples); p.setProperty("timeLimit", "" + timeLimit);
-        p.setProperty("noiseThreshold", "" + noiseThreshold); p.setProperty("maxDepth", "" + maxDepth); p.setProperty("rrDepth", "" + rrDepth);
+        p.setProperty("noiseThreshold", "" + noiseThreshold); p.setProperty("stopMetric", stopMetric.name()); p.setProperty("maxDepth", "" + maxDepth); p.setProperty("rrDepth", "" + rrDepth);
         p.setProperty("lightSamples", "" + lightSamples); p.setProperty("bsdfSplits", "" + bsdfSplits); p.setProperty("splitDepth", "" + splitDepth);
         p.setProperty("splitBudget", "" + splitBudget); p.setProperty("dispersion", "" + dispersion); p.setProperty("waterDispersion", "" + waterDispersion);
         p.setProperty("volumes", "" + volumes); p.setProperty("manifold", "" + manifold); p.setProperty("prebake", "" + prebake);
@@ -125,7 +139,8 @@ public final class OfflineSettings {
         s.adaptiveMerging = b(p, "adaptiveMerging", s.adaptiveMerging);
         s.adaptiveForce = i(p, "adaptiveForce", 0);
         s.strict = b(p, "strict", s.strict); s.samples = i(p, "samples", s.samples); s.timeLimit = i(p, "timeLimit", s.timeLimit);
-        s.noiseThreshold = f(p, "noiseThreshold", s.noiseThreshold); s.maxDepth = i(p, "maxDepth", s.maxDepth); s.rrDepth = i(p, "rrDepth", s.rrDepth);
+        s.noiseThreshold = f(p, "noiseThreshold", s.noiseThreshold);
+        try { s.stopMetric = Metric.valueOf(p.getProperty("stopMetric", s.stopMetric.name())); } catch (IllegalArgumentException ignored) {} s.maxDepth = i(p, "maxDepth", s.maxDepth); s.rrDepth = i(p, "rrDepth", s.rrDepth);
         s.lightSamples = i(p, "lightSamples", s.lightSamples); s.bsdfSplits = i(p, "bsdfSplits", s.bsdfSplits); s.splitDepth = i(p, "splitDepth", s.splitDepth);
         s.splitBudget = i(p, "splitBudget", s.splitBudget); s.dispersion = b(p, "dispersion", s.dispersion);
         s.waterDispersion = b(p, "waterDispersion", s.waterDispersion); s.volumes = b(p, "volumes", s.volumes);

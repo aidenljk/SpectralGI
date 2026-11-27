@@ -147,15 +147,18 @@ extern "C" __global__ void __raygen__accumulate() {
 extern "C" __global__ void __raygen__guideBuild() {
     const unsigned s=unsigned(BI.tileX)+optixGetLaunchIndex().x;
     if (s>BI.guideMask || BI.guideKeys[s]==0u) return;
-    // radiance guide: photons and path-traced estimates, each normalised, weighted by their record counts
-    const float* ph=BI.guideAccC+size_t(s)*GUIDE_STRIDE; const float* pt=BI.guideAccP+size_t(s)*GUIDE_STRIDE;
+    // radiance guide: photons (mean flux per bin) and path-traced estimates (square root of the second moment per bin:
+    // variance-aware), each normalised, weighted by their record counts
+    const float* ph=BI.guideAccC+size_t(s)*GUIDE_STRIDE; const float* pt2=BI.guideAccP+size_t(s)*GUIDE_STRIDE;
     const float* im=BI.guideAccL+size_t(s)*GUIDE_STRIDE;
+    float pt[GUIDE_BINS];
+    for (int b=0;b<GUIDE_BINS;++b) pt[b]=pt2[b]>0.f && isfinite(pt2[b])?(BI.guideSecondMoment?sqrtf(pt2[b]):pt2[b]):0.f;
     float tPh=0.f, tPt=0.f, tIm=0.f;
     for (int b=0;b<GUIDE_BINS;++b) { tPh+=ph[b]; tPt+=pt[b]; tIm+=im[b]; }
     const float size=BI.guideAccC[size_t(s)*GUIDE_STRIDE+65];
     const float imp=tIm+im[65];                     // importons + first camera vertices (importance totals only)
     BI.guideImp[s]=size>0.f && isfinite(imp)?imp/(size*size):0.f;           // importance per cell area
-    const float nPh=tPh>0.f && isfinite(tPh)?ph[64]:0.f, nPt=tPt>0.f && isfinite(tPt)?pt[64]:0.f;
+    const float nPh=tPh>0.f && isfinite(tPh)?ph[64]:0.f, nPt=tPt>0.f && isfinite(tPt)?pt2[64]:0.f;
     if (nPh+nPt>=GUIDE_MIN_RECORDS) {
         float* p=BI.guideProbC+size_t(s)*GUIDE_BINS;
         const float wPh=nPh>0.f?nPh/((nPh+nPt)*tPh):0.f, wPt=nPt>0.f?nPt/((nPh+nPt)*tPt):0.f;
@@ -178,20 +181,39 @@ SG void cellOf(V p,int& x,int& y,int& z) {
 struct GlobalVertices {
     unsigned head=0xffffffffu;
     void vertex(const bidir::Vertex& v) {
+        const bool caustic=(v.caustic || v.causticScatter) && v.mergeable && BI.causticHead;
+        const bool causticMedium=v.caustic && !v.mergeable && BI.causticMedium;
+        if (BI.bidirMode==4 && !caustic && !causticMedium) return;     // caustic-only light pass: nothing else is used
         const unsigned i=atomicAdd(BI.vertexCount,1u);
         if (i>=BI.vertexCapacity) { if (BI.overflow) atomicAdd(BI.overflow+1,1u); return; }
         static_cast<bidir::Vertex*>(BI.vertices)[i]=v;
         BI.pathNext[i]=head; head=i;
-        if (v.mergeable && BI.bidirMode!=0 && BI.bidirMode!=3) {
+        if (v.mergeable && BI.bidirMode!=0 && BI.bidirMode!=3 && BI.bidirMode!=4) {
             int cx,cy,cz; cellOf(v.p,cx,cy,cz);
             BI.gridNext[i]=atomicExch(BI.gridHead+cellHash(cx,cy,cz),i);
+        }
+        if (caustic) {                                  // second chain for the path-traced tiles' caustic merging
+            int cx,cy,cz; cellOf(v.p,cx,cy,cz);
+            BI.causticNext[i]=atomicExch(BI.causticHead+cellHash(cx,cy,cz),i);
+            if (BI.causticCount && v.caustic) atomicAdd(BI.causticCount,1u);
+        }
+        if (causticMedium) {                            // list of medium ones (connections from PT tiles) ...
+            const unsigned j=atomicAdd(BI.causticMediumCount,1u);
+            if (j<BI.causticMediumCapacity) BI.causticMedium[j]=i;
+            if (BI.mediumHead && v.caustic) {           // ... and their grid (volume merging), chained through causticNext
+                const float s=1.f/BI.mediumCell;
+                const int cx=int(floorf((v.p.x-BI.gridLo[0])*s)), cy=int(floorf((v.p.y-BI.gridLo[1])*s)), cz=int(floorf((v.p.z-BI.gridLo[2])*s));
+                BI.causticNext[i]=atomicExch(BI.mediumHead+cellHash(cx,cy,cz),i);
+            }
         }
     }
 };
 SG bidir::Config vcmConfig() {
     bidir::Config cfg;
-    // bidirMode 1 VCM, 2 PPM, 3 connections and light tracing only (BPT over the shared light paths: unbiased)
-    cfg.useVC=BI.bidirMode!=2; cfg.useVM=BI.bidirMode!=3; cfg.ppm=BI.bidirMode==2;
+    // bidirMode 1 VCM, 2 PPM, 3 connections and light tracing only (BPT over the shared light paths: unbiased),
+    // 4 pure caustic photons only (path-traced tiles of the Adaptive integrator, no bidirectional tile this iteration)
+    cfg.causticOnly=BI.bidirMode==4;
+    cfg.useVC=BI.bidirMode!=2 && BI.bidirMode!=4; cfg.useVM=BI.bidirMode!=3; cfg.ppm=BI.bidirMode==2;
     cfg.lightPaths=BI.lightPaths;
     cfg.radius2=BI.radius*BI.radius;
     const float eta=PI*cfg.radius2*BI.lightPaths;
@@ -253,7 +275,152 @@ struct GridMerger {
         return rgb;
     }
 };
-SG void vcmCameraPixel(int x,int y);
+// Path-traced tiles of the consistent Adaptive: estimators over pure caustic photons for the paths whose last non-delta
+// vertex y is followed by specular events and the sun / moon / a lamp (offline.cuh NoPtMerge: which paths, and the
+// path tracer's own weights for them):
+//  - merge(): y a surface -> merging of pure caustic surface photons at y, weight 1; plus photons that scattered once
+//    in a medium after the caustic chain (Vertex.causticScatter) with the MIS weight against connect();
+//  - connect(): from a SURFACE vertex x to pure caustic medium photons y (x -> y straight), MIS (balance) against that
+//    merging: R = pA(y->x) pi r^2 Nc / M, connection 1/(1+R), merging R/(1+R) (pA from the light-type sampling pdf at
+//    y; without that partner a weight-1 connection has infinite variance as y approaches x, 1/d^2);
+//  - sunWeight() / emitterWeight(): camera -> medium vertex y straight -> specular chain -> light, the path tracer's
+//    balance weight against light tracing of the medium photons (ptCausticSplat), with its k samples per pixel.
+// Density estimates as in VCM: shading kernel over geometric area (value / |Ng.wl|), this iteration's radius and light
+// paths, the iteration's wavelength packet (the path tracer runs with it), hero-only photons combined as in GridMerger.
+struct PtCaustics {
+    static constexpr int M=2;            // medium photons connected per surface vertex
+    bool active=false; float rel=1.f, k=1.f; Wavelengths w;
+    bool fixedWavelengths() const { return active; }
+    Wavelengths wavelengths() const { return w; }
+    SG unsigned mediumCount() { return min(BI.causticMediumCount?*BI.causticMediumCount:0u,BI.causticMediumCapacity); }
+    V merge(V p,const Scatter& v,const SP& beta,const Wavelengths& sw,int depth) const {
+        const bidir::Vertex* vs=static_cast<const bidir::Vertex*>(BI.vertices);
+        const unsigned count=min(*BI.vertexCount,BI.vertexCapacity);
+        const float r2=BI.radius*BI.radius, mis2=PI*r2*float(mediumCount())/float(M);
+        SP sum=sp(0.f), sumHero=sp(0.f);
+        const float s=1.f/BI.gridCell;
+        const int bx=int(floorf((p.x-BI.gridLo[0])*s-.5f)), by=int(floorf((p.y-BI.gridLo[1])*s-.5f)), bz=int(floorf((p.z-BI.gridLo[2])*s-.5f));
+        for (int dz=0;dz<2;++dz) for (int dy=0;dy<2;++dy) for (int dx=0;dx<2;++dx) {
+            const int cx=bx+dx, cy=by+dy, cz=bz+dz;
+            for (unsigned i=BI.causticHead[cellHash(cx,cy,cz)]; i!=0xffffffffu && i<count; i=BI.causticNext[i]) {
+                const bidir::Vertex& lv=vs[i];
+                int vx,vy,vz; cellOf(lv.p,vx,vy,vz);
+                if (vx!=cx || vy!=cy || vz!=cz) continue;
+                const V d=lv.p-p;
+                if (dot3(d,d)>r2) continue;
+                if (OFF.maxDepth>0 && depth+1+lv.len>OFF.maxDepth+1) continue;
+                float wgt=1.f;
+                if (!lv.caustic && (OFF.ptcOff&2)) continue;          // diagnostics: those paths back to the path tracer
+                if (!lv.caustic) {                                  // once scattered in a medium: MIS with connect()
+                    const float R=mis2/fmaxf(lv.dVCM,1e-30f);         // 1/dVCM = area pdf from the medium vertex
+                    wgt=R/(1.f+R);
+                }
+                const V wl=lv.sc.wo;
+                const SpecEval e=evalScatterSpectral(v,wl,sw);
+                if (spMax(e.value)<=0.f) continue;
+                const float c=fabsf(dot3(v.bsdf.ng,wl));
+                if (c<1e-5f) continue;
+                const SP f=e.value*(wgt/c)*lv.beta;
+                if (lv.single) sumHero=sumHero+bidir::heroOnly(f); else sum=sum+f;
+            }
+        }
+        const float norm=1.f/(PI*r2*float(BI.lightPaths));
+        V rgb=bidir::toRgb(beta*sum*norm,sw);
+        if (spMax(sumHero)>0.f) rgb=rgb+bidir::toRgb(beta*sumHero*norm,bidir::combined(sw,true));
+        return rgb;
+    }
+    // Unbiased given the light pass: M of the Nc stored medium photons chosen uniformly, each standing for Nc / M of
+    // them; the light-path estimator carries 1 / N.
+    template<class T> V connect(const T& tracer,V p,const Scatter& v,const SP& beta,const Wavelengths& sw,const Media& media,unsigned& seed) const {
+        const unsigned nc=mediumCount();
+        if (!nc || v.medium) return gray(0.f);          // surface vertices only (see NoPtMerge)
+        const bidir::Vertex* vs=static_cast<const bidir::Vertex*>(BI.vertices);
+        const float mis2=PI*BI.radius*BI.radius*float(nc)/float(M);
+        V rgb=gray(0.f);
+        for (int m=0;m<M;++m) {
+            const unsigned j=min(nc-1u,unsigned(random01(seed)*float(nc)));
+            const bidir::Vertex& lv=vs[BI.causticMedium[j]];
+            V dir=lv.p-p; const float d2=dot3(dir,dir);
+            if (d2<1e-10f) continue;
+            const float dist=sqrtf(d2); dir=dir*(1.f/dist);
+            const Wavelengths w=bidir::combined(sw,lv.single);
+            const SpecEval e=evalScatterSpectral(v,dir,w);
+            if (spMax(e.value)<=0.f) continue;
+            const SP lval=bidir::importanceS(lv.sc,-dir,w);
+            if (spMax(lval)<=0.f) continue;
+            // the merging partner: the light path continuing from y toward x (light-type mixture pdf, area measure)
+            const float pA=bidir::mixPdf(lv.sc,lv.sc.wo,-dir,false)*fabsf(dot3(v.bsdf.ng,dir))/d2;
+            const float wgt=1.f/(1.f+pA*mis2);
+            const V from=offsetPoint(p,v.bsdf.ng,dir);
+            const SP Tr=bidir::visibility(tracer,from,lv.p,media,w,hash32(seed^0x6a09e667u));
+            if (spZero(Tr)) continue;
+            SP c=beta*e.value*lval*lv.beta*Tr*(wgt*float(nc)/(float(M)*float(BI.lightPaths)*d2));
+            if (singleWavelength(w)) c=bidir::heroOnly(c);
+            rgb=rgb+bidir::toRgb(c,w);
+        }
+        return rgb;
+    }
+    // Volume merging at a water vertex y (photon-map in-scattering, Jensen 1998): the photons are scattering events
+    // (sampled ~ sigma_s T, weight flux x sigma_s T / pdf), so their density estimates sigma_s x fluence; the in-scattered
+    // integral the path tracer needs at y (its throughput already holds the free-flight weight) is
+    //   sum phase(y.wo, photon.wo) beta / (sigma_s (4/3) pi R^3 N),
+    // per wavelength. Pure caustic medium photons only: exactly the light "y -> specular chain -> small light".
+    V mergeVolume(V p,const Scatter& v,const SP& beta,const Wavelengths& sw,const Media& media) const {
+        if (!BI.mediumHead) return gray(0.f);
+        const bidir::Vertex* vs=static_cast<const bidir::Vertex*>(BI.vertices);
+        const unsigned count=min(*BI.vertexCount,BI.vertexCapacity);
+        const float R=BI.mediumRadius, R2=R*R, s=1.f/BI.mediumCell;
+        SP sum=sp(0.f), sumHero=sp(0.f);
+        const int bx=int(floorf((p.x-BI.gridLo[0])*s-.5f)), by=int(floorf((p.y-BI.gridLo[1])*s-.5f)), bz=int(floorf((p.z-BI.gridLo[2])*s-.5f));
+        for (int dz=0;dz<2;++dz) for (int dy=0;dy<2;++dy) for (int dx=0;dx<2;++dx) {
+            const int cx=bx+dx, cy=by+dy, cz=bz+dz;
+            for (unsigned i=BI.mediumHead[cellHash(cx,cy,cz)]; i!=0xffffffffu && i<count; i=BI.causticNext[i]) {
+                const bidir::Vertex& lv=vs[i];
+                if (int(floorf((lv.p.x-BI.gridLo[0])*s))!=cx || int(floorf((lv.p.y-BI.gridLo[1])*s))!=cy || int(floorf((lv.p.z-BI.gridLo[2])*s))!=cz) continue;
+                const V d=lv.p-p;
+                if (dot3(d,d)>R2) continue;
+                const SpecEval e=evalScatterSpectral(v,lv.sc.wo,sw);      // phase between the path and the photon
+                if (spMax(e.value)<=0.f) continue;
+                const SP f=e.value*lv.beta;
+                if (lv.single) sumHero=sumHero+bidir::heroOnly(f); else sum=sum+f;
+            }
+        }
+        const MediumSpec ms=mediumSpectral(media.current,sw);
+        SP inv; for (int k=0;k<NW;++k) inv.v[k]=ms.sigmaS.v[k]>1e-12f?1.f/ms.sigmaS.v[k]:0.f;
+        const float norm=1.f/((4.f/3.f)*PI*R2*R*float(BI.lightPaths));
+        V rgb=bidir::toRgb(beta*sum*inv*norm,sw);
+        if (spMax(sumHero)>0.f) rgb=rgb+bidir::toRgb(beta*sumHero*inv*norm,bidir::combined(sw,true));
+        return rgb;
+    }
+    // camera -> medium vertex (straight) -> specular chain -> light: the path tracer's balance weight against light
+    // tracing; dVC is the camera path's VCM quantity carried from that medium vertex (offlineSample).
+    float sunWeight(V o,V d,float dVC) const {
+        const bidir::Lights L=gpuLights();
+        float dx,dy; sunDiscCoords(o,d,L.center,L.radius,dx,dy);
+        const float p=L.pSun/L.key.solid*sunDiscDensity(dx,dy,L.radius);
+        return 1.f/(1.f+p*dVC/k);
+    }
+    float emitterWeight(int index,float cosL,float dVC) const {
+        if (index<0) return 1.f;
+        const bidir::Lights L=gpuLights();
+        const Emitter& em=params.emitters[index];
+        const float emissionPdfW=bidir::emitterPick(L,index)/fmaxf(em.corner.w,1e-12f)*cosL*(1.f/PI);
+        return 1.f/(1.f+emissionPdfW*dVC/k);
+    }
+};
+// Light-tracing splats of pure caustic medium photons into path-traced pixels (bdpt.cuh lightSubpath), weighted per
+// pixel against that pixel's k path-traced samples (balance: 1 / (1 + k wLight)); the PT tile adds them to each of its
+// samples of the iteration (__raygen__tilePT).
+namespace bidir {
+SG void ptCausticSplat(const Splat& s,float wLight) {
+    const V c=finite3(s.rgb);
+    filteredSplat(s.x,s.y,params.width,params.height,[&](int i,int j,float w) {
+        if (pixelMode(i,j)!=0) return;
+        const float k=BI.tileK?fmaxf(1.f,float(BI.tileK[tileOfPixel(i,j)])):1.f;
+        addImage(BI.image,float(i),float(j),c*(w/(1.f+k*wLight)));
+    });
+}
+}SG void vcmCameraPixel(int x,int y);
 extern "C" __global__ void __raygen__vcmCamera() {
     const uint3 id=optixGetLaunchIndex();
     const int x=BI.tileX+int(id.x), y=BI.tileY+int(id.y);
@@ -279,12 +446,20 @@ extern "C" __global__ void __raygen__tilePT() {
     const int at=y*params.width+x, k=max(1,int(BI.tileK[tile]));
     F4 sum=BI.sum[at], sq=BI.sumSq[at];
     float s1=0.f, s2=0.f, top=0.f;
+    PtCaustics cm;
+    cm.active=BI.ptCaustics!=0 && BI.causticHead!=nullptr;
+    cm.rel=BI.tileRel?BI.tileRel[tile]:1.f;
+    cm.k=float(k);
+    if (cm.active) cm.w=iterationWavelengths();
+    // this iteration's light-tracing splats for the pixel (pure caustic medium photons seen straight by the camera):
+    // one estimate per iteration, added to each of the k samples (their mean = PT mean + splats)
+    const V traced=cm.active?finite3(vec(BI.image[at].x,BI.image[at].y,BI.image[at].z)):gray(0.f);
     for (int j=0;j<k;++j) {
         unsigned seed=hash32(unsigned(at)*0x9e3779b9u^hash32(BI.seed*0x85ebca6bu+unsigned(BI.iteration)*0x2c1b3c6du+unsigned(j)*0x297a2d39u));
         const bidir::PixelPos pp=[&]{ SeedRng sr{seed}; return bidir::pixelSample(sr,x,y); }();
         const V dir=rayDirection(params.camera,pp.x,pp.y);
         const Media medium={cameraMediumOf(),0u};
-        const V c=finite3(offlineSample(OptixTracer{},cameraOrigin(),dir,medium,seed,nullptr));
+        const V c=finite3(offlineSample(OptixTracer{},cameraOrigin(),dir,medium,seed,nullptr,&cm))+traced;
         if (!BI.measureOnly) {
             sum.x+=c.x; sum.y+=c.y; sum.z+=c.z; sum.w+=1.f;
             sq.x+=c.x*c.x; sq.y+=c.y*c.y; sq.z+=c.z*c.z; sq.w+=1.f;
@@ -346,7 +521,8 @@ extern "C" __global__ void __raygen__tileStats() {
     const bidir::Lights L=gpuLights();
     bidir::Rng rng{hash32(BI.seed*0x632be5abu^unsigned(BI.iteration)*0x68e31da4u^unsigned(at)*0x27d4eb2fu)};
     const Wavelengths w=iterationWavelengths();
-    const bidir::Config cfg=vcmConfig();
+    bidir::Config cfg=vcmConfig();
+    if (BI.tileRel && BI.tileMode) cfg.rel=BI.tileRel[tileOfPixel(x,y)];
     // connections: the light path with this pixel's index (one light path per camera path), as a reservoir
     bidir::LocalVertices<bidir::LOCAL_VERTICES> own;
     if (cfg.useVC) {

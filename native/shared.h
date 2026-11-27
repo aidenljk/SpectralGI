@@ -87,7 +87,7 @@ struct OfflineParams {
     unsigned int* gridNext;
     unsigned int gridMask;
     float gridCell, gridLo[3];
-    int lightPaths, iteration, bidirMode;   // 0 BPT, 1 VCM, 2 PPM
+    int lightPaths, iteration, bidirMode;   // 0 BPT, 1 VCM, 2 PPM, 3 BPT over shared light paths, 4 caustic photons only
     float radius;
     void* visible;                  // bidir::VisiblePoint per pixel (SPPM)
     F4* sppmDirect;                 // rgb sum of direct light, w iterations
@@ -138,6 +138,20 @@ struct OfflineParams {
     int tilesX, tilesY;
     int ptTrainLight;               // path-traced camera vertices record importons (off when photons serve other tiles)
     float* tileStats;               // per tile: relative MSE per sample (PT, bidirectional), samples per pixel (PT, bidir), mean
+    // Caustic merging in path-traced tiles (consistent Adaptive): pure caustic photons (bidir::Vertex.caustic) are also
+    // chained per grid cell here; PT tiles merge them at every surface vertex and give their own BSDF hits of the same
+    // paths (surface vertex -> specular chain -> sun / moon / lamp) weight 0. causticOwned: such paths are merging's,
+    // so photons of that kind do not train the camera-side radiance guide.
+    unsigned int* causticHead; unsigned int* causticNext; unsigned int* causticCount;
+    unsigned int* causticMedium; unsigned int* causticMediumCount; unsigned int causticMediumCapacity;   // medium ones (list)
+    unsigned int* mediumHead;       // medium ones also in a grid of cell 2 mediumRadius (chained through causticNext):
+    float mediumCell, mediumRadius; // volume merging at water vertices of PT tiles (PtCaustics::mergeVolume)
+    int ptCaustics, causticOwned;
+    const float* tileRel;           // per tile: 1 / reference brightness (variance-aware, relMSE-weighted guide training)
+    int guideSecondMoment;          // path-traced guide training: 0 mean (default), 1 second moment (variance-aware), 2 the
+                                    // same without the throughput factor (SPECTRALGI_GUIDE_MODE)
+    int ptcOff;                     // diagnostics (SPECTRALGI_PTC_OFF): 1 light tracing, 2 connections, 4 surface merging, 8 volume merging
+                                    // of the PT tiles' caustic estimators off (their paths go back to the path tracer)
     float prevCamera[CAMERA_FLOATS];
     float probe[3];                 // mediumAt query point (__raygen__mediumAt)
     unsigned int* probeResult;

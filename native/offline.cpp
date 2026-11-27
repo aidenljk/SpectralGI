@@ -485,6 +485,7 @@ void cpuStart(CpuScene&& scene,int threads,const std::string& dir) {
     cpuOffline.guideAlphaC=cpuOffline.guideAlphaL=cpuOffline.guideImp=nullptr; cpuOffline.guideMask=0;
     cpuOffline.discAcc=nullptr; cpuOffline.discProb=nullptr; cpuOffline.discAlpha=1.f;
     cpuOffline.candStats=nullptr; cpuOffline.techStats=nullptr;
+    cpuOffline.causticHead=cpuOffline.causticNext=cpuOffline.causticCount=nullptr; cpuOffline.ptCaustics=0; cpuOffline.causticOwned=0; cpuOffline.tileRel=nullptr; cpuOffline.causticMedium=cpuOffline.causticMediumCount=nullptr; cpuOffline.causticMediumCapacity=0; cpuOffline.mediumHead=nullptr; cpuOffline.mediumRadius=0.f;
     // Adaptive is a GPU driver; CPU workers of such a job add unguided path-tracing samples (unbiased; merged by count)
     if (cpuOffline.integrator==7) cpuOffline.integrator=0;
     params.offline=&cpuOffline;

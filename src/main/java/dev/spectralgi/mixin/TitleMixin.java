@@ -19,5 +19,6 @@ abstract class TitleMixin extends Screen {
         addDrawableChild(ButtonWidget.builder(dev.spectralgi.Lang.text("spectralgi.queue.open"),
                 b -> dev.spectralgi.SpectralClient.openRenderQueue(this)).dimensions(4, 4, 120, 20).build());
         if (Boolean.getBoolean("spectralgi.qaTitleQueue")) dev.spectralgi.RenderQueue.qaColdStart();
+        if (Boolean.getBoolean("spectralgi.qaQueueUi")) dev.spectralgi.QueueQa.start();
     }
 }

@@ -221,11 +221,44 @@ struct PathState {
                           // 4 last segment (collect only), 8 delta since the camera (AOV not yet taken)
     MneePlane mnee;       // with PATH_MNEE: the last vertex's manifold support
     V exit;               // with PATH_REFRACT1: where the path left the water
+    float vcDVC;          // with PATH_MCAM: the VCM camera-path quantity dVC carried from that medium vertex (caustic MIS)
 };
 constexpr unsigned PATH_BENT=1u, PATH_CAMERA=2u, PATH_LAST=4u, PATH_SPECULAR=8u;
 // Manifold sampling ownership: the last vertex was under water with manifold NEE on (16), and since then exactly
 // one refraction out through the water surface happened (32). Such a path reaching the sun belongs to mneeSun().
 constexpr unsigned PATH_MNEE=16u, PATH_REFRACT1=32u;
+// The last non-delta vertex (where this segment chain was sampled) was a surface, not a medium (caustic ownership);
+// MSTRAIGHT: it was a medium vertex reached by a straight segment from a SURFACE vertex; MCAM: a medium vertex seen
+// straight by the camera.
+constexpr unsigned PATH_SURF=64u, PATH_MSTRAIGHT=128u, PATH_MCAM=256u;
+// MVOL: the last non-delta vertex was a water vertex whose caustic in-scattering was estimated by volume merging.
+constexpr unsigned PATH_MVOL=512u;
+// Caustic hook of offlineSample (Adaptive path-traced tiles, offline.cu PtCaustics). With `active`, the paths whose
+// last non-delta vertex y is followed by one or more specular events and then the sun / moon / a lamp belong to
+// estimators over pure caustic photons, weight 1, and the path tracer's own BSDF hit of them gets weight 0:
+//  - y a surface: merging at y (pure caustic surface photons);
+//  - y a medium vertex reached by a straight segment from a SURFACE vertex x: connection x -> y (medium photons) with
+//    MIS against merging at x of photons that scattered at y (PtCaustics::connect / merge);
+//  - y a medium vertex seen straight by the camera: light tracing of the medium photons (splats, __raygen__tilePT),
+//    MIS (balance) with this path tracer, weight sunWeight / emitterWeight here;
+//  - y a WATER vertex behind a specular event or straight after another medium vertex: volume merging of pure caustic
+//    medium photons at y (PtCaustics::mergeVolume, 3D kernel, radius shrinking ~ i^((alpha-1)/3)), weight 1. Left to
+//    the path tracer these were its heaviest tail (a phase sample must hit the refracted sun: ~1e-4 per sample, 1e4x
+//    the mean); the noise of a deep-water view rose with time while pixels were hit for the first time;
+//  - other medium vertices in those positions (haze, fog): the path tracer keeps them.
+// All other paths keep the path tracer's BSDF / light-sampling MIS. Every path has exactly one last non-delta vertex,
+// so the techniques partition the paths: no double counting, nothing left out. rel: 1 / reference brightness of the
+// pixel's tile (relMSE weight of the guide training).
+struct NoPtMerge {
+    bool active=false; float rel=1.f;
+    bool fixedWavelengths() const { return false; }
+    Wavelengths wavelengths() const { return Wavelengths{}; }
+    V merge(V,const Scatter&,const SP&,const Wavelengths&,int) const { return gray(0.f); }
+    template<class T> V connect(const T&,V,const Scatter&,const SP&,const Wavelengths&,const Media&,unsigned&) const { return gray(0.f); }
+    V mergeVolume(V,const Scatter&,const SP&,const Wavelengths&,const Media&) const { return gray(0.f); }
+    float sunWeight(V,V,float) const { return 1.f; }
+    float emitterWeight(int,float,float) const { return 1.f; }
+};
 constexpr int OFFLINE_STACK=6;
 
 SG float misWeight(float a,float b) { a*=a; b*=b; return a+b>0.f?a/(a+b):0.f; }
@@ -534,9 +567,10 @@ template<class R> SG FreeFlight freeFlight(const MediumSpec& ms,unsigned medium,
 }
 
 // One camera sample: RGB estimate of the radiance arriving along (o, d).
-template<class T>
-SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov* aov) {
+template<class T,class CM=NoPtMerge>
+SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov* aov,const CM* cm=nullptr) {
     const LightPick lights=lightStrategies();
+    const bool causticOwned=cm && cm->active;        // merging owns surface -> specular chain -> small light
     const int nl=max(1,OFF.lightSamples);
     const bool bsdfOnly=OFF.clampRadiance==-1.f, lightOnly=OFF.clampRadiance==-2.f || OFF.clampRadiance==-8.f || OFF.clampRadiance==-9.f;   // MIS checks
     // manifold diagnostics (non-strict only): -3 keeps the BSDF paths mneeSun owns (double count), -4 drops mneeSun
@@ -546,7 +580,8 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
     int top=0, budget=OFF.splitBudget;
     {
         PathState first{};
-        first.o=o; first.d=d; first.beta=sp(1.f); first.w=sampleWavelengths(random01(seed)); first.media=media;
+        // the photons' wavelength packet when merging (one packet per iteration, offline.cu iterationWavelengths)
+        first.o=o; first.d=d; first.beta=sp(1.f); first.w=cm && cm->fixedWavelengths()?cm->wavelengths():sampleWavelengths(random01(seed)); first.media=media;
         first.prevPos=o; first.prevPdf=0.f; first.prevCount=1.f; first.prevCell=-1; first.depth=0;
         first.flags=PATH_CAMERA|PATH_SPECULAR;
         stack[top++]=first;
@@ -555,9 +590,14 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
     // Adaptive: this path trains the radiance guide with its own estimates of incident radiance (practical path
     // guiding): every later contribution C reaches vertex i along its sampled direction as L = C / throughput_i, and
     // the histogram gets L / pdf (an estimate of the bin's integral of L). Single paths only (no branching).
-    struct TrailEntry { V p, d; float beta, pdf, sum; };
+    // Variance-aware (Rath et al. 2020): the histogram gets the SECOND moment (w L)^2 / pdf, w = throughput before the
+    // vertex x relMSE weight of the pixel; guideBuild takes the square root per bin, so the guide approaches
+    // p ~ sqrt(E[(w L)^2]), the variance-optimal density for an integrand that is itself estimated (by the rest of the
+    // path), aimed at the relative error of the image. Any such table is only a pdf: estimates stay unbiased.
+    struct TrailEntry { V p, d; float beta, pdf, sum, w; };
     TrailEntry trail[8]; int trailN=0; float trailLum=0.f;
     const bool train=OFF.guideTrain && OFF.guide && OFF.bsdfSplits<=1 && OFF.splitDepth<=0;
+    const float relWeight=cm?cm->rel:1.f;
     auto distribute=[&]() {
         const float now=luminance(rgb), dl=now-trailLum; trailLum=now;
         if(dl!=0.f) for(int i=0;i<trailN;++i) trail[i].sum+=dl/trail[i].beta;
@@ -593,6 +633,10 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                     if(sampled && lights.sun) wSun=misWeight(s.prevCount*s.prevPdf,nl*lights.pSun/key.solid);
                     if(bsdfOnly) wSky=wSun=1.f;
                     if(lightOnly && sampled) wSky=wSun=0.f;
+                    if(causticOwned && bent && s.depth>0) {        // the photon estimators' paths (NoPtMerge)
+                        if(((s.flags&PATH_SURF) && !(OFF.ptcOff&4)) || ((s.flags&PATH_MSTRAIGHT) && !(OFF.ptcOff&2)) || (s.flags&PATH_MVOL)) wSun=0.f;
+                        else if((s.flags&PATH_MCAM) && !(OFF.ptcOff&1)) wSun=cm->sunWeight(s.o,s.d,s.vcDVC);
+                    }
                     // owned by mneeSun() exactly when it leaves through the manifold plane inside its disc
                     if((s.flags&PATH_MNEE) && (s.flags&PATH_REFRACT1) && mneeOwns(s.mnee,s.exit) && !keepOwned) wSun=0.f;
                     // Each light is spectralised on its own before the MIS-weighted sum (the RGB->spectrum map is
@@ -617,6 +661,10 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                         }
                         if(bsdfOnly) wE=1.f;
                         if(lightOnly) wE=0.f;
+                    }
+                    if(causticOwned && (s.flags&PATH_BENT) && s.depth>0) {   // the photon estimators' paths (NoPtMerge)
+                        if(((s.flags&PATH_SURF) && !(OFF.ptcOff&4)) || ((s.flags&PATH_MSTRAIGHT) && !(OFF.ptcOff&2)) || (s.flags&PATH_MVOL)) wE=0.f;
+                        else if((s.flags&PATH_MCAM) && !(OFF.ptcOff&1)) wE=cm->emitterWeight(emitterIndexOf(sf.instance,sf.quad),fabsf(dot3(s.d,sf.ng)),s.vcDVC);
                     }
                     rgb=rgb+spectrumToRgb(s.beta*unboundedSpectrum(OFF.rgbTable,sf.emission*wE,s.w),s.w);
                 }
@@ -644,6 +692,10 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                             s.flags&=~(PATH_MNEE|PATH_REFRACT1);   // a reflection: not a manifold path
                         } else {
                             if(disp) terminateSecondary(s.w);
+                            if(s.flags&PATH_MCAM) {          // VCM dVC through a specular vertex: x |cos out| / |cos in|
+                                const float cin=fabsf(dot3(sf.ng,s.d)), cout=fabsf(dot3(sf.ng,f.refracted));
+                                s.vcDVC*=cin>1e-6f?cout/cin:0.f;
+                            }
                             s.d=f.refracted; s.media=b.next;
                             s.beta=s.beta*(f.eta*f.eta);         // radiance across the interface
                             if((s.flags&PATH_MNEE) && !(s.flags&PATH_REFRACT1) && kind(sf.material)==3 && kind(b.from)==3 && !b.to && fabsf(sf.ng.y)>.92f) {
@@ -666,10 +718,23 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                 if(vertex.bsdf.alpha>.0025f) s.flags&=~PATH_SPECULAR;
             }
             if(OFF.guideTrain && OFF.ptTrainLight) guideRecord(p,vertex.wo,guideWeight(s.beta),s.depth>0 || (s.flags&PATH_BENT)?GUIDE_IMPORTON:GUIDE_IMPORTANCE);   // importons (see bdpt.cuh)
+            // merging vertices of path-traced tiles: their importance (cell totals only, no directions) steers the sun
+            // disc's photons to where these tiles merge them, as the bidirectional tiles' camera vertices do
+            // (relMSE weight 1 / tile brightness: photons go where the relative error is high)
+            else if(OFF.guideTrain && causticOwned) guideRecord(p,vertex.wo,guideWeight(s.beta)*relWeight,GUIDE_IMPORTANCE);
             // ---- manifold support of this vertex (deterministic: shared by its light samples and continuations)
             const V ng=vertex.medium?gray(0.f):vertex.bsdf.ng;
             MneePlane plane{0.f,0.f,0.f,0.f};
-            const bool manifold=OFF.manifold && !bsdfOnly && kind(s.media.current)==3 &&
+            // water vertices no photon connection reaches (behind a specular event, or straight after a medium vertex)
+            const bool volOwned=causticOwned && vertex.medium && OFF.mediumHead && kind(s.media.current)==3 && !(OFF.ptcOff&8) &&
+                                ((s.flags&PATH_BENT) || (s.depth>0 && !(s.flags&PATH_SURF)));
+            if(causticOwned) {                  // pure caustic photons: merged at surfaces and in water, connected to
+                if(!vertex.medium && !(OFF.ptcOff&4)) rgb=rgb+cm->merge(p,vertex,s.beta,s.w,s.depth);
+                if(!(OFF.ptcOff&2)) rgb=rgb+cm->connect(tracer,p,vertex,s.beta,s.w,s.media,seed);
+                if(volOwned) rgb=rgb+cm->mergeVolume(p,vertex,s.beta,s.w,s.media);
+            }
+            // (with the caustic estimators the sun through the water belongs to them: no manifold sampling then)
+            const bool manifold=OFF.manifold && !bsdfOnly && !causticOwned && kind(s.media.current)==3 &&
                                 mneePlane(tracer,p,vertex.medium,ng,key,spectralIndex(3u,s.w.l[0]),plane);
             // ---- light sampling (nl samples, one strategy each)
             const int cell=lightCellOf(p);
@@ -775,12 +840,27 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                 next.beta=base.beta*fspec*(1.f/q);
                 next.d=wi; next.o=vertex.medium?p:offsetPoint(p,ng,wi);
                 next.prevPos=p; next.prevPdf=pdf; next.prevCount=splitHere; next.prevCell=cell;
-                next.flags&=~(PATH_BENT|PATH_MNEE|PATH_REFRACT1);
+                next.flags&=~(PATH_BENT|PATH_MNEE|PATH_REFRACT1|PATH_SURF|PATH_MSTRAIGHT|PATH_MCAM|PATH_MVOL);
+                if(!vertex.medium) next.flags|=PATH_SURF;
+                else if(volOwned) next.flags|=PATH_MVOL;     // volume merging owns this vertex's caustic in-scattering
+                else if(!(base.flags&PATH_BENT)) {             // a medium vertex reached without a specular event ...
+                    if(base.depth==1) {                        // ... straight from the camera: MIS with light tracing
+                        // VCM camera quantities: dVCM = N d^2 / pixelPdfW at the vertex, dVC = dVCM / pdf after it
+                        const V rel=p-o; const float d2c=dot3(rel,rel);
+                        const float cf=dot3(read3(params.camera+3),d), plane=params.height/(2.f*params.camera[12]);
+                        const float pixelPdfW=cf>0.f?(plane/cf)*(plane/cf)/cf:0.f;
+                        next.vcDVC=pixelPdfW>0.f?float(OFF.lightPaths)*d2c/(pixelPdfW*pdf):0.f;
+                        next.flags|=PATH_MCAM;
+                    } else if(base.flags&PATH_SURF) next.flags|=PATH_MSTRAIGHT;   // ... straight from a SURFACE vertex
+                    // (from another medium vertex the path tracer keeps it: a weight-1 point-to-point connection between two
+                    // medium points has infinite variance, 1/d^2 as they meet, and no merging partner exists in a volume;
+                    // in a user scene it made the noise rise with time: single samples 3x a pixel's whole sum, all over the water)
+                }
                 // ownership only where mneeSun can produce the path (see mneePlane / mneeOwns)
                 if(manifold) { next.flags|=PATH_MNEE; next.mnee=plane; }
                 if(!continued && train && trailN<8) {
                     const float bw=guideWeight(next.beta);
-                    if(bw>1e-8f) trail[trailN++]={p,wi,bw,pdf,0.f};
+                    if(bw>1e-8f) trail[trailN++]={p,wi,bw,pdf,0.f,(OFF.guideSecondMoment==2?1.f:guideWeight(base.beta))*relWeight};
                 }
                 if(!continued) { s=next; continued=true; }
                 else if(top<OFFLINE_STACK && budget>0) { stack[top++]=next; --budget; }
@@ -790,7 +870,10 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
     }
     if(train) {
         distribute();
-        for(int i=0;i<trailN;++i) if(trail[i].sum>0.f && trail[i].pdf>0.f) guideRecord(trail[i].p,trail[i].d,trail[i].sum/trail[i].pdf,GUIDE_RADIANCE);
+        for(int i=0;i<trailN;++i) if(trail[i].sum>0.f && trail[i].pdf>0.f) {
+            const float wl=trail[i].w*trail[i].sum;
+            guideRecord(trail[i].p,trail[i].d,OFF.guideSecondMoment?wl*wl/trail[i].pdf:wl/trail[i].pdf,GUIDE_RADIANCE);   // second moment (variance-aware)
+        }
     }
     return rgb;
 }
