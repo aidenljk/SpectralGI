@@ -22,7 +22,7 @@ extern "C" __global__ void __raygen__offline() {
     if(x>=params.width || y>=params.height) return;
     const int at=y*params.width+x;
     F4 sum=off.sum[at], sq=off.sumSq[at], alb=off.albedo[at], nor=off.normal[at];
-    V firstPoint=gray(0.f); bool firstValid=false;
+    V firstPoint=gray(0.f); bool firstValid=false; float firstDx=0.f, firstDy=0.f;
     for(int k=0;k<off.samplesPerLaunch;++k) {
         unsigned seed=hash32(unsigned(at)*0x9e3779b9u^hash32(off.seed*0x85ebca6bu+off.pass+unsigned(k)));
         float fx=random01(seed)-.5f, fy=random01(seed)-.5f;
@@ -50,7 +50,7 @@ extern "C" __global__ void __raygen__offline() {
         if(aov.valid) {
             alb.x+=aov.albedo.x; alb.y+=aov.albedo.y; alb.z+=aov.albedo.z;
             nor.x+=aov.normal.x; nor.y+=aov.normal.y; nor.z+=aov.normal.z;
-            if(!firstValid) { firstPoint=aov.position; firstValid=true; }
+            if(!firstValid) { firstPoint=aov.position; firstValid=true; firstDx=fx; firstDy=fy; }
         }
         alb.w+=1.f; nor.w+=1.f;
     }
@@ -68,7 +68,10 @@ extern "C" __global__ void __raygen__offline() {
                 ok=true;
             }
         }
-        off.motion[at]=F4{ok?px:0.f,ok?py:0.f,0.f,ok?1.f:0.f};
+        // Stored relative to the pixel centre: the consumers take flow = (x + .5) - motion, which is then exactly the
+        // motion of that sample's surface point (it lies up to the filter radius, 1.5 px, off the centre: the flow of a
+        // 2x upscaling temporal denoiser was off by up to 3 output pixels).
+        off.motion[at]=F4{ok?px-firstDx:0.f,ok?py-firstDy:0.f,0.f,ok?1.f:0.f};
     }
 }
 

@@ -1,0 +1,11 @@
+# name|time of day|op commands (;)|settle seconds[|record seconds]
+overview-gold|11500|function spectral_atrium:overview|6
+overview-sunset|12350|function spectral_atrium:overview|5
+water-gold|11800|function spectral_atrium:water|5
+underwater-noon|6000|function spectral_atrium:underwater|5
+underwater-morning|3400|function spectral_atrium:underwater|5
+glass-noon|6000|function spectral_atrium:glass|5
+glass-afternoon|9500|function spectral_atrium:glass|5
+overview-night|18000|function spectral_atrium:overview|5
+gallery-noon|6000|function spectral_atrium:gallery|5
+video-gold|11500|function spectral_atrium:overview|6|9.5

@@ -726,6 +726,8 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
             const V ng=vertex.medium?gray(0.f):vertex.bsdf.ng;
             MneePlane plane{0.f,0.f,0.f,0.f};
             // water vertices no photon connection reaches (behind a specular event, or straight after a medium vertex)
+            // (water seen straight by the camera stays with light tracing + MIS: merging there too was tried - all tiles
+            // went path-traced and the estimated relMSE of an under-water view rose .22 -> .31, the speckles stayed)
             const bool volOwned=causticOwned && vertex.medium && OFF.mediumHead && kind(s.media.current)==3 && !(OFF.ptcOff&8) &&
                                 ((s.flags&PATH_BENT) || (s.depth>0 && !(s.flags&PATH_SURF)));
             if(causticOwned) {                  // pure caustic photons: merged at surfaces and in water, connected to

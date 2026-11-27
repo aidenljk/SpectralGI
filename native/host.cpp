@@ -431,6 +431,7 @@ public:
     int offlineIteration() const { return bidirIterations; }
     void resumeOffline(const float* sum,const float* sumSq,const float* albedo,const float* normal,int pass,int iteration);
     std::string adaptiveSummary() const;
+    void setAdaptiveWarm(int warm) { adaptiveWarm=warm; }
     void readOffline(float* sum,float* sumSq,float* albedo,float* normal,float* motion);
     offline::CpuScene exportCpuScene();
     // Cinema: OptiX temporal denoiser on float RGB frames (flow from the motion AOV, previous denoised frame).
@@ -438,6 +439,13 @@ public:
                          const float* previous,float* output,bool first);
     OptixDenoiser cinemaDenoiser{};
     int cinemaW{}, cinemaH{};
+    // Cinema post: OptiX temporal denoiser with 2x upscaling (input w x h -> output 2w x 2h), its previous output kept here.
+    void denoiseUpscale(int w,int h,const float* color,const float* albedo,const float* normal,const float* motion,float* output,bool first);
+    OptixDenoiser upDenoiser{};
+    int upW{}, upH{};
+    Buffer uState, uScratch, uColor, uAlbedo, uNormal, uFlow, uAvg, uOut[2], uGuide[2];
+    size_t uGuidePixel{};
+    unsigned uFrame{};
     Buffer cState, cScratch, cColor, cAlbedo, cNormal, cFlow, cPrevious, cOutput, cGuide[2];
     size_t cGuidePixel{};
     unsigned cFrame{};
@@ -536,11 +544,14 @@ private:
         int fullPaths=0;
         double cBDcam=0;             // ms per bidirectional pixel, camera pass only (EMA)
         int nextMeasure=28, period=8;  // next measuring iteration (relative); image iterations between them (8..64)
+        bool warm=false;               // started from the previous frame's state (cinema, offlineWarmAdaptive 1)
+        float discAlpha=1.f;           // uniform share of the sun-disc mixture (1 = no disc table yet)
         std::vector<unsigned char> mode, k, lastMode, lastK;
         std::string log;
     } adaptive;
     void adaptiveIteration();
     void adaptiveDecide();
+    int adaptiveWarm=0;                // next offline job: 0 cold, 1 continue guides + tile decisions (no measuring), 2 guides only
     void launchOffline3(OfflineProgram program,unsigned w,unsigned h,unsigned d);    void vcmPass(float radius,int lightPaths,bool camera=true);
     OptixModule offlineModule{};
     OptixProgramGroup offlineGroups[OfflinePrograms+2]{};
@@ -705,6 +716,7 @@ Renderer::~Renderer() {
     for (auto& pbo : pbos) cuGraphicsUnregisterResource(pbo.second);
     if (denoiser) optixDenoiserDestroy(denoiser);
     if (cinemaDenoiser) optixDenoiserDestroy(cinemaDenoiser);
+    if (upDenoiser) optixDenoiserDestroy(upDenoiser);
     if (offlinePipeline) optixPipelineDestroy(offlinePipeline);
     for (auto g : offlineGroups) if (g) optixProgramGroupDestroy(g);
     if (offlineModule) optixModuleDestroy(offlineModule);
@@ -1985,8 +1997,32 @@ void Renderer::adaptiveIteration() {
     const size_t f4=size_t(pixels)*sizeof(F4);
     constexpr unsigned Slots=1u<<17;
     AdaptiveState& A=adaptive;
+    // Warm start (cinema frames after the first, NativeBridge.offlineWarmAdaptive): the world-space guides and sun-disc
+    // table, the tile decisions, costs and relMSE weights of the previous frame carry over; per-pixel statistics and the
+    // iteration counters start over and there is no measuring warm-up (it cost ~15% of a 45 s frame). All of it was
+    // fixed from earlier frames' random numbers, so every frame is still an unbiased (consistent) estimate on its own.
+    // Mode 1 keeps the tile decisions as well and measures nothing (consecutive video frames see nearly the same image:
+    // re-deciding from a frame's first few measuring samples flipped hundreds of tiles at random); mode 2 keeps only the
+    // guides and decides again from a full measuring warm-up (the cinema does that every 24 frames to follow the shot).
+    // (Starting mode 2 from the previous tile map with checkerboard measuring instead was tried: inconclusive, the frame
+    // after it 10% worse in MAPE - PT->bidirectional switches on 4 samples are noisy. Restarting costs a 75 s frame of a
+    // 1280x800 clip +4..7% high-frequency energy at the re-deciding frames.)
+    const bool compatible=!A.ready && A.decisions>0 && A.forced<0 && gKeys.get() && A.tilesX==(W+15)/16 && A.tilesY==(H+15)/16;
+    const bool warm=compatible && adaptiveWarm==1, keepGuides=compatible && adaptiveWarm==2;
+    if (warm) {
+        AdaptiveState keep=std::move(A);
+        A=AdaptiveState{};
+        A.ready=true; A.warm=true; A.start=it; A.nextBuild=it+1; A.imageIterations=0;
+        A.tilesX=keep.tilesX; A.tilesY=keep.tilesY; A.mode=std::move(keep.mode); A.k=std::move(keep.k);
+        A.cPT=keep.cPT; A.cBD=keep.cBD; A.caustics=keep.caustics; A.causticPhotons=keep.causticPhotons;
+        A.cCausticPath=keep.cCausticPath; A.msFullPass=keep.msFullPass; A.fullPaths=keep.fullPaths; A.cBDcam=keep.cBDcam;
+        A.decisions=keep.decisions; A.discAlpha=keep.discAlpha; A.period=8; A.nextMeasure=8; A.log=keep.log;
+        CU(cuMemsetD32Async(gCand.get(),0,size_t(2)*pixels*5,gpu.stream));
+        CU(cuMemsetD8Async(bImage.get(),0,f4,gpu.stream));
+    }
     if (!A.ready) {
         const int resumedImage=it>0?int(offline.pass):0;      // a resumed job keeps counting its image iterations
+        const float keptDisc=A.discAlpha;
         A=AdaptiveState{};
         A.ready=true; A.start=it; A.nextBuild=it+1; A.imageIterations=resumedImage;
         // tests: 2 all PT (with caustic merging), 5 all PT without it, 3 / 4 all bidirectional (BPT-style / VCM)
@@ -1994,6 +2030,7 @@ void Renderer::adaptiveIteration() {
         A.tilesX=(W+15)/16; A.tilesY=(H+15)/16;
         const int T=A.tilesX*A.tilesY;
         A.mode.assign(size_t(T),1); A.k.assign(size_t(T),1);
+        if (!keepGuides) {
         gKeys.reserve(gpu,Slots*4); CU(cuMemsetD32Async(gKeys.get(),0,Slots,gpu.stream));
         for (Buffer* b : {&gAccC,&gAccL,&gAccP}) { b->reserve(gpu,size_t(Slots)*GUIDE_STRIDE*4); CU(cuMemsetD32Async(b->get(),0,size_t(Slots)*GUIDE_STRIDE,gpu.stream)); }
         for (Buffer* b : {&gProbC,&gProbL}) { b->reserve(gpu,size_t(Slots)*GUIDE_BINS*4); CU(cuMemsetD32Async(b->get(),0,size_t(Slots)*GUIDE_BINS,gpu.stream)); }
@@ -2001,13 +2038,15 @@ void Renderer::adaptiveIteration() {
         for (Buffer* b : {&gAlphaC,&gAlphaL}) { b->reserve(gpu,Slots*4); CU(cuMemsetD32Async(b->get(),oneBits,Slots,gpu.stream)); }
         gImp.reserve(gpu,Slots*4); CU(cuMemsetD32Async(gImp.get(),0,Slots,gpu.stream));
         gDiscAcc.reserve(gpu,GUIDE_DISC*GUIDE_DISC*4); CU(cuMemsetD32Async(gDiscAcc.get(),0,GUIDE_DISC*GUIDE_DISC,gpu.stream));
+        }
         gDiscProb.reserve(gpu,GUIDE_DISC*GUIDE_DISC*4);
         gCand.reserve(gpu,size_t(2)*pixels*20); CU(cuMemsetD32Async(gCand.get(),0,size_t(2)*pixels*5,gpu.stream));
         gTileMode.reserve(gpu,size_t(T)); gTileK.reserve(gpu,size_t(T)); gTileList.reserve(gpu,size_t(T)*4); gTileStats.reserve(gpu,size_t(T)*48);
         gTileRel.reserve(gpu,size_t(T)*4);
         bImage.reserve(gpu,f4); CU(cuMemsetD8Async(bImage.get(),0,f4,gpu.stream));
-        offline.discAlpha=1.f;
+        A.discAlpha=keepGuides?keptDisc:1.f;
     }
+    offline.discAlpha=A.discAlpha;       // (offlineBegin replaces the whole parameter block)
     const int T=A.tilesX*A.tilesY, local=it-A.start;
     offline.guideKeys=gKeys.as<unsigned>(); offline.guideMask=Slots-1;
     offline.guideAccC=gAccC.as<float>(); offline.guideAccL=gAccL.as<float>(); offline.guideAccP=gAccP.as<float>();
@@ -2031,9 +2070,9 @@ void Renderer::adaptiveIteration() {
     std::vector<unsigned char> mode(static_cast<size_t>(T)), k(static_cast<size_t>(T),1);
     bool measuring=false, decideAfter=false;
     if (A.forced>=0) std::fill(mode.begin(),mode.end(),(unsigned char)A.forced);
-    else if (local<4) { std::fill(mode.begin(),mode.end(),(unsigned char)1); measuring=true; }
-    else if (local<20) { std::fill(mode.begin(),mode.end(),(unsigned char)0); measuring=true; decideAfter=local==19; }
-    else if (local>=A.nextMeasure) {
+    else if (!A.warm && local<4) { std::fill(mode.begin(),mode.end(),(unsigned char)1); measuring=true; }
+    else if (!A.warm && local<20) { std::fill(mode.begin(),mode.end(),(unsigned char)0); measuring=true; decideAfter=local==19; }
+    else if (!A.warm && local>=A.nextMeasure) {
         measuring=true;
         A.nextMeasure=local+1+A.period;
         for (int t=0;t<T;++t) {
@@ -2142,7 +2181,7 @@ void Renderer::adaptiveIteration() {
             }
             for (float& v : cdf) v=float(v/c);
             upload(gDiscProb,cdf.data(),cdf.size()*4);
-            offline.discAlpha=.3f;
+            offline.discAlpha=A.discAlpha=.3f;
         }
     }
     if (decideAfter) adaptiveDecide();
@@ -2197,7 +2236,9 @@ void Renderer::adaptiveDecide() {
     for (int t=0;t<T;++t) {
         const float* v=s.data()+12*size_t(t);
         const double relPT=v[0], relBD=v[1], nPT=v[2], nBD=v[3];
-        if (nPT<2 || nBD<2 || !(relPT>=0) || !(relBD>=0)) continue;
+        // at least 4 measured samples per pixel in BOTH modes: with 1-2 (a warm-started frame's first measuring
+        // iterations) the mean test below fired at random and flipped hundreds of tiles back and forth
+        if (nPT<4 || nBD<4 || !(relPT>=0) || !(relBD>=0)) continue;
         double r=(1.0/std::max(1e-12,relBD*cBD))/(1.0/std::max(1e-12,relPT*A.cPT));
         // Means must agree within their errors; the mode significantly darker (z > 3) is missing rare large
         // contributions, so its variance is not to be trusted: it is out for this decision.
@@ -2225,13 +2266,27 @@ void Renderer::adaptiveDecide() {
     }
     auto median=[](std::vector<double>& v) { if (v.empty()) return 0.0; std::nth_element(v.begin(),v.begin()+v.size()/2,v.end()); return v[v.size()/2]; };
     const double ref=!bdRef.empty()?median(bdRef):median(ptRef);
+    // Samples per pixel and iteration of the path-traced tiles. With a real share of bidirectional tiles: balanced
+    // against them, k = sqrt((R/c) / median(R/c of the bidirectional tiles)), 1..4. With (almost) none, that reference
+    // is a handful of odd tiles and every PT tile sat at the cap (a user scene: mean 3.82 of 4, no allocation at all);
+    // then the Lagrange optimum among the PT tiles themselves: k_t ~ sqrt(R_t) (equal cost per sample), scaled to a
+    // mean of 3 per tile, 1..8 - samples go where the relative error is.
+    int bdCount=0; for (unsigned char m : A.mode) bdCount+=m;
+    const bool amongPT=bdCount*10<T;
+    double sMean=0; int sN=0;
+    if (amongPT) for (int t=0;t<T;++t) if (!A.mode[size_t(t)]) {
+        const float* v=s.data()+12*size_t(t);
+        if (v[2]>=2 && v[0]>=0) { sMean+=std::sqrt(double(v[0])); ++sN; }
+    }
+    sMean=sN?sMean/sN:0.0;
     double kMean=0; int nk=0;
     for (int t=0;t<T;++t) {
         if (A.mode[size_t(t)]) { A.k[size_t(t)]=1; continue; }
         const float* v=s.data()+12*size_t(t);
-        int kk=1;
-        if (ref>0 && v[2]>=2) kk=int(std::lround(std::sqrt((double(v[0])/A.cPT)/ref)));
-        A.k[size_t(t)]=(unsigned char)std::clamp(kk,1,4);
+        int kk=amongPT?3:1;
+        if (amongPT) { if (sMean>0 && v[2]>=2 && v[0]>=0) kk=std::clamp(int(std::lround(3.0*std::sqrt(double(v[0]))/sMean)),1,8); }
+        else if (ref>0 && v[2]>=2) kk=std::clamp(int(std::lround(std::sqrt((double(v[0])/A.cPT)/ref))),1,4);
+        A.k[size_t(t)]=(unsigned char)kk;
         kMean+=A.k[size_t(t)]; ++nk;
     }
     ++A.decisions;
@@ -2258,10 +2313,15 @@ void Renderer::aovPass(bool setup) {
     const unsigned keepPass=offline.pass;
     bScratch.reserve(gpu,2*f4); CU(cuMemsetD8Async(bScratch.get(),0,2*f4,gpu.stream));
     offline.sum=bScratch.as<F4>(); offline.sumSq=reinterpret_cast<F4*>(bScratch.get()+f4);
-    const int spl=offline.samplesPerLaunch; offline.samplesPerLaunch=4; offline.pass=0;
-    for (int ty=0;ty<offlineH;ty+=512) for (int tx=0;tx<offlineW;tx+=512) {
-        offline.tileX=tx; offline.tileY=ty;
-        launchOffline(OPath,unsigned(std::min(512,offlineW-tx)),unsigned(std::min(512,offlineH-ty)));
+    // 32 samples per pixel (4 launches of 8, distinct seeds): the denoisers' albedo / normal guides through wavy water
+    // and glass were visibly noisy at 4 and the denoiser kept that noise as "detail"
+    const int spl=offline.samplesPerLaunch; offline.samplesPerLaunch=8;
+    for (int round=0;round<4;++round) {
+        offline.pass=unsigned(8*round);
+        for (int ty=0;ty<offlineH;ty+=512) for (int tx=0;tx<offlineW;tx+=512) {
+            offline.tileX=tx; offline.tileY=ty;
+            launchOffline(OPath,unsigned(std::min(512,offlineW-tx)),unsigned(std::min(512,offlineH-ty)));
+        }
     }
     offline.samplesPerLaunch=spl; offline.sum=keepSum; offline.sumSq=keepSq; offline.pass=keepPass;
     CU(cuStreamSynchronize(gpu.stream));
@@ -2353,6 +2413,65 @@ void Renderer::denoiseTemporal(int w,int h,const float* color,const float* albed
     CU(cuMemcpyDtoHAsync(output,cOutput.get(),rgb,gpu.stream));
     CU(cuStreamSynchronize(gpu.stream));
     ++cFrame;
+}
+void Renderer::denoiseUpscale(int w,int h,const float* color,const float* albedo,const float* normal,const float* motion,
+                              float* output,bool first) {
+    if (!upDenoiser) {
+        OptixDenoiserOptions options{};
+        options.guideAlbedo=1; options.guideNormal=1;
+        OX(optixDenoiserCreate(optix,OPTIX_DENOISER_MODEL_KIND_TEMPORAL_UPSCALE2X,&options,&upDenoiser));
+    }
+    const size_t rgb=size_t(w)*h*3*sizeof(float), rgbOut=rgb*4;
+    const int guideScale=std::getenv("SPECTRALGI_UPSCALE_GUIDE1") ? 1 : 2;   // internal guide layers at the output size
+    if (w!=upW || h!=upH) {
+        OptixDenoiserSizes sizes{};
+        OX(optixDenoiserComputeMemoryResources(upDenoiser,unsigned(w),unsigned(h),&sizes));
+        uState.reserve(gpu,sizes.stateSizeInBytes);
+        uScratch.reserve(gpu,std::max(sizes.withoutOverlapScratchSizeInBytes,sizes.computeAverageColorSizeInBytes));
+        for (Buffer* b : {&uColor,&uAlbedo,&uNormal}) b->reserve(gpu,rgb);
+        for (Buffer& b : uOut) { b.reserve(gpu,rgbOut); CU(cuMemsetD8Async(b.get(),0,rgbOut,gpu.stream)); }
+        uFlow.reserve(gpu,size_t(w)*h*2*sizeof(float));
+        uAvg.reserve(gpu,4*sizeof(float));
+        uGuidePixel=sizes.internalGuideLayerPixelSizeInBytes;
+        for (Buffer& g : uGuide) {
+            g.reserve(gpu,std::max<size_t>(1,size_t(guideScale*w)*(guideScale*h)*uGuidePixel));
+            CU(cuMemsetD8Async(g.get(),0,g.size(),gpu.stream));
+        }
+        OX(optixDenoiserSetup(upDenoiser,gpu.stream,unsigned(w),unsigned(h),uState.get(),uState.size(),uScratch.get(),uScratch.size()));
+        upW=w; upH=h; first=true;
+    }
+    std::vector<float> flow(size_t(w)*h*2,0.f);
+    for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+        const size_t i=size_t(y)*w+x;
+        if (motion && motion[4*i+3]>0.f) { flow[2*i]=x+.5f-motion[4*i]; flow[2*i+1]=y+.5f-motion[4*i+1]; }
+    }
+    CU(cuMemcpyHtoDAsync(uColor.get(),color,rgb,gpu.stream));
+    CU(cuMemcpyHtoDAsync(uAlbedo.get(),albedo,rgb,gpu.stream));
+    CU(cuMemcpyHtoDAsync(uNormal.get(),normal,rgb,gpu.stream));
+    CU(cuMemcpyHtoDAsync(uFlow.get(),flow.data(),flow.size()*sizeof(float),gpu.stream));
+    auto image=[&](const Buffer& b,int iw,int ih,unsigned pixel,OptixPixelFormat f) {
+        return OptixImage2D{b.get(),unsigned(iw),unsigned(ih),unsigned(iw)*pixel,pixel,f};
+    };
+    const unsigned cur=uFrame&1u, prev=1u-cur;
+    OptixDenoiserLayer layer{};
+    layer.input=image(uColor,w,h,12,OPTIX_PIXEL_FORMAT_FLOAT3);
+    layer.previousOutput=image(uOut[prev],2*w,2*h,12,OPTIX_PIXEL_FORMAT_FLOAT3);
+    layer.output=image(uOut[cur],2*w,2*h,12,OPTIX_PIXEL_FORMAT_FLOAT3);
+    OptixDenoiserGuideLayer guide{};
+    guide.albedo=image(uAlbedo,w,h,12,OPTIX_PIXEL_FORMAT_FLOAT3);
+    guide.normal=image(uNormal,w,h,12,OPTIX_PIXEL_FORMAT_FLOAT3);
+    guide.flow=image(uFlow,w,h,8,OPTIX_PIXEL_FORMAT_FLOAT2);
+    guide.previousOutputInternalGuideLayer=image(uGuide[prev],guideScale*w,guideScale*h,unsigned(uGuidePixel),OPTIX_PIXEL_FORMAT_INTERNAL_GUIDE_LAYER);
+    guide.outputInternalGuideLayer=image(uGuide[cur],guideScale*w,guideScale*h,unsigned(uGuidePixel),OPTIX_PIXEL_FORMAT_INTERNAL_GUIDE_LAYER);
+    // AOV-type models (the upscalers among them) take the average log colour of the input instead of an intensity
+    OX(optixDenoiserComputeAverageColor(upDenoiser,gpu.stream,&layer.input,uAvg.get(),uScratch.get(),uScratch.size()));
+    OptixDenoiserParams settings{};
+    settings.hdrAverageColor=uAvg.get();
+    settings.temporalModeUsePreviousLayers=first?0u:1u;
+    OX(optixDenoiserInvoke(upDenoiser,gpu.stream,&settings,uState.get(),uState.size(),&guide,&layer,1,0,0,uScratch.get(),uScratch.size()));
+    CU(cuMemcpyDtoHAsync(output,uOut[cur].get(),rgbOut,gpu.stream));
+    CU(cuStreamSynchronize(gpu.stream));
+    ++uFrame;
 }
 offline::CpuScene Renderer::exportCpuScene() {
     offline::CpuScene c;
@@ -2554,12 +2673,25 @@ struct Oidn {
         writeBuffer(bc,0,bytes,color);
         if (ba) writeBuffer(ba,0,bytes,albedo);
         if (bn) writeBuffer(bn,0,bytes,normal);
+        // Auxiliary images are prefiltered by their own filters first (OIDN's recommended final-frame setup), then the
+        // beauty filter treats them as clean (cleanAux): noisy guides (water waves, glass, the AOV pass's finite
+        // samples) are otherwise kept as "detail" - fine grain and spectral colour speckles survived in water.
+        auto prefilter=[&](const char* name,void* buffer) {
+            void* f=newFilter(device,"RT");
+            setFilterImage(f,name,buffer,3,size_t(w),size_t(h),0,0,0);
+            setFilterImage(f,"output",buffer,3,size_t(w),size_t(h),0,0,0);
+            commitFilter(f); executeFilter(f); check();
+            releaseFilter(f);
+        };
+        if (ba) prefilter("albedo",ba);
+        if (ba && bn) prefilter("normal",bn);
         void* filter=newFilter(device,"RT");
         setFilterImage(filter,"color",bc,3,size_t(w),size_t(h),0,0,0);
         if (ba) setFilterImage(filter,"albedo",ba,3,size_t(w),size_t(h),0,0,0);
         if (ba && bn) setFilterImage(filter,"normal",bn,3,size_t(w),size_t(h),0,0,0);
         setFilterImage(filter,"output",bo,3,size_t(w),size_t(h),0,0,0);
         setFilterBool(filter,"hdr",true);
+        if (ba) setFilterBool(filter,"cleanAux",true);
         commitFilter(filter); executeFilter(filter);
         check();
         readBuffer(bo,0,bytes,output);
@@ -2827,8 +2959,10 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineBegin(JNIEnv* env
         r.prepareOffline(w,h,o,c,p,reset!=JNI_FALSE);
     });
 }
-JNIEXPORT jstring JNICALL Java_dev_spectralgi_NativeBridge_offlineAdaptive(JNIEnv* env,jclass) {
-    std::string s;
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineWarmAdaptive(JNIEnv* env,jclass,jint warm) {
+    withOffline(env,[&](Renderer& r) { r.setAdaptiveWarm(int(warm)); });
+}
+JNIEXPORT jstring JNICALL Java_dev_spectralgi_NativeBridge_offlineAdaptive(JNIEnv* env,jclass) {    std::string s;
     withOffline(env,[&](Renderer& r) { s=r.adaptiveSummary(); });
     return env->NewStringUTF(s.c_str());
 }
@@ -2861,6 +2995,14 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_denoiseTemporal(JNIEnv* 
         auto ptr=[&](jobject b) { return b ? static_cast<float*>(env->GetDirectBufferAddress(b)) : nullptr; };
         require(ptr(color) && ptr(albedo) && ptr(normal) && ptr(output),"temporal denoiser needs colour, albedo, normal, output");
         r.denoiseTemporal(w,h,ptr(color),ptr(albedo),ptr(normal),ptr(motion),ptr(previous),ptr(output),first!=JNI_FALSE);
+    });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_denoiseUpscale(JNIEnv* env,jclass,jint w,jint h,jobject color,jobject albedo,
+        jobject normal,jobject motion,jobject output,jboolean first) {
+    withOffline(env,[&](Renderer& r) {
+        auto ptr=[&](jobject b) { return b ? static_cast<float*>(env->GetDirectBufferAddress(b)) : nullptr; };
+        if (!ptr(color) || !ptr(albedo) || !ptr(normal) || !ptr(output)) throw std::runtime_error("upscaling denoiser needs direct colour, albedo, normal, output buffers");
+        r.denoiseUpscale(w,h,ptr(color),ptr(albedo),ptr(normal),ptr(motion),ptr(output),first!=JNI_FALSE);
     });
 }
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineCpuStart(JNIEnv* env,jclass,jint threads) {

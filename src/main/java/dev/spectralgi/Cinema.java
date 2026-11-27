@@ -215,6 +215,20 @@ final class Cinema {
         block[12] = (float)Math.tan(Math.toRadians(pose[5]) * .5);
     }
 
+    /** Raw frame data for a post-process denoiser (-Dspectralgi.cinemaAov=true): little-endian int w, h, float exposure,
+     *  then beauty (3wh), albedo (3wh), camera-space normal (3wh), motion (4wh) floats in the renderer row order (bottom row first). */
+    static void writeAov(Path file, int w, int h, RenderQueue.Accumulation acc, float[] viewNormal, float exposure) throws IOException {
+        int n = w * h;
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(12 + 4 * 13 * n).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        b.putInt(w).putInt(h).putFloat(exposure);
+        for (float[] plane : new float[][]{acc.beauty(), acc.albedo(), viewNormal}) for (int i = 0; i < 3 * n; ++i) b.putFloat(plane[i]);
+        float[] m = acc.motion();
+        for (int i = 0; i < 4 * n; ++i) b.putFloat(m != null && i < m.length ? m[i] : 0f);
+        Files.write(file, b.array());
+    }
+
+    static final boolean RESUME = Boolean.getBoolean("spectralgi.cinemaResume");
+
     // ---- offline rendering of a recording (queue worker thread)
     static void render(RenderQueue.Job job, BooleanSupplier stop) throws IOException {
         Path dir = job.scene;                          // a recording directory
@@ -232,7 +246,7 @@ final class Cinema {
         double previousOx = 0, previousOz = 0;
         float[] previousDenoised = null;
         RenderQueue.Accumulation last = null;
-        int applied = 0;
+        int applied = 0, rendered = 0;
         Path out = job.output();
         Files.createDirectories(out);
         for (int f = 0; f < count && !stop.getAsBoolean(); ++f) {
@@ -270,14 +284,28 @@ final class Cinema {
             // previous camera in this frame's origin (motion vectors / temporal denoiser across an origin move)
             float[] prev = previous == null ? null : previous.clone();
             if (prev != null) { prev[0] += (float)(previousOx - ox); prev[2] += (float)(previousOz - oz); }
+            // -Dspectralgi.cinemaResume=true: frames whose last output file exists are kept (a stopped / crashed run continues)
+            if (RESUME) {
+                String done = String.format("frame-%05d", f) + (s.png ? ".png" : Boolean.getBoolean("spectralgi.cinemaAov") ? ".aov" : ".exr");
+                if (Files.exists(out.resolve(done))) {
+                    previous = camera; previousOx = ox; previousOz = oz;
+                    job.progress = (f + 1) / (double)count;
+                    continue;
+                }
+            }
+            // Adaptive across frames: guides and tile decisions carry over; every 24th frame decides again (keeping guides)
+            NativeBridge.offlineWarmAdaptive(!s.adaptive || rendered++ == 0 ? 0 : f % 24 == 0 ? 2 : 1);
             NativeBridge.offlineBegin(w, h, s.toNative(medium), camera, prev, true);
             RenderQueue.Accumulation acc = RenderQueue.progressive(job, w, h, s);
             last = acc;
             String name = String.format("frame-%05d", f);
             ExrWriter.write(out.resolve(name + ".exr"), w, h, acc.beauty());
+            float[] viewNormal = NativeDenoise.cameraSpace(acc.normal(), camera);
+            if (Boolean.getBoolean("spectralgi.cinemaAov")) writeAov(out.resolve(name + ".aov"), w, h, acc, viewNormal,
+                    cameraFrame != null ? cameraFrame.exposure() : base.exposure);
             float[] shown = acc.beauty();
             if (s.denoiser == OfflineSettings.Denoiser.OPTIX_TEMPORAL) {
-                shown = NativeDenoise.temporal(w, h, acc.beauty(), acc.albedo(), acc.normal(), acc.motion(), previousDenoised, f == 0);
+                shown = NativeDenoise.temporal(w, h, acc.beauty(), acc.albedo(), viewNormal, acc.motion(), previousDenoised, f == 0);
                 previousDenoised = shown;
             } else if (s.denoiser == OfflineSettings.Denoiser.OIDN) {
                 shown = RenderQueue.denoise(w, h, acc.beauty(), acc.albedo(), acc.normal());
@@ -286,6 +314,7 @@ final class Cinema {
             previous = camera; previousOx = ox; previousOz = oz;
             job.progress = (f + 1) / (double)count;
         }
+        NativeBridge.offlineWarmAdaptive(0);
         // effective parameters (of the last frame) plus the sequence; raw frames are the reference, PNGs are denoised
         String manifest = last != null ? RenderQueue.manifest(base, last, w, h, s).replaceAll("(?m)^raw=.*\\R", "")
                                        : "estimator=" + s.estimator() + "\n";

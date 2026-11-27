@@ -277,6 +277,7 @@ public final class RenderQueue {
         scene.camera[13] = (float)w / h;
         job.exposure = scene.exposure;
         scene.upload();
+        NativeBridge.offlineWarmAdaptive(0);                // a photo always starts cold (a cinema job may have stopped mid-way)
         NativeBridge.offlineBegin(w, h, s.toNative(scene.cameraMedium), scene.camera, null, true);
         // a paused job continues from its checkpoint (same settings and size only)
         Checkpoint cp = resumable(s) ? Checkpoint.read(job, s, w, h) : null;

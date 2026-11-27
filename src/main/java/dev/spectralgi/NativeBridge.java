@@ -181,6 +181,12 @@ public final class NativeBridge {
     public static native void offlineCpuRead(ByteBuffer sum, ByteBuffer sumSq, ByteBuffer albedo, ByteBuffer normal);
     /** Intel Open Image Denoise (RT filter, HDR); float RGB buffers, albedo/normal optional (null). */
     public static native void denoiseOidn(int width, int height, ByteBuffer color, ByteBuffer albedo, ByteBuffer normal, ByteBuffer output);
+    /** Cinema: the next offlineBegin of the Adaptive integrator starts 0 cold, 1 with the previous frame's guides and tile
+     *  decisions (no measuring), 2 with its guides only (decides again). */
+    public static native void offlineWarmAdaptive(int warm);
+    /** OptiX temporal denoiser with 2x upscaling: float RGB w x h (renderer row order) -> 2w x 2h; keeps its own previous output. */
+    public static native void denoiseUpscale(int width, int height, ByteBuffer color, ByteBuffer albedo, ByteBuffer normal, ByteBuffer motion,
+                                             ByteBuffer output, boolean first);
     /** OptiX TEMPORAL_AOV denoiser for cinema frames: float3 colour/albedo/normal, float4 motion (previous pixel x, y,
      *  -, valid), previous denoised frame (null on the first frame), float3 output. */
     public static native void denoiseTemporal(int width, int height, ByteBuffer color, ByteBuffer albedo, ByteBuffer normal,

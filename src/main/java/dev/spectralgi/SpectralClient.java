@@ -243,6 +243,8 @@ public final class SpectralClient {
     private static boolean photoDown, recordDown;
 
     /** Title screen button: the render queue (the screen classes are package private). */
+    /** Tracing on / off (F8 does the same; the promo capture uses it for the vanilla "RTX OFF" frames). */
+    static void setEnabled(boolean on) { enabled = on; }
     public static void openRenderQueue(Screen parent) { MinecraftClient.getInstance().setScreen(new RenderQueueScreen(parent)); }
 
     /** Whether the world is currently being path traced (last frame was presented). */
@@ -354,6 +356,9 @@ public final class SpectralClient {
     }
 
     public static void frameEnd() {
+        // promo capture at the END of the frame: mid-frame (in render) the framebuffer had only the opaque terrain -
+        // no water, no glass, no traced composite
+        if (PromoQa.ENABLED) PromoQa.frame(MinecraftClient.getInstance());
         if (qa != null) qa.frame(presented, failed, lastGpu, width, height, flags, bounces, photons, presenter.mode());
     }
 
