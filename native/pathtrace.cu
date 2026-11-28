@@ -201,7 +201,83 @@ SG V shadowRay(V o,V dir,float limit,float extra,Media medium,V bend,bool& cross
 // path if a slab turns out to lie in between: lamp, the density per unit area with which the point
 // was drawn (0 for the sun and the sky), base, the estimate without its BSDF and MIS factors, and
 // in `bend` the lamp's unit normal at the point.
-struct Shadow { V origin,dir,clear,glassy,clearD,glassyD,bend; float limit,extra,lamp; V base; };
+// owned: a ReSTIR lamp sample (the strategy owns that light at the primary vertex: no MIS with BSDF sampling)
+struct Shadow { V origin,dir,clear,glassy,clearD,glassyD,bend; float limit,extra,lamp; V base; bool owned; };
+
+// ---------------------------------------------------------------- ReSTIR DI (Bitterli et al. 2020), real time
+// Lamps at the camera-visible (primary) surface: every pixel draws restirCandidates (4) candidates as light sampling
+// does (its light-grid cell's slots), keeps one by RIS, reuses the reservoir of the same surface in the previous frame
+// (temporal, M capped at restirCap (20) x candidates, unbiased 1/Z normalisation), then shades the survivor with one
+// shadow ray (walk). The target is the unshadowed contribution in area measure and is zero for lamps outside the
+// pixel's cell slots, so the strategy covers exactly the lamps light sampling covers there; it owns their light at the
+// primary vertex (BSDF-sampled hits of those lamps from it get weight 0, all others keep their weights). The reference
+// mode (flag 32) never uses it. Spatial reuse (__raygen__restir) and visibility reuse exist as test modes
+// (Params.restirMode): measured, spatial reuse raised the per-frame error and visibility reuse darkened the image.
+SG bool lampInCell(int cell,int light) {
+    if(cell<0 || light<0) return false;
+    const LightSlot* slots=params.lightCells+cell*LIGHT_SLOTS;
+    for(int k=0;k<LIGHT_SLOTS && slots[k].index!=0xffffffffu;++k) if(int(slots[k].index)==light) return true;
+    return false;
+}
+struct LampPoint { V point, normal, L, wi; float d2, cosL; };
+SG bool lampPoint(const ReservoirDI& r,V p,LampPoint& s) {
+    if(r.light<0 || r.light>=params.emitterCount) return false;
+    const Emitter& e=params.emitters[r.light];
+    float tu,tv;
+    emitterPoint(e,r.r0,r.r1,r.r2,s.point,tu,tv,s.normal);
+    const V delta=s.point-p;
+    s.d2=dot3(delta,delta);
+    if(s.d2<1e-6f || e.corner.w<=0.f) return false;
+    s.wi=delta*(1.f/sqrtf(s.d2));
+    s.cosL=-dot3(s.normal,s.wi);
+    if(s.cosL<=0.f) return false;
+    s.L=emitterRadiance(e,tu,tv);
+    return maximum(s.L)>0.f;
+}
+SG float restirTarget(const Scatter& v,int cell,const ReservoirDI& r,V p) {
+    if(!lampInCell(cell,r.light)) return 0.f;
+    LampPoint s;
+    if(!lampPoint(r,p,s)) return 0.f;
+    const BsdfEval e=evalScatter(v,s.wi);
+    return fmaxf(luminance(e.value*s.L),0.f)*s.cosL/s.d2;
+}
+struct ResBuild { ReservoirDI r; float wsum; };
+SG ResBuild resStart() { ResBuild b; b.r={-1,0.f,0.f,0.f,0.f,0.f,0.f,0.f}; b.wsum=0.f; return b; }
+SG void resAdd(ResBuild& b,const ReservoirDI& c,float target,float w,float M,unsigned& seed) {
+    b.r.M+=M;
+    if(!(w>0.f) || !isfinite(w)) return;
+    b.wsum+=w;
+    if(random01(seed)*b.wsum<w) { b.r.light=c.light; b.r.r0=c.r0; b.r.r1=c.r1; b.r.r2=c.r2; b.r.target=target; }
+}
+// Unbiased normalisation (1/Z, Bitterli et al. 2020 Alg. 6): W = wsum / (Z target(y)) with Z the candidate count M of
+// the combined reservoirs whose domain contains y. Dividing by the total M instead darkened the image by ~1.3% where
+// neighbours or the previous frame sit in another light-grid cell (lamps outside their slots: they could never have
+// produced y, yet their candidates counted).
+SG ReservoirDI resEnd(const ResBuild& b,float Z) {
+    ReservoirDI r=b.r;
+    r.W=r.light>=0 && r.target>0.f && Z>0.f?b.wsum/(Z*r.target):0.f;
+    if(!(r.W>0.f) || !isfinite(r.W)) { r.light=-1; r.W=0.f; }
+    return r;
+}
+// Whether a pixel whose primary surface is (q, n) in light-grid cell `cell` can produce lamp sample y (its target is
+// non-zero there, up to the BSDF itself): the lamp is in the cell's slots, faces q, and lies above the surface.
+SG bool restirDomain(V q,V n,int cell,const ReservoirDI& r,const LampPoint& y) {
+    if(!lampInCell(cell,r.light)) return false;
+    const V d=y.point-q;
+    return dot3(y.normal,d)<0.f && dot3(n,d)>0.f;
+}
+// Two primary surfaces are close enough to share lamp samples: normals within ~25 degrees, the other point within 2%
+// of the distance off this surface's plane and the distances within 10%.
+SG bool restirSimilar(V p,V n,float dist,F4 g,F4 gn) {
+    if(!(g.w>0.f)) return false;
+    if(dot3(n,vec(gn.x,gn.y,gn.z))<.9f) return false;
+    if(fabsf(g.w-dist)>.1f*dist) return false;
+    return fabsf(dot3(n,vec(g.x,g.y,g.z)-p))<.02f*dist+.01f;
+}
+SG void restirInvalid(int at) {
+    params.restirGeom[at]=F4{0.f,0.f,0.f,-1.f};
+    params.restirTemporal[at]=ReservoirDI{-1,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+}
 
 
 // What the first, camera-visible surface contributes through its diffuse lobe (albedo
@@ -237,6 +313,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
     // path changed direction at an interface, or is inside a volume it refracted into, so
     // no light-sampling strategy can produce it and light reached now takes MIS weight 1.
     bool envSampled=false, keyVisible=true, bent=false, entered=false, direct=true, nee=false;
+    bool restirPrev=false;       // the last vertex was the primary surface with ReSTIR DI (it owns its cell's lamps)
     // Lamps behind glass: light sampling connects a lamp point through ONE parallel slab along the
     // refracted path (see the lamp job below), so a BSDF path that crossed exactly that is the same
     // light path and shares it by MIS. slabPane, since the last vertex: 0 nothing crossed (or still
@@ -369,7 +446,9 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
             }
             if(kind(s.material)==5 && front) {
                 float w=1.f;
-                if(scatterCount && !(bent||entered) && slabPane>=0.f) {
+                if(scatterCount && !(bent||entered) && slabPane>=0.f && restirPrev && emitterAreaPdf(prevCell,s)>0.f) {
+                    w=0.f;          // a lamp ReSTIR owns at the primary vertex (restirHere)
+                } else if(scatterCount && !(bent||entered) && slabPane>=0.f) {
                     // The density with which light sampling at the last vertex produces this very path:
                     // the lamp's area density over the solid angle a unit of its area spans there,
                     // 1 / distance^2 along a straight line, slabSpread along the refracted path through
@@ -448,7 +527,25 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                 offer({inMedium?origin:offsetPoint(origin,ng,wi),wi,full,glassy,fullD,glassyD,k.bend,FAR_RAY,0.f});
             }
         }
-        if(!(params.flags&(SUN_ONLY|NO_NEE))) {
+        // ReSTIR DI owns the lamps at the camera-visible surface (reservoir from the camera and spatial passes)
+        const bool restirHere=(params.flags&RESTIR) && !strict && demod && !scatterCount && direct && !inMedium && params.restirFinal;
+        if(restirHere && !(params.flags&(SUN_ONLY|NO_NEE))) {
+            const ReservoirDI r=params.restirFinal[pixel];
+            LampPoint lp;
+            if(r.light>=0 && r.W>0.f && lampInCell(lightCellOf(p),r.light) && lampPoint(r,p,lp)) {
+                const BsdfEval e=evalScatter(vertex,lp.wi);
+                if(maximum(e.value)>0.f) {
+                    const float inv=r.W*lp.cosL/lp.d2;          // contribution weight in solid angle (1 / effective pdf)
+                    const V c=throughput*e.value*lp.L*inv, d=split?throughput*e.diffuse*lp.L*inv:c*share;
+                    const V start=offsetPoint(origin,ng,lp.wi);
+                    const V segment=offsetPoint(lp.point,lp.normal,-lp.wi)-start;
+                    const float length=sqrtf(dot3(segment,segment)), distance=sqrtf(lp.d2);
+                    if(length>1e-5f)
+                        offer({start,segment*(1.f/length),c,c,d,d,lp.normal,length,fmaxf(0.f,distance-length),
+                               1.f/r.W,throughput*lp.L*inv,true});
+                }
+            }
+        } else if(!(params.flags&(SUN_ONLY|NO_NEE))) {
             // Resampled importance sampling over four light candidates: one is chosen in proportion
             // to its unshadowed contribution (BSDF x radiance x geometry) and gets the single shadow
             // ray. Unbiased: W = mean(candidate weights) / target(chosen). The MIS weight against BSDF
@@ -506,6 +603,8 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                 V slabNormal; float pane; unsigned glass;
                 V T=shadowRay(job.origin,job.dir,job.limit,job.extra,media,
                               job.lamp>0.f?gray(0.f):job.bend,crossed,seed,slabNormal,pane,glass)*(jobScale/keep);
+                // ReSTIR visibility reuse: a lamp sample found blocked is not handed to the next frame
+                if(job.owned && (params.restirMode&2) && maximum(T)<=0.f) { ReservoirDI& r=params.restirFinal[pixel]; r.light=-1; r.W=0.f; }
                 V c=crossed?job.glassy:job.clear, d=crossed?job.glassyD:job.clearD;
                 if(pane>0.f) {
                     // The lamp point lies behind a parallel slab. Light reaches this vertex from it along the
@@ -527,7 +626,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                     // Density of `way` (solid angle), and of the line the sample was drawn along.
                     float light=job.lamp/fmaxf(slabSpread(tangent,height-pane,pane,n)*fmaxf(0.f,-dot3(lampNormal,way)),1e-20f);
                     float drawn=job.lamp*far*far/fmaxf(-dot3(lampNormal,line),1e-6f);
-                    float w=light<1e19f?(soleNee?1.f:powerHeuristic(light,e.pdf))*drawn/light:0.f;
+                    float w=light<1e19f?(soleNee || job.owned?1.f:powerHeuristic(light,e.pdf))*drawn/light:0.f;
                     c=job.base*e.value*through*w;
                     d=split?job.base*e.diffuse*through*w:c*share;
                 }
@@ -605,6 +704,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
             if(random01(seed)>survive) break;
             throughput=throughput/survive;
         }
+        restirPrev=restirHere;
         prevPos=p; prevDir=wi; prevCell=params.flags&NO_NEE?-1:lightCellOf(p);
         envSampled=nee; keyVisible=true; bent=false; entered=false; chain=0; direct=false; slabPane=0.f;
         dir=wi;
@@ -659,6 +759,128 @@ SG void writeDlssGuides(uint3 id,int at,float jx,float jy,V world,bool direction
     surf2Dwrite(make_float2(ok?px-(id.x+jx):0.f,ok?(id.y+jy)-py:0.f),params.dlssSurface[5],x*8,y);
 }
 // Camera path starts after the primary hit. All of them run through one walk() site.
+// ReSTIR DI, camera pass: initial candidates at the primary surface and the temporal reuse; leaves the surface for the
+// spatial pass and the next frame.
+SG void restirCamera(int at,const Hit& h,const Surface& first,V dir,unsigned seed) {
+    const Bsdf m=makeBsdf(first,-dir);
+    Scatter v; v.bsdf=m; v.wo=-dir; v.medium=false; v.g=0.f;
+    const V p=first.point;
+    const int cell=lightCellOf(p);
+    ResBuild b=resStart();
+    if(cell>=0) {
+        const LightSlot* slots=params.lightCells+cell*LIGHT_SLOTS;
+        for(int i=0;i<params.restirCandidates;++i) {
+            const float u=random01(seed);
+            int k=0;
+            while(k<LIGHT_SLOTS-1 && slots[k].cdf<=u) ++k;
+            ReservoirDI c{int(slots[k].index==0xffffffffu?-1:int(slots[k].index)),random01(seed),random01(seed),random01(seed),0.f,0.f,0.f,0.f};
+            float target=0.f, w=0.f;
+            if(c.light>=0) {
+                LampPoint s;
+                if(lampPoint(c,p,s)) {
+                    const BsdfEval e=evalScatter(v,s.wi);
+                    target=fmaxf(luminance(e.value*s.L),0.f)*s.cosL/s.d2;
+                    const float pA=slotProbability(slots,k)/params.emitters[c.light].corner.w;   // area density
+                    w=pA>0.f?target/pA:0.f;
+                }
+            }
+            resAdd(b,c,target,w,1.f,seed);
+        }
+    } else b.r.M=float(params.restirCandidates);
+    // Visibility reuse (Bitterli et al. 2020): the kept candidate is tested with one ray; behind an opaque occluder it is
+    // dropped (W = 0, its candidate count stays), so the reused reservoirs carry lamps that are actually visible.
+    // Transmissive occluders (glass, water, films) keep it: the walk's shadow ray resolves those connections.
+    if(b.r.light>=0 && (params.restirMode&1)) {
+        LampPoint s;
+        if(lampPoint(b.r,p,s)) {
+            const V start=offsetPoint(p,first.ng,s.wi);
+            const V seg=offsetPoint(s.point,s.normal,-s.wi)-start;
+            const float len=sqrtf(dot3(seg,seg));
+            if(len>1e-5f) {
+                const Hit o=trace(start,seg*(1.f/len),len);
+                if(o.t>=0.f && !transmissive(materialOf(o))) { b.r.light=-1; b.wsum=0.f; }
+            }
+        }
+    }
+    const float Minit=b.r.M;
+    // temporal: the same surface in the previous frame (motion by reprojection of the point)
+    float px,py, Mprev=0.f; F4 pg{0.f,0.f,0.f,-1.f}, pn{0.f,0.f,0.f,0.f};
+    if((params.restirMode&8) && params.restirPrev && params.restirPrevValid && params.historyValid && previousPixel(p,false,px,py)) {
+        const int ix=int(floorf(px)), iy=int(floorf(py));
+        if(ix>=0 && iy>=0 && ix<params.prevWidth && iy<params.prevHeight) {
+            const int j=iy*params.prevWidth+ix;
+            pg=params.restirPrevGeom[j]; pn=params.restirPrevNormal[j];
+            if(restirSimilar(p,m.ns,h.t,pg,pn)) {
+                ReservoirDI r=params.restirPrev[j];
+                Mprev=fminf(r.M,params.restirCap*float(params.restirCandidates));
+                const float t=restirTarget(v,cell,r,p);
+                resAdd(b,r,t,t*r.W*Mprev,Mprev,seed);
+            }
+        }
+    }
+    float Z=Minit;
+    if(!(params.restirMode&4)) Z=b.r.M;
+    else if(Mprev>0.f && b.r.light>=0) {
+        LampPoint y;
+        if(lampPoint(b.r,p,y) && restirDomain(vec(pg.x,pg.y,pg.z),vec(pn.x,pn.y,pn.z),lightCellOf(vec(pg.x,pg.y,pg.z)),b.r,y)) Z+=Mprev;
+    }
+    params.restirTemporal[at]=resEnd(b,Z);
+    params.restirGeom[at]=four(p,h.t);
+    params.restirNormal[at]=four(m.ns,0.f);
+    unsigned* hw=params.restirHit+4*size_t(at);
+    hw[0]=__float_as_uint(h.t); hw[1]=h.primitive; hw[2]=h.instance; hw[3]=h.uv;
+}
+// ReSTIR DI, spatial pass (test mode 16, between the camera and walk passes): this pixel's reservoir and those of
+// restirNeighbours random neighbours within restirRadius pixels whose primary surfaces are similar, re-targeted at
+// this pixel's BSDF.
+extern "C" __global__ void __raygen__restir() {
+    const uint3 id=optixGetLaunchIndex();
+    const int at=int(id.y)*params.width+int(id.x);
+    const F4 g=params.restirGeom[at];
+    if(!(g.w>0.f)) { params.restirFinal[at]=ReservoirDI{-1,0.f,0.f,0.f,0.f,0.f,0.f,0.f}; return; }
+    const unsigned* hw=params.restirHit+4*size_t(at);
+    const Hit h={__uint_as_float(hw[0]),hw[1],hw[2],hw[3]};
+    const PixelInfo info=params.pixelInfo[at];
+    const V eye=cameraOrigin(), dir=rayDirection(params.camera,id.x+info.jx,id.y+info.jy);
+    const Surface s=unpack(h,eye,dir);
+    Scatter v; v.bsdf=makeBsdf(s,-dir); v.wo=-dir; v.medium=false; v.g=0.f;
+    const V p=s.point, n=v.bsdf.ns;
+    const int cell=lightCellOf(p);
+    unsigned seed=hash32(unsigned(at)*0x9e3779b9u^hash32(unsigned(params.frame)*0x7feb352du+0x3c6ef372u));
+    ResBuild b=resStart();
+    float Ms[9]; int idx[9]; int used=0;
+    {
+        const ReservoirDI r=params.restirTemporal[at];
+        const float t=restirTarget(v,cell,r,p);
+        resAdd(b,r,t,t*r.W*r.M,r.M,seed);
+        Ms[used]=r.M; idx[used++]=at;
+    }
+    for(int i=0;i<((params.restirMode&16)?min(params.restirNeighbours,8):0);++i) {
+        const float rad=params.restirRadius*sqrtf(random01(seed)), phi=2.f*PI*random01(seed);
+        const int x=int(id.x)+int(rad*cosf(phi)), y=int(id.y)+int(rad*sinf(phi));
+        if(x<0 || y<0 || x>=params.width || y>=params.height || (x==int(id.x) && y==int(id.y))) continue;
+        const int j=y*params.width+x;
+        if(!restirSimilar(p,n,g.w,params.restirGeom[j],params.restirNormal[j])) continue;
+        const ReservoirDI r=params.restirTemporal[j];
+        const float t=restirTarget(v,cell,r,p);
+        resAdd(b,r,t,t*r.W*r.M,r.M,seed);
+        Ms[used]=r.M; idx[used++]=j;
+    }
+    // Z: candidate counts of the combined reservoirs whose pixels could have produced the kept sample
+    float Z=0.f;
+    if(b.r.light>=0) {
+        LampPoint y;
+        if(lampPoint(b.r,p,y)) {
+            Z=Ms[0];                                   // this pixel: its target is non-zero (the sample was kept)
+            for(int k=1;k<used;++k) {
+                const F4 q=params.restirGeom[idx[k]], qn=params.restirNormal[idx[k]];
+                const V qp=vec(q.x,q.y,q.z);
+                if(restirDomain(qp,vec(qn.x,qn.y,qn.z),lightCellOf(qp),b.r,y)) Z+=Ms[k];
+            }
+        }
+    }
+    params.restirFinal[at]=resEnd(b,(params.restirMode&4)?Z:b.r.M);
+}
 struct Start { V origin,dir,weight; Media media; int band; bool guide,skyNee,traced,demod,noSun,scatterOnly,light,reflect; };
 extern "C" __global__ void __raygen__camera() {
     uint3 id=optixGetLaunchIndex();
@@ -689,11 +911,17 @@ extern "C" __global__ void __raygen__camera() {
         if(params.compositeDepth) params.compositeDepth[at]=1e4f;
         if(params.albedo) params.albedo[at]=four(gray(1.f),params.hdri?1.f:0.f);
         writeDlssGuides(id,at,jx,jy,dir,true,gray(0.f),gray(0.f),-dir,1.f,1e4f);
+        if((params.flags&RESTIR) && params.restirGeom) restirInvalid(at);
         return;
     }
     bool hitSomething=h.t>=0.f;
     Surface first;
     if(hitSomething) first=unpack(h,eye,dir);
+    if((params.flags&RESTIR) && !reference && params.restirGeom) {
+        // ReSTIR DI at an opaque primary surface (the walk uses it only if the camera ray reaches it unscattered)
+        if(hitSomething && !transmissive(first.material)) restirCamera(at,h,first,dir,hash32(seed^0x6a09e667u));
+        else restirInvalid(at);
+    }
     V guideAlbedo=hitSomething?first.albedo:gray(1.f);
     int maxScatter=reference?(1<<20):max(1,min(12,params.bounces));
     Start starts[6];

@@ -28,6 +28,8 @@ final class Benchmark {
     private final boolean flight = Boolean.getBoolean("spectralgi.qaFlight");
     // Continuous yaw (degrees/second) during the measured frames: captures motion behaviour.
     private final float pan = Settings.number("qaPan", 0, -360, 360);
+    // QA: the last N measured frames are also saved as burst-NNN.png (frame-to-frame stability of a still view)
+    private final int burst = Settings.integer("qaBurst", 0, 0, 240);
     private boolean flying;
     private double initialZ;
     private int peakQuads;
@@ -78,10 +80,21 @@ final class Benchmark {
             initialZ = client.player.getZ();
         }
         if (flight && samples % 20 == 0) peakQuads=Math.max(peakQuads,Scene.quads());
-        if (pan != 0) client.player.setYaw(client.player.getYaw() + (float)(pan * (now - previous) * 1e-9));
+        // (while bursting, a fixed 1/60 s step: screenshot stalls would otherwise make the per-frame turn irregular)
+        // changeLookDirection turns like the mouse does (yaw and the interpolation's previous yaw together; 0.15 deg per unit)
+        if (pan != 0) client.player.changeLookDirection(pan * (burst > 0 ? 1.0 / 60 : (now - previous) * 1e-9) / .15, 0);
         wall[samples] = (now - previous) * 1e-6;
         minWidth=Math.min(width,minWidth); maxWidth=Math.max(width,maxWidth);
         gpu[samples] = gpuMs;
+        if (burst > 0 && samples >= length - burst) {
+            try {
+                Path target = suite ? directory.resolve(SHOTS[shotIndex].label()) : directory;
+                Files.createDirectories(target);
+                try (NativeImage image = ScreenshotRecorder.takeScreenshot(client.getFramebuffer())) {
+                    image.writeTo(target.resolve(String.format(Locale.ROOT, "burst-%03d.png", samples - (length - burst))));
+                }
+            } catch (IOException e) { SpectralClient.LOG.error("QA burst capture failed", e); }
+        }
         if (++samples < length) return;
         complete = true;
         Path target=suite?directory.resolve(SHOTS[shotIndex].label()):directory;

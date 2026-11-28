@@ -1,0 +1,9 @@
+# batch 2: equiangular (cellar) and the chosen light-path count (640x360, 60 s); exp3.jar
+cellar-eq0|..\promo2\cellar.job|..\promo2\capture7\cellar.sgscene|60|640|360|SPECTRALGI_EQUI=0;SPECTRALGI_LIGHT_FIXED=1
+cellar-eq1|..\promo2\cellar.job|..\promo2\capture7\cellar.sgscene|60|640|360|SPECTRALGI_LIGHT_FIXED=1
+cellar-v4|..\promo2\cellar.job|..\promo2\capture7\cellar.sgscene|60|640|360|
+coast-fixed|..\promo2\photo.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_LIGHT_FIXED=1;SPECTRALGI_EQUI=0
+coast-v4|..\promo2\photo.job|..\promo\capture2\coast-113400.sgscene|60|640|360|
+lake-v4|..\promo2\photo.job|..\promo2\capture4\lake2.sgscene|60|640|360|
+cherry-eq0|..\promo2\photo.job|..\promo2\capture3\cherry.sgscene|60|640|360|SPECTRALGI_EQUI=0;SPECTRALGI_LIGHT_FIXED=1
+cherry-v4|..\promo2\photo.job|..\promo2\capture3\cherry.sgscene|60|640|360|

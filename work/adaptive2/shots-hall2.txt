@@ -1,0 +1,3 @@
+# settled ReSTIR comparison in the existing hall (built by shots-hall.txt)
+go-h|18000|tp @s 2112 175 1312 0 20|20
+hall-c|18000|tp @s 2112.5 160.0 1302.5 0 12|150

@@ -44,6 +44,8 @@ public final class SpectralClient {
     private static double autoAverage;
     private static long autoChanged;
     static boolean neuralCache = Settings.flag("neuralCache", false);
+    // ReSTIR DI for the lamps at the camera-visible surface (native flag 256; never in the reference mode)
+    static boolean restir = Settings.flag("restir", true);
     static String dlssStatus = "DLSS not requested";
     private static int dlssW, dlssH, dlssQ = -1;
     private static int[] dlssSizes;   // optimal w, h, min w, h, max w, h
@@ -211,7 +213,7 @@ public final class SpectralClient {
                 glDepthMask(depthMask);
                 fillingTranslucency = false;
             }
-            lastGpu = presenter.frame(width, height, outW, outH, lens, flags | (reference ? 32 : denoiser > 0 ? 8 : 0) | (neuralCache && !reference ? 128 : 0), bounces, photons,
+            lastGpu = presenter.frame(width, height, outW, outH, lens, flags | (reference ? 32 : denoiser > 0 ? 8 : 0) | (neuralCache && !reference ? 128 : 0) | (restir && !reference ? 256 : 0), bounces, photons,
                                       projection.m22(), projection.m32());
             presented = true;
             if (dlssOn && !NativeBridge.dlssActive()) {

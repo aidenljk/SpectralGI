@@ -215,6 +215,47 @@ SG float fogTransmittance(V p,V d,float tEnd,unsigned& seed) {
     }
     return T;
 }
+// Exact fog optical depth along p + t d over [t0, t1] (the density fogAt: rho below fogHeight, rho exp(-(y-H)/F) above,
+// zero outside the fog region). The MIS weights of equiangular sampling need the free-flight density of fog
+// collisions, which is fogAt(x) exp(-depth) - ratio tracking only estimates exp(-depth).
+SG float fogDepth(V p,V d,float t0,float t1) {
+    float a,b;
+    if(t1<=t0 || !fogSpan(p,d,t1,a,b)) return 0.f;
+    a=fmaxf(a,t0);
+    if(b<=a) return 0.f;
+    const float rho=OFF.fogDensity, F=fmaxf(OFF.fogFalloff,.01f), H=OFF.fogHeight;
+    auto piece=[&](float s0,float s1) {
+        if(s1<=s0) return 0.f;
+        const float y0=p.y+s0*d.y-H, y1=p.y+s1*d.y-H;
+        if(.5f*(y0+y1)<=0.f) return rho*(s1-s0);                 // below the fog height: constant density
+        const float dy=d.y*(s1-s0);
+        // rho exp(-y0/F) (1 - exp(-dy/F)) F / d.y, written with expm1 (tends to rho exp(-y0/F) (s1-s0) as d.y -> 0)
+        const float e0=expf(-fmaxf(y0,0.f)/F);
+        return fabsf(dy)>1e-6f*F?rho*e0*(-expm1f(-dy/F))*F/d.y:rho*e0*(s1-s0);
+    };
+    if(fabsf(d.y)>1e-7f) {
+        const float tH=(H-p.y)/d.y;
+        if(tH>a && tH<b) return piece(a,tH)+piece(tH,b);
+    }
+    return piece(a,b);
+}
+// Equiangular sampling (Kulla & Fajardo 2012) of a point on the ray o + t d, t in [a, b], for a light point y:
+// density D / ((theta_b - theta_a) (D^2 + (t - tc)^2)), proportional to 1 / distance^2 to y.
+struct Equi { float tc, D, th0, th1; };
+SG Equi equiSetup(V o,V d,V y,float a,float b) {
+    Equi e;
+    e.tc=dot3(y-o,d);
+    const V q=o+d*e.tc-y;
+    e.D=fmaxf(sqrtf(dot3(q,q)),1e-4f);
+    e.th0=atan2f(a-e.tc,e.D); e.th1=atan2f(b-e.tc,e.D);
+    return e;
+}
+SG float equiSample(const Equi& e,float u) { return e.tc+e.D*tanf(e.th0+u*(e.th1-e.th0)); }
+SG float equiPdf(const Equi& e,float t) {
+    const float x=t-e.tc, range=e.th1-e.th0;
+    return range>0.f?e.D/(range*(e.D*e.D+x*x)):0.f;
+}
+SG float misWeight3(float a,float b,float c) { a*=a; b*=b; c*=c; return a+b+c>0.f?a/(a+b+c):0.f; }
 
 // ---- light selection
 SG float globalEmitterProbability(int i) {
@@ -257,6 +298,18 @@ SG LightPick lightStrategies() {
     return s;
 }
 
+// Lamp choice of light sampling from a vertex in `cell` (probability emitterChoice(cell, index)).
+SG int pickEmitter(int cell,unsigned& seed) {
+    if(cellHasLights(cell) && random01(seed)<.5f) {
+        const LightSlot* slots=params.lightCells+cell*LIGHT_SLOTS;
+        const float r=random01(seed);
+        int j=0;
+        while(j<LIGHT_SLOTS-1 && slots[j+1].index!=0xffffffffu && slots[j].cdf<=r) ++j;
+        return int(slots[j].index);
+    }
+    return min(params.emitterCount-1,upperBound(OFF.emitterCdf,params.emitterCount,random01(seed)));
+}
+
 struct OfflineAov { V albedo, normal, position; bool valid; };
 // Water plane that manifold sampling solves on for one vertex (deterministic in the vertex, see mneePlane), and the
 // disc of surface points it accepts roots in: the support of mneeSun(). A BSDF path is owned by it exactly when it
@@ -284,6 +337,8 @@ constexpr unsigned PATH_MNEE=16u, PATH_REFRACT1=32u;
 constexpr unsigned PATH_SURF=64u, PATH_MSTRAIGHT=128u, PATH_MCAM=256u;
 // MVOL: the last non-delta vertex was a water vertex whose caustic in-scattering was estimated by volume merging.
 constexpr unsigned PATH_MVOL=512u;
+// EQUI: the last vertex was the free-flight vertex of the camera segment, which also sampled a lamp equiangularly.
+constexpr unsigned PATH_EQUI=1024u;
 // Caustic hook of offlineSample (Adaptive path-traced tiles, offline.cu PtCaustics). With `active`, the paths whose
 // last non-delta vertex y is followed by one or more specular events and then the sun / moon / a lamp belong to
 // estimators over pure caustic photons, weight 1, and the path tracer's own BSDF hit of them gets weight 0:
@@ -309,6 +364,7 @@ struct NoPtMerge {
     V mergeVolume(V,const Scatter&,const SP&,const Wavelengths&,const Media&) const { return gray(0.f); }
     float sunWeight(V,V,float) const { return 1.f; }
     float emitterWeight(int,float,float) const { return 1.f; }
+    void note(V) const {}
 };
 constexpr int OFFLINE_STACK=6;
 
@@ -616,6 +672,129 @@ template<class R> SG FreeFlight freeFlight(const MediumSpec& ms,unsigned medium,
     } else beta=beta*Ta;
     return {travel,inMedium,fog};
 }
+// Density with which freeFlight() (same segment, same throughput it picks the channel from) produces a collision of
+// the given kind at t: a medium collision (spectral tracking in the medium's span, mixture over the picked channel)
+// that the fog did not pre-empt, or a fog collision (delta tracking) that the medium did not pre-empt. Used by the
+// MIS weights between free-flight vertices with light sampling / phase sampling and equiangular sampling.
+SG float flightPdf(const MediumSpec& ms,unsigned medium,V o,V d,bool hit,float tHit,const SP& beta,const Wavelengths& w,
+                   float t,bool fog) {
+    float a,b; mediumSpan(medium,o,d,hit?tHit:1e30f,!hit,a,b);
+    float pick[NW]; float mass=0.f;
+    for(int i=0;i<NW;++i) { pick[i]=w.pdf[i]>0.f?fmaxf(beta.v[i],0.f):0.f; mass+=pick[i]; }
+    float survive=1.f, collide=0.f;
+    if(mass>0.f) {
+        survive=0.f;
+        const float span=fmaxf(0.f,fminf(t,b)-a);
+        const bool inside=t>=a && t<b;
+        for(int i=0;i<NW;++i) {
+            const float p=pick[i]/mass, sg=ms.sigmaS.v[i], S=expf(-sg*span);
+            survive+=p*S;
+            if(inside) collide+=p*sg*S;
+        }
+    }
+    if(medium || !fogActive()) return fog?0.f:collide;
+    const float Tf=expf(-fogDepth(o,d,0.f,t));
+    if(!fog) return collide*Tf;
+    float fa,fb;
+    if(!fogSpan(o,d,hit?tHit:1e30f,fa,fb) || t<fa || t>=fb) return 0.f;
+    return fogAt(o+d*t)*Tf*survive;
+}
+// A path segment's equiangular lamp strategy (offline.cuh equiNee): the hull [a, b] of its scattering spans, the
+// probability q it runs with, and the light cell its lamp choice uses (that of the hull's midpoint).
+struct EquiSeg { V o, d; float a, b, q; int cell; };
+
+// Equiangular lamp sampling along the CAMERA segment (Kulla & Fajardo 2012), before the path loop. In a scattering
+// medium a lamp's single scattering is concentrated near the lamp, while free flight puts its vertices anywhere along
+// the ray (in a 12-block fogged room only a quarter of the camera rays scatter at all, uniformly in depth): a lamp
+// point y is chosen as light sampling does, then a point x on the camera ray with density ~ 1 / |x - y|^2, and the
+// in-scattering at x is estimated with one shadow ray. Three strategies produce such (x, y): free flight + light
+// sampling (P1), this one (P2), free flight + phase sampling hitting the lamp (P3); power heuristic over the three,
+// per scattering component (medium / fog: their free-flight densities differ). Only the camera segment: per segment
+// everywhere it doubled the path tracer's cost per sample (a third ray per segment, and the loop's register pressure
+// slowed every scene by 21%) for a 13% lower error in a fogged cellar. Used where lamps can dominate the medium's
+// light: height fog, water, the haze when the sun is down. Returns the estimate; seg: the hull, q, lamp-choice cell.
+template<class T>
+SG V equiCamera(const T& tracer,V o,V d,const Media& media,const Wavelengths& w,const LightPick& lights,int nl,
+                const KeyLight& key,unsigned& seed,EquiSeg& seg) {
+    V out=gray(0.f);
+    seg=EquiSeg{o,d,0.f,0.f,0.f,-1};
+    if(!OFF.equiangular || !lights.emitters) return out;
+    const bool water=kind(media.current)==3;
+    if(!(water || (!media.current && (fogActive() || !key.sun)))) return out;
+    const Hit h0=tracer.closest(o,d,offlineFar());
+    const bool hit=h0.t>=0.f;
+    const MediumSpec ms=mediumSpectral(media.current,w);
+    {
+        float a=1e30f, b=-1e30f, t0, t1;
+        if(spMax(ms.sigmaS)>0.f) { mediumSpan(media.current,o,d,hit?h0.t:1e30f,!hit,t0,t1); if(t1>t0) { a=t0; b=t1; } }
+        if(!media.current && fogSpan(o,d,hit?h0.t:1e30f,t0,t1)) { a=fminf(a,t0); b=fmaxf(b,t1); }
+        if(!(b>a)) return out;
+        seg.a=a; seg.b=b; seg.q=1.f; seg.cell=lightCellOf(o+d*(.5f*(a+b)));
+    }
+    const SP beta0=sp(1.f);
+    const int eqIndex=seg.q>0.f?pickEmitter(seg.cell,seed):-1;
+    if(eqIndex>=0) {
+        const int index=eqIndex;
+        const Emitter& e=params.emitters[index];
+        V y,ny; float tu,tv;
+        emitterPoint(e,random01(seed),random01(seed),random01(seed),y,tu,tv,ny);
+        const Equi eq=equiSetup(o,d,y,seg.a,seg.b);
+        const float t=fminf(fmaxf(equiSample(eq,random01(seed)),seg.a),seg.b), pe=equiPdf(eq,t);
+        const V x=o+d*t;
+        V wi=y-x; const float d2=dot3(wi,wi), dist=sqrtf(d2);
+        wi=wi*(1.f/fmaxf(dist,1e-12f));
+        const float cosL=-dot3(ny,wi), area=fmaxf(e.corner.w,1e-12f);
+        const float pa2=seg.q*emitterChoice(seg.cell,index)/area;
+        if(pe>0.f && cosL>0.f && dist>1e-5f && pa2>0.f) {
+            // scattering components at x: the medium's (haze / water) and the fog's
+            float ma,mb; mediumSpan(media.current,o,d,hit?h0.t:1e30f,!hit,ma,mb);
+            const bool inMed=spMax(ms.sigmaS)>0.f && t>=ma && t<mb;
+            float fa,fb;
+            const bool inFog=!media.current && fogSpan(o,d,hit?h0.t:1e30f,fa,fb) && t>=fa && t<fb;
+            const float rho=inFog?fogAt(x):0.f;
+            if(inMed || rho>0.f) {
+                const float toArea=cosL/d2;                         // solid angle at x -> lamp area
+                const float P2=pe*pa2/toArea;                       // (t, solid angle) measure
+                const int cellX=lightCellOf(x);
+                const float P1l=nl*lights.pEmitters*emitterChoice(cellX,index)/area/toArea;
+                const float splitX=(0<OFF.splitDepth)?float(max(1,OFF.bsdfSplits)):1.f;
+                Scatter vx; vx.medium=true; vx.wo=-d; vx.cell=guideFind(x);
+                const float mu=dot3(d,wi);
+                SP sum=sp(0.f);
+                if(inMed) {
+                    vx.g=ms.g;
+                    const float ph=henyeyGreenstein(mu,ms.g);
+                    const float pd=flightPdf(ms,media.current,o,d,hit,h0.t,beta0,w,t,false);
+                    const float w2=misWeight3(P2,pd*P1l,pd*splitX*guideMix(ph,vx,wi,true));
+                    sum=sum+ms.sigmaS*(ph*w2);
+                }
+                if(rho>0.f) {
+                    vx.g=OFF.fogAnisotropy;
+                    const float ph=henyeyGreenstein(mu,OFF.fogAnisotropy);
+                    const float pd=flightPdf(ms,media.current,o,d,hit,h0.t,beta0,w,t,true);
+                    const float w2=misWeight3(P2,pd*P1l,pd*splitX*guideMix(ph,vx,wi,true));
+                    sum=sum+sp(rho*ph*w2);
+                }
+                if(spMax(sum)>0.f) {
+                    // transmittance along the segment up to x (exact: absorption + scattering of the medium in
+                    // its span, the fog's optical depth), then to the lamp (shadow ray, as light sampling)
+                    const float span=fmaxf(0.f,fminf(t,mb)-ma);
+                    const SP Tx=spExp((ms.sigmaA+ms.sigmaS)*(-span))*(media.current?1.f:expf(-fogDepth(o,d,0.f,t)));
+                    const V segment=offsetPoint(y,ny,-wi)-x;
+                    const float limit=sqrtf(dot3(segment,segment));
+                    if(limit>1e-6f) {
+                        const SP Tr=shadowSpectral(tracer,x,segment*(1.f/limit),limit,media,w,seed);
+                        if(!spZero(Tr)) {
+                            const SP L=unboundedSpectrum(OFF.rgbTable,emitterRadiance(e,tu,tv),w);
+                            out=out+spectrumToRgb(Tx*sum*L*Tr*(1.f/P2),w);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
 
 // One camera sample: RGB estimate of the radiance arriving along (o, d).
 template<class T,class CM=NoPtMerge>
@@ -638,6 +817,12 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
         stack[top++]=first;
     }
     V rgb=gray(0.f);
+    // equiangular lamp sampling of the camera segment (see equiCamera); the loop's first segment is that segment
+    EquiSeg eqCam;
+    if(!bsdfOnly) rgb=equiCamera(tracer,o,d,media,stack[0].w,lights,nl,key,seed,eqCam);
+    else eqCam=EquiSeg{o,d,0.f,0.f,0.f,-1};
+    bool camSegment=eqCam.q>0.f;
+    float eqPd=0.f;                  // free-flight density of the camera segment's medium vertex (with PATH_EQUI)
     // Adaptive: this path trains the radiance guide with its own estimates of incident radiance (practical path
     // guiding): every later contribution C reaches vertex i along its sampled direction as L = C / throughput_i, and
     // the histogram gets L / pdf (an estimate of the bin's integral of L). Single paths only (no branching).
@@ -670,8 +855,15 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
             Hit h=tracer.closest(s.o,s.d,offlineFar());
             const bool hit=h.t>=0.f;
             const MediumSpec ms=mediumSpectral(s.media.current,s.w);
+            const SP beta0=s.beta;                   // throughput before this segment (free-flight pdf)
+            // the camera segment sampled lamps equiangularly before the loop (equiCamera): its free-flight vertex and a
+            // phase-sampled lamp hit from it weight against that strategy
+            const EquiSeg seg=camSegment?eqCam:EquiSeg{s.o,s.d,0.f,0.f,0.f,-1};
+            camSegment=false;
             SeedRng sr{seed};
             const FreeFlight ff=freeFlight(ms,s.media.current,s.o,s.d,hit,h.t,s.beta,s.w,sr);
+            // free-flight density of a medium vertex (MIS against the equiangular strategy of this segment)
+            const float pdFlight=ff.medium && seg.q>0.f?flightPdf(ms,s.media.current,s.o,s.d,hit,h.t,beta0,s.w,ff.t,ff.fog):0.f;
             Scatter vertex;
             V p;
             if(ff.medium) {
@@ -717,7 +909,14 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                             const float d2=dot3(span,span), cosL=fabsf(dot3(s.d,sf.ng));
                             const Emitter& e=params.emitters[index];
                             const float pa=emitterChoice(s.prevCell,index)/fmaxf(e.corner.w,1e-12f);
-                            wE=misWeight(s.prevCount*s.prevPdf,nl*lights.pEmitters*pa*d2/fmaxf(cosL,1e-6f));
+                            // from a free-flight vertex of a segment with equiangular lamp sampling: its density too
+                            float eqRel=0.f;
+                            if((s.flags&PATH_EQUI) && eqPd>0.f) {
+                                const float t=dot3(s.prevPos-eqCam.o,eqCam.d);
+                                const float pe=equiPdf(equiSetup(eqCam.o,eqCam.d,sf.point,eqCam.a,eqCam.b),t);
+                                eqRel=pe*eqCam.q*emitterChoice(eqCam.cell,index)/fmaxf(e.corner.w,1e-12f)*d2/fmaxf(cosL,1e-6f)/eqPd;
+                            }
+                            wE=misWeight3(s.prevCount*s.prevPdf,nl*lights.pEmitters*pa*d2/fmaxf(cosL,1e-6f),eqRel);
                         }
                         if(bsdfOnly) wE=1.f;
                         if(lightOnly) wE=0.f;
@@ -837,9 +1036,12 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
             const bool volOwned=causticOwned && vertex.medium && OFF.mediumHead && kind(s.media.current)==3 && !(OFF.ptcOff&8) &&
                                 ((s.flags&PATH_BENT) || (s.depth>0 && !(s.flags&PATH_SURF)));
             if(causticOwned) {                  // pure caustic photons: merged at surfaces and in water, connected to
-                if(!vertex.medium && !(OFF.ptcOff&4)) rgb=rgb+cm->merge(p,vertex,s.beta,s.w,s.depth);
-                if(!(OFF.ptcOff&2)) rgb=rgb+cm->connect(tracer,p,vertex,s.beta,s.w,s.media,seed);
-                if(volOwned) rgb=rgb+cm->mergeVolume(p,vertex,s.beta,s.w,s.media);
+                V photons=gray(0.f);
+                if(!vertex.medium && !(OFF.ptcOff&4)) photons=photons+cm->merge(p,vertex,s.beta,s.w,s.depth);
+                if(!(OFF.ptcOff&2)) photons=photons+cm->connect(tracer,p,vertex,s.beta,s.w,s.media,seed);
+                if(volOwned) photons=photons+cm->mergeVolume(p,vertex,s.beta,s.w,s.media);
+                rgb=rgb+photons;
+                cm->note(photons);
             }
             // (with the caustic estimators the sun through the water belongs to them: no manifold sampling then)
             const bool manifold=OFF.manifold && !bsdfOnly && !causticOwned && kind(s.media.current)==3 &&
@@ -851,7 +1053,7 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                 const float u=random01(seed);
                 if(!OFF.strict && OFF.clampRadiance==-8.f && !(lights.sun && u<lights.pSun)) continue;   // diagnostics: sun only
                 if(!OFF.strict && OFF.clampRadiance==-9.f && (lights.sun && u<lights.pSun)) continue;    // diagnostics: no sun
-                V wi, Le; float pdfLight=0.f, limit=RAY_INFINITE;
+                V wi, Le; float pdfLight=0.f, limit=RAY_INFINITE, eqRel=0.f;
                 V origin=p, shadowDir=gray(0.f);
                 if(lights.sun && u<lights.pSun) {
                     if(s.media.current) {
@@ -901,12 +1103,18 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                     limit=sqrtf(dot3(segment,segment));
                     if(!(limit>1e-6f)) continue;
                     shadowDir=segment*(1.f/limit);
+                    // a free-flight vertex on a segment that also sampled lamps equiangularly: that strategy's density
+                    // of this (vertex, lamp point), relative to the free-flight density of the vertex
+                    if(vertex.medium && seg.q>0.f && pdFlight>0.f) {
+                        const float pe=equiPdf(equiSetup(seg.o,seg.d,target,seg.a,seg.b),ff.t);
+                        eqRel=pe*seg.q*emitterChoice(seg.cell,index)/fmaxf(e.corner.w,1e-12f)*d2/cosL/pdFlight;
+                    }
                 } else continue;
                 if(!(pdfLight>0.f) || maximum(Le)<=0.f) continue;
                 if(!vertex.medium && limit>=RAY_INFINITE) origin=offsetPoint(p,ng,wi);
                 const SpecEval e=evalScatterSpectral(vertex,wi,s.w);
                 if(spMax(e.value)<=0.f) continue;
-                const float w=lightOnly?1.f:misWeight(nl*pdfLight,splitHere*guideMix(e.pdf,vertex,wi,true));
+                const float w=lightOnly?1.f:misWeight3(nl*pdfLight,splitHere*guideMix(e.pdf,vertex,wi,true),eqRel);
                 const SP Tr=shadowSpectral(tracer,origin,limit<RAY_INFINITE?shadowDir:wi,limit,s.media,s.w,seed);
                 if(spZero(Tr)) continue;
                 const SP L=unboundedSpectrum(OFF.rgbTable,Le,s.w);
@@ -951,7 +1159,8 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                 next.beta=base.beta*fspec*(1.f/q);
                 next.d=wi; next.o=vertex.medium?p:offsetPoint(p,ng,wi);
                 next.prevPos=p; next.prevPdf=pdf; next.prevCount=splitHere; next.prevCell=cell;
-                next.flags&=~(PATH_BENT|PATH_MNEE|PATH_REFRACT1|PATH_SURF|PATH_MSTRAIGHT|PATH_MCAM|PATH_MVOL);
+                next.flags&=~(PATH_BENT|PATH_MNEE|PATH_REFRACT1|PATH_SURF|PATH_MSTRAIGHT|PATH_MCAM|PATH_MVOL|PATH_EQUI);
+                if(vertex.medium && seg.q>0.f && pdFlight>0.f) { next.flags|=PATH_EQUI; eqPd=pdFlight; }
                 if(!vertex.medium) next.flags|=PATH_SURF;
                 else if(volOwned) next.flags|=PATH_MVOL;     // volume merging owns this vertex's caustic in-scattering
                 else if(!(base.flags&PATH_BENT)) {             // a medium vertex reached without a specular event ...

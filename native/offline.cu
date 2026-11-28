@@ -323,6 +323,10 @@ struct GridMerger {
 struct PtCaustics {
     static constexpr int M=2;            // medium photons connected per surface vertex
     bool active=false; float rel=1.f, k=1.f; Wavelengths w;
+    // luminance of everything the photon estimators added to this pixel's samples (Adaptive: the part of the iteration
+    // variance that more light paths per pass reduce, adaptiveDecide's light-path count)
+    mutable float photonL=0.f;
+    void note(V c) const { photonL+=luminance(c); }
     bool fixedWavelengths() const { return active; }
     Wavelengths wavelengths() const { return w; }
     SG unsigned mediumCount() { return min(BI.causticMediumCount?*BI.causticMediumCount:0u,BI.causticMediumCapacity); }
@@ -518,6 +522,13 @@ extern "C" __global__ void __raygen__tilePT() {
         float* m=BI.candStats+CAND_STRIDE*size_t(at);
         m[0]+=lm; m[1]+=lm*lm; m[2]+=1.f; m[3]=fmaxf(m[3],top); m[4]+=within; m[5]+=float(k-1);
         if (BI.tileMoments) { float* t=BI.tileMoments+ADAPT_MOMENTS*(2*size_t(tile)); atomicAdd(t,lm); atomicAdd(t+1,1.f); }
+        // the photon estimators' part of this iteration estimate, with the light paths N it was made with: its variance
+        // ~ A / N (moments of P weighted by N: E[N (P - mean)^2] = A whatever N each iteration used)
+        if (BI.photonStats && cm.active) {
+            const float P=cm.photonL/float(k)+luminance(traced), N=float(BI.lightPaths)*(1.f/65536.f);   // N in units of 65536
+            float* ps=BI.photonStats+PHOTON_STATS*size_t(at);
+            ps[0]+=P; ps[1]+=N*P*P; ps[2]+=N*P; ps[3]+=N; ps[4]+=1.f;
+        }
     }
 }
 // Per tile, for each mode: the mean squared error of ONE sample around the per-pixel reference (the two modes' means
@@ -550,7 +561,7 @@ extern "C" __global__ void __raygen__tileStats() {
     for (int c=0;c<2;++c) mean[c]/=P;
     const double tileMean=.5*(mean[0]+mean[1]);
     const double floor2=(.05*tileMean)*(.05*tileMean)+1e-12;
-    double rel[2]={0,0}, n[2]={0,0}, within=0, samples=0;
+    double rel[2]={0,0}, n[2]={0,0}, within=0, samples=0, photonA=0;
     for (int y=y0;y<min(params.height,y0+ADAPT_TILE);++y) for (int x=x0;x<min(params.width,x0+ADAPT_TILE);++x) {
         const float* m[2]={BI.candStats+CAND_STRIDE*size_t(y*params.width+x),BI.candStats+CAND_STRIDE*(size_t(pixels)+size_t(y*params.width+x))};
         double ref=0; int modes=0;
@@ -565,6 +576,14 @@ extern "C" __global__ void __raygen__tileStats() {
         }
         if (m[0][5]>0.f) within+=double(m[0][4])/m[0][5]*scale;
         samples+=m[0][2]+m[0][5];
+        if (BI.photonStats) {        // photon part: N x its per-iteration variance (relative), see __raygen__tilePT
+            const float* ps=BI.photonStats+PHOTON_STATS*size_t(y*params.width+x);
+            const double cnt=ps[4];
+            if (cnt>1.) {
+                const double mu=ps[0]/cnt;
+                photonA+=fmax(0.,(double(ps[1])-2.*mu*ps[2]+mu*mu*ps[3])/(cnt-1.))*scale;
+            }
+        }
     }
     // tile means and their standard errors from the per-iteration tile means (__raygen__tileFold)
     double tm[2]={mean[0],mean[1]}, se2[2]={0,0};
@@ -581,7 +600,8 @@ extern "C" __global__ void __raygen__tileStats() {
     // dominance of the largest sample in the second moment (mean over pixels): light tails ~ a few / n, heavy tails -> 1
     out[9]=float(domN[0]?dom[0]/domN[0]:0.); out[10]=float(domN[1]?dom[1]/domN[1]:0.);
     out[11]=float(bdLight>0.?caustic/bdLight:0.);      // share of the bidirectional light merged from caustic photons
-    out[12]=float(within); out[13]=float(samples/P); out[14]=float(count); out[15]=0.f;
+    out[12]=float(within); out[13]=float(samples/P); out[14]=float(count);
+    out[15]=float(photonA);      // N (units of 65536 light paths) x the photon part's relative iteration variance, summed over pixels
 }SG void vcmCameraPixel(int x,int y) {
     const int at=y*params.width+x;
     bidir::Camera cam; cam.init();

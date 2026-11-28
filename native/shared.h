@@ -35,6 +35,11 @@ constexpr unsigned int START_GUIDE=1, START_SKYNEE=2, START_TRACED=4, START_DEMO
                        START_SCATTERONLY=32, START_LIGHT=64, START_REFLECT=128;
 // Per-pixel values left by the primary pass for the walk and finish passes.
 struct PixelInfo { float coverage, guideBase, virtualScale, tintR, tintG, tintB, jx, jy; };
+// ReSTIR DI (real time, flag RESTIR): one reservoir per pixel for the lamps at its primary surface. The sample is a lamp
+// face (index into the emitter table) and the three numbers emitterPoint() turns into a point on it, so any pixel or
+// frame re-evaluates it exactly; W = wsum / (M target(sample)) is the contribution weight in AREA measure (pixel- and
+// frame-independent). light < 0: no sample.
+struct ReservoirDI { int light; float r0, r1, r2, W, M, target, pad; };
 // Offline renderer (photo / cinema / reference): spectral tables, global light distribution, settings and
 // accumulation buffers. Params.offline points to it during offline launches (device memory on the GPU,
 // host memory for the CPU workers).
@@ -43,7 +48,7 @@ constexpr int GUIDE_BINS=64, GUIDE_STRIDE=66;   // directions per cell; training
 constexpr int GUIDE_DISC=64;                    // sun disc histogram: GUIDE_DISC^2 bins over [-1,1]^2
 // Tile-local Adaptive statistics: per pixel and mode CAND_STRIDE floats (candStats), per tile ADAPT_STATS floats
 // (tileStats), per tile and mode ADAPT_MOMENTS floats (tileMoments), at most ADAPT_MAX_K path-traced samples per pixel.
-constexpr int CAND_STRIDE=6, ADAPT_STATS=16, ADAPT_MOMENTS=5, ADAPT_MAX_K=8;
+constexpr int CAND_STRIDE=6, ADAPT_STATS=16, ADAPT_MOMENTS=5, ADAPT_MAX_K=8, PHOTON_STATS=5;
 constexpr float GUIDE_FLOOR=.1f;                // uniform share inside a trained guide
 constexpr float GUIDE_MIN_RECORDS=32.f;         // records before a cell is guided
 constexpr int GUIDE_PHOTON=0, GUIDE_IMPORTON=1, GUIDE_RADIANCE=2, GUIDE_IMPORTANCE=3;   // record kinds (guide.cuh)
@@ -157,7 +162,11 @@ struct OfflineParams {
                                     // of the PT tiles' caustic estimators off (their paths go back to the path tracer)
     int waveSplit;                  // 1: a dispersive refraction splits the packet into single-wavelength branches (0: collapse
                                     // to the hero wavelength, SPECTRALGI_WAVE_SPLIT=0)
-    float* tileMoments;             // Adaptive: per tile and mode (stride ADAPT_MOMENTS): this iteration's luminance sum and
+    float* photonStats;             // Adaptive, per pixel (PHOTON_STATS): moments of the photon estimators' part of the PT
+                                    // tiles' iteration estimates (sum P, sum N P^2, sum N P, sum N, count), N = light paths
+    int equiangular;                // 1: lamps are also sampled along every path segment in a scattering medium (equiangular,
+                                    // offline.cuh equiNee) with three-way MIS; 0 off (SPECTRALGI_EQUI=0)
+    float* tileMoments;            // Adaptive: per tile and mode (stride ADAPT_MOMENTS): this iteration's luminance sum and
                                     // pixel count, then the moments (sum, sum of squares, count) of the per-iteration tile means
     float prevCamera[CAMERA_FLOATS];
     float probe[3];                 // mediumAt query point (__raygen__mediumAt)
@@ -236,6 +245,23 @@ struct Params {
     int atlasUvHeight;          // atlas rows per unit v (0 = atlasHeight); offline snapshots append entity textures below
     unsigned int* histogram;    // EXPOSURE_BINS log-luminance bins.
     float* exposure;            // [0] adapted exposure, [1] metered average luminance.
+    // ReSTIR DI (flag RESTIR): camera pass = initial candidates + temporal reuse -> restirTemporal; spatial pass ->
+    // restirFinal (shaded by the walk at the primary vertex, the next frame's temporal input = restirPrev). Primary
+    // surfaces: point (w: distance, <= 0 none) and shading normal, this frame and the previous one; restirHit: the
+    // primary hit (4 words) so the spatial pass rebuilds the pixel's BSDF.
+    ReservoirDI* restirTemporal;
+    ReservoirDI* restirFinal;
+    const ReservoirDI* restirPrev;
+    F4* restirGeom;
+    F4* restirNormal;
+    const F4* restirPrevGeom;
+    const F4* restirPrevNormal;
+    unsigned int* restirHit;
+    int restirPrevValid;        // the previous frame's reservoirs refer to this frame's emitter table
+    int restirMode;             // tests (SPECTRALGI_RESTIR_MODE): 1 initial visibility, 2 final visibility kept for the
+                                // next frame, 4 1/Z normalisation (else 1/M), 8 temporal reuse, 16 spatial reuse
+    int restirCandidates, restirNeighbours;   // initial candidates per pixel, spatial neighbours
+    float restirRadius, restirCap;            // spatial radius (pixels), temporal M cap (x candidates)
 };
 // Floating-origin phase offsets of the procedural water waves (waterNormal in optics.cuh): with world = local + origin
 // the waves at a local point equal those at the world point if each sine gets the origin's phase, reduced mod 2 pi

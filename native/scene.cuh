@@ -5,7 +5,7 @@
 #include "bsdf.cuh"
 // SUN_ONLY: analytic optics tests. REFERENCE: progressive unbiased accumulation.
 // NO_NEE: emitters and sky reached by BSDF sampling only (MIS consistency test).
-constexpr int GI=1, CAUSTICS=2, DISPERSION=4, DENOISE=8, SUN_ONLY=16, REFERENCE=32, NO_NEE=64, NRC=128;
+constexpr int GI=1, CAUSTICS=2, DISPERSION=4, DENOISE=8, SUN_ONLY=16, REFERENCE=32, NO_NEE=64, NRC=128, RESTIR=256;
 constexpr float FAR_RAY=320.f;
 constexpr float PHOTON_SPAN=36.f;
 constexpr float ALBEDO_CAP=.90f;

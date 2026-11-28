@@ -1,0 +1,11 @@
+# batch 3 (exp6: camera-segment equiangular, light paths >= per-pixel rule); two seeds where noisy
+cellar-a0|..\promo2\cellar.job|..\promo2\capture7\cellar.sgscene|60|640|360|SPECTRALGI_EQUI=0
+cellar-a1|..\promo2\cellar.job|..\promo2\capture7\cellar.sgscene|60|640|360|
+cellar-b0|cellar-s2.job|..\promo2\capture7\cellar.sgscene|60|640|360|SPECTRALGI_EQUI=0
+cellar-b1|cellar-s2.job|..\promo2\capture7\cellar.sgscene|60|640|360|
+cherry-a0|..\promo2\photo.job|..\promo2\capture3\cherry.sgscene|60|640|360|SPECTRALGI_EQUI=0;SPECTRALGI_LIGHT_FIXED=1
+cherry-a1|..\promo2\photo.job|..\promo2\capture3\cherry.sgscene|60|640|360|
+coast-a0|..\promo2\photo.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_EQUI=0;SPECTRALGI_LIGHT_FIXED=1
+coast-a1|..\promo2\photo.job|..\promo\capture2\coast-113400.sgscene|60|640|360|
+cellar-ref0|..\promo2\cellar.job|..\promo2\capture7\cellar.sgscene|240|640|360|SPECTRALGI_EQUI=0
+cellar-ref1|cellar-s2.job|..\promo2\capture7\cellar.sgscene|240|640|360|
