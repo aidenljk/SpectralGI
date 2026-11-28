@@ -1,0 +1,5 @@
+# recapture aquarium and cellar with new cameras
+go-c|9000|tp @s 1948 72 1225 0 20|25
+aqua|9000|tp @s 1953.5 66.8 1231.5 29 7|12
+go-d|18000|tp @s 2006 172 1206 0 20|20
+cellar|18000|tp @s 2003.4 161.9 1203.2 321 -14|10

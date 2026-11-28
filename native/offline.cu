@@ -116,6 +116,7 @@ extern "C" __global__ void __raygen__bdpt() {
     const Wavelengths w=sampleWavelengths(rng.next());
     bidir::Config cfg; cfg.useVC=true; cfg.useVM=false; cfg.lightPaths=params.width*params.height;
     bidir::LocalVertices<bidir::LOCAL_VERTICES> own;
+    own.salt=rng.seed();
     ImageSplats splats;
     bidir::PairSink<bidir::LocalVertices<bidir::LOCAL_VERTICES>,ImageSplats> sink{&own,&splats};
     bidir::lightSubpath(OptixTracer{},L,cam,rng,w,cfg,sink);
@@ -132,17 +133,34 @@ extern "C" __global__ void __raygen__accumulate() {
     const uint3 id=optixGetLaunchIndex();
     const int at=int(id.y)*params.width+int(id.x);
     F4& img=BI.image[at];
-    const V c=finite3(vec(img.x,img.y,img.z));
+    V c=finite3(vec(img.x,img.y,img.z));
     img=F4{0.f,0.f,0.f,0.f};
     if (pixelMode(int(id.x),int(id.y))!=1) return;
+    // the non-strict radiance clamp (biased; it was applied to path-traced samples only)
+    if (BI.clampRadiance>0.f && !BI.strict) { const float m=maximum(c); if (m>BI.clampRadiance) c=c*(BI.clampRadiance/m); }
     if (!BI.measureOnly) {
         F4& s=BI.sum[at]; s.x+=c.x; s.y+=c.y; s.z+=c.z; s.w+=1.f;
         F4& q=BI.sumSq[at]; q.x+=c.x*c.x; q.y+=c.y*c.y; q.z+=c.z*c.z; q.w+=1.f;
     }
     if (BI.candStats) {                             // Adaptive: luminance moments (and largest sample) of the bidirectional samples
         const float l=luminance(c);
-        float* m=BI.candStats+5*(size_t(params.width*params.height)+size_t(at));
+        float* m=BI.candStats+CAND_STRIDE*(size_t(params.width*params.height)+size_t(at));
         m[0]+=l; m[1]+=l*l; m[2]+=1.f; m[3]=fmaxf(m[3],fabsf(l));
+        if (BI.tileMoments) { float* t=BI.tileMoments+ADAPT_MOMENTS*(2*size_t(tileOfPixel(int(id.x),int(id.y)))+1); atomicAdd(t,l); atomicAdd(t+1,1.f); }
+    }
+}
+// Adaptive: per tile and mode, this iteration's tile mean -> the moments of the per-iteration tile means (one thread per
+// tile, after every iteration). Pixels of a tile share the iteration's wavelengths, photons and splats, so their errors
+// are correlated: the standard error of a tile mean has to come from its spread over iterations, not from per-pixel
+// variances added up as if independent.
+extern "C" __global__ void __raygen__tileFold() {
+    const int tile=int(optixGetLaunchIndex().x);
+    if (tile>=BI.tilesX*BI.tilesY || !BI.tileMoments) return;
+    for (int c=0;c<2;++c) {
+        float* t=BI.tileMoments+ADAPT_MOMENTS*(2*size_t(tile)+c);
+        if (!(t[1]>0.f)) continue;
+        const float m=t[0]/t[1];
+        t[2]+=m; t[3]+=m*m; t[4]+=1.f; t[0]=0.f; t[1]=0.f;
     }
 }
 
@@ -176,7 +194,17 @@ extern "C" __global__ void __raygen__guideBuild() {
 }
 
 // ---- VCM / PPM: light pass (all light vertices of the iteration stored, chained per path and per grid cell)
-SG unsigned cellHash(int x,int y,int z) { return (unsigned(x*73856093)^unsigned(y*19349663)^unsigned(z*83492791))&BI.gridMask; }
+SG unsigned cellHash(int x,int y,int z,int lane=0) { return (unsigned(x*73856093)^unsigned(y*19349663)^unsigned(z*83492791)^unsigned(lane)*0x9e3779b1u)&BI.gridMask; }
+// Photons of wavelength branches are chained per lane (band 1..NW) apart from the four-wavelength ones (0): a query by a
+// single-wavelength camera branch visits only its own lane and the shared one (the other lanes' products are zero),
+// so splitting does not make every merge scan four times as many photons.
+SG int laneOf(const SP& s) {
+    int lane=0, nonzero=0;
+#pragma unroll
+    for (int k=0;k<NW;++k) if (s.v[k]!=0.f) { lane=k+1; ++nonzero; }
+    return nonzero==1?lane:0;
+}
+SG bool laneMeets(int camera,int photon) { return camera==0 || photon==0 || camera==photon; }
 SG void cellOf(V p,int& x,int& y,int& z) {
     const float s=1.f/BI.gridCell;
     x=int(floorf((p.x-BI.gridLo[0])*s)); y=int(floorf((p.y-BI.gridLo[1])*s)); z=int(floorf((p.z-BI.gridLo[2])*s));
@@ -193,11 +221,11 @@ struct GlobalVertices {
         BI.pathNext[i]=head; head=i;
         if (v.mergeable && BI.bidirMode!=0 && BI.bidirMode!=3 && BI.bidirMode!=4) {
             int cx,cy,cz; cellOf(v.p,cx,cy,cz);
-            BI.gridNext[i]=atomicExch(BI.gridHead+cellHash(cx,cy,cz),i);
+            BI.gridNext[i]=atomicExch(BI.gridHead+cellHash(cx,cy,cz,v.band),i);
         }
         if (caustic) {                                  // second chain for the path-traced tiles' caustic merging
             int cx,cy,cz; cellOf(v.p,cx,cy,cz);
-            BI.causticNext[i]=atomicExch(BI.causticHead+cellHash(cx,cy,cz),i);
+            BI.causticNext[i]=atomicExch(BI.causticHead+cellHash(cx,cy,cz,v.band),i);
             if (BI.causticCount && v.caustic) atomicAdd(BI.causticCount,1u);
         }
         if (causticMedium) {                            // list of medium ones (connections from PT tiles) ...
@@ -206,7 +234,7 @@ struct GlobalVertices {
             if (BI.mediumHead && v.caustic) {           // ... and their grid (volume merging), chained through causticNext
                 const float s=1.f/BI.mediumCell;
                 const int cx=int(floorf((v.p.x-BI.gridLo[0])*s)), cy=int(floorf((v.p.y-BI.gridLo[1])*s)), cz=int(floorf((v.p.z-BI.gridLo[2])*s));
-                BI.causticNext[i]=atomicExch(BI.mediumHead+cellHash(cx,cy,cz),i);
+                BI.causticNext[i]=atomicExch(BI.mediumHead+cellHash(cx,cy,cz,v.band),i);
             }
         }
     }
@@ -244,10 +272,12 @@ struct GridMerger {
         const unsigned count=min(*BI.vertexCount,BI.vertexCapacity);
         SP sum=sp(0.f), sumHero=sp(0.f), sumDelta=sp(0.f);
         const float s=1.f/BI.gridCell;
+        const int camLane=singleWavelength(st.w)?1:laneOf(st.beta);   // a collapsed camera path: the hero lane
         const int bx=int(floorf((hi.p.x-BI.gridLo[0])*s-.5f)), by=int(floorf((hi.p.y-BI.gridLo[1])*s-.5f)), bz=int(floorf((hi.p.z-BI.gridLo[2])*s-.5f));
         for (int dz=0;dz<2;++dz) for (int dy=0;dy<2;++dy) for (int dx=0;dx<2;++dx) {
             const int cx=bx+dx, cy=by+dy, cz=bz+dz;
-            for (unsigned i=BI.gridHead[cellHash(cx,cy,cz)]; i!=0xffffffffu && i<count; i=BI.gridNext[i]) {
+            for (int lane=0;lane<=NW;++lane) if (laneMeets(camLane,lane))
+            for (unsigned i=BI.gridHead[cellHash(cx,cy,cz,lane)]; i!=0xffffffffu && i<count; i=BI.gridNext[i]) {
                 const bidir::Vertex& lv=vs[i];
                 int vx,vy,vz; cellOf(lv.p,vx,vy,vz);
                 if (vx!=cx || vy!=cy || vz!=cz) continue;
@@ -302,10 +332,12 @@ struct PtCaustics {
         const float r2=BI.radius*BI.radius, mis2=PI*r2*float(mediumCount())/float(M);
         SP sum=sp(0.f), sumHero=sp(0.f);
         const float s=1.f/BI.gridCell;
+        const int camLane=singleWavelength(sw)?1:laneOf(beta);
         const int bx=int(floorf((p.x-BI.gridLo[0])*s-.5f)), by=int(floorf((p.y-BI.gridLo[1])*s-.5f)), bz=int(floorf((p.z-BI.gridLo[2])*s-.5f));
         for (int dz=0;dz<2;++dz) for (int dy=0;dy<2;++dy) for (int dx=0;dx<2;++dx) {
             const int cx=bx+dx, cy=by+dy, cz=bz+dz;
-            for (unsigned i=BI.causticHead[cellHash(cx,cy,cz)]; i!=0xffffffffu && i<count; i=BI.causticNext[i]) {
+            for (int lane=0;lane<=NW;++lane) if (laneMeets(camLane,lane))
+            for (unsigned i=BI.causticHead[cellHash(cx,cy,cz,lane)]; i!=0xffffffffu && i<count; i=BI.causticNext[i]) {
                 const bidir::Vertex& lv=vs[i];
                 int vx,vy,vz; cellOf(lv.p,vx,vy,vz);
                 if (vx!=cx || vy!=cy || vz!=cz) continue;
@@ -373,11 +405,13 @@ struct PtCaustics {
         const bidir::Vertex* vs=static_cast<const bidir::Vertex*>(BI.vertices);
         const unsigned count=min(*BI.vertexCount,BI.vertexCapacity);
         const float R=BI.mediumRadius, R2=R*R, s=1.f/BI.mediumCell;
+        const int camLane=singleWavelength(sw)?1:laneOf(beta);
         SP sum=sp(0.f), sumHero=sp(0.f);
         const int bx=int(floorf((p.x-BI.gridLo[0])*s-.5f)), by=int(floorf((p.y-BI.gridLo[1])*s-.5f)), bz=int(floorf((p.z-BI.gridLo[2])*s-.5f));
         for (int dz=0;dz<2;++dz) for (int dy=0;dy<2;++dy) for (int dx=0;dx<2;++dx) {
             const int cx=bx+dx, cy=by+dy, cz=bz+dz;
-            for (unsigned i=BI.mediumHead[cellHash(cx,cy,cz)]; i!=0xffffffffu && i<count; i=BI.causticNext[i]) {
+            for (int lane=0;lane<=NW;++lane) if (laneMeets(camLane,lane))
+            for (unsigned i=BI.mediumHead[cellHash(cx,cy,cz,lane)]; i!=0xffffffffu && i<count; i=BI.causticNext[i]) {
                 const bidir::Vertex& lv=vs[i];
                 if (int(floorf((lv.p.x-BI.gridLo[0])*s))!=cx || int(floorf((lv.p.y-BI.gridLo[1])*s))!=cy || int(floorf((lv.p.z-BI.gridLo[2])*s))!=cz) continue;
                 const V d=lv.p-p;
@@ -441,14 +475,18 @@ extern "C" __global__ void __raygen__tileBidir() {
     int x,y,tile;
     if (tilePixel(x,y,tile)) vcmCameraPixel(x,y);
 }
-// Path-traced tile: k guided samples per pixel (k from the tile's allocation), added to the image sums directly (one
-// thread per pixel, nothing else writes these pixels in this iteration) and to the path-tracing statistics.
+// Path-traced tile: k guided samples per pixel (k from the tile's allocation). Their MEAN is the pixel's estimate of
+// this iteration, added to the image sums as one sample (one thread per pixel, nothing else writes these pixels in
+// this iteration): every pixel then gets exactly one estimate per image iteration, whatever its tile's mode and k, and
+// the image is the plain average of conditionally unbiased iteration estimates - unbiased for a fixed number of
+// iterations although modes, k and guides are chosen from earlier iterations' samples (averaging all samples instead
+// let samples already in the sum change the later sample counts: E[sum/n] != mean, e.g. Bernoulli(.5) + 1 or 4 more
+// samples depending on the first gives .425). The k samples share the iteration's wavelengths, photons and splats; the
+// spread of iteration estimates (sumSq) includes that, the noise statistics stay honest.
 extern "C" __global__ void __raygen__tilePT() {
     int x,y,tile;
     if (!tilePixel(x,y,tile)) return;
-    const int at=y*params.width+x, k=max(1,int(BI.tileK[tile]));
-    F4 sum=BI.sum[at], sq=BI.sumSq[at];
-    float s1=0.f, s2=0.f, top=0.f;
+    const int at=y*params.width+x, k=min(ADAPT_MAX_K,max(1,int(BI.tileK[tile])));
     PtCaustics cm;
     cm.active=BI.ptCaustics!=0 && BI.causticHead!=nullptr;
     cm.rel=BI.tileRel?BI.tileRel[tile]:1.f;
@@ -457,67 +495,93 @@ extern "C" __global__ void __raygen__tilePT() {
     // this iteration's light-tracing splats for the pixel (pure caustic medium photons seen straight by the camera):
     // one estimate per iteration, added to each of the k samples (their mean = PT mean + splats)
     const V traced=cm.active?finite3(vec(BI.image[at].x,BI.image[at].y,BI.image[at].z)):gray(0.f);
+    V mean=gray(0.f); float l[ADAPT_MAX_K]; float top=0.f;
     for (int j=0;j<k;++j) {
         unsigned seed=hash32(unsigned(at)*0x9e3779b9u^hash32(BI.seed*0x85ebca6bu+unsigned(BI.iteration)*0x2c1b3c6du+unsigned(j)*0x297a2d39u));
         const bidir::PixelPos pp=[&]{ SeedRng sr{seed}; return bidir::pixelSample(sr,x,y); }();
         const V dir=rayDirection(params.camera,pp.x,pp.y);
         const Media medium={cameraMediumOf(),0u};
-        const V c=finite3(offlineSample(OptixTracer{},cameraOrigin(),dir,medium,seed,nullptr,&cm))+traced;
-        if (!BI.measureOnly) {
-            sum.x+=c.x; sum.y+=c.y; sum.z+=c.z; sum.w+=1.f;
-            sq.x+=c.x*c.x; sq.y+=c.y*c.y; sq.z+=c.z*c.z; sq.w+=1.f;
-        }
-        const float l=luminance(c); s1+=l; s2+=l*l; top=fmaxf(top,fabsf(l));
+        V c=finite3(offlineSample(OptixTracer{},cameraOrigin(),dir,medium,seed,nullptr,&cm))+traced;
+        if (BI.clampRadiance>0.f && !BI.strict) { const float m=maximum(c); if (m>BI.clampRadiance) c=c*(BI.clampRadiance/m); }
+        mean=mean+c; l[j]=luminance(c); top=fmaxf(top,fabsf(l[j]));
     }
-    if (!BI.measureOnly) { BI.sum[at]=sum; BI.sumSq[at]=sq; }
-    if (BI.candStats) { float* m=BI.candStats+5*size_t(at); m[0]+=s1; m[1]+=s2; m[2]+=float(k); m[3]=fmaxf(m[3],top); }
+    mean=mean*(1.f/float(k));
+    if (!BI.measureOnly) {
+        F4& s=BI.sum[at]; s.x+=mean.x; s.y+=mean.y; s.z+=mean.z; s.w+=1.f;
+        F4& q=BI.sumSq[at]; q.x+=mean.x*mean.x; q.y+=mean.y*mean.y; q.z+=mean.z*mean.z; q.w+=1.f;
+    }
+    if (BI.candStats) {
+        // iteration estimate (moments), largest single sample, and the spread of the k samples around their mean
+        // (within-iteration variance: the part of the error more samples per iteration reduce)
+        const float lm=luminance(mean);
+        float within=0.f; for (int j=0;j<k;++j) within+=(l[j]-lm)*(l[j]-lm);
+        float* m=BI.candStats+CAND_STRIDE*size_t(at);
+        m[0]+=lm; m[1]+=lm*lm; m[2]+=1.f; m[3]=fmaxf(m[3],top); m[4]+=within; m[5]+=float(k-1);
+        if (BI.tileMoments) { float* t=BI.tileMoments+ADAPT_MOMENTS*(2*size_t(tile)); atomicAdd(t,lm); atomicAdd(t+1,1.f); }
+    }
 }
 // Per tile, for each mode: the mean squared error of ONE sample around the per-pixel reference (the two modes' means
 // with equal weight, so the mode with more samples does not define the truth), relative to (mean^2 + (5% of the tile's
 // mean)^2), averaged over the tile; plus each mode's tile mean and its squared standard error. Both modes estimate the
 // same image, so their means must agree within the errors: a mode significantly darker is missing rare large
 // contributions (heavy tails: its sample variance cannot be trusted) - the host disqualifies it (adaptiveDecide).
+// Per tile (ADAPT_STATS floats): [0] / [1] the relative MSE of ONE iteration estimate of each mode (PT: the mean of its
+// k samples), summed over the tile's pixels; [2] / [3] iterations measured per pixel; [4] tile brightness; [5] / [6]
+// tile means and [7] / [8] their squared standard errors from the spread of per-iteration tile means (correlations
+// between the pixels included); [9] / [10] dominance of the largest sample; [11] caustic share of the bidirectional
+// light; [12] the path tracer's within-iteration relative variance PER SAMPLE (summed over pixels: the part of [0]
+// that more samples per iteration reduce); [13] path-traced samples per pixel; [14] pixels.
 extern "C" __global__ void __raygen__tileStats() {
     const int tile=int(optixGetLaunchIndex().x);
     if (tile>=BI.tilesX*BI.tilesY) return;
     const int x0=(tile%BI.tilesX)*ADAPT_TILE, y0=(tile/BI.tilesX)*ADAPT_TILE, pixels=params.width*params.height;
-    double mean[2]={0,0}, se2[2]={0,0}, dom[2]={0,0}, caustic=0, bdLight=0; int count=0, domN[2]={0,0};
+    double mean[2]={0,0}, dom[2]={0,0}, caustic=0, bdLight=0; int count=0, domN[2]={0,0};
     for (int y=y0;y<min(params.height,y0+ADAPT_TILE);++y) for (int x=x0;x<min(params.width,x0+ADAPT_TILE);++x) {
-        const float* m[2]={BI.candStats+5*size_t(y*params.width+x),BI.candStats+5*(size_t(pixels)+size_t(y*params.width+x))};
+        const float* m[2]={BI.candStats+CAND_STRIDE*size_t(y*params.width+x),BI.candStats+CAND_STRIDE*(size_t(pixels)+size_t(y*params.width+x))};
         for (int c=0;c<2;++c) {
             const double n=m[c][2];
             if (n>=4. && m[c][1]>0.f) { dom[c]+=double(m[c][3])*m[c][3]/m[c][1]; ++domN[c]; }
             if (c==1) { caustic+=m[1][4]; bdLight+=fmax(0.,double(m[1][0])); }
-            if (!(n>0.)) continue;
-            const double mu=m[c][0]/n;
-            mean[c]+=mu;
-            if (n>1.) se2[c]+=fmax(0.,(m[c][1]/n-mu*mu)*n/(n-1.))/n;
+            if (n>0.) mean[c]+=m[c][0]/n;
         }
         ++count;
     }
     const double P=fmax(1.,double(count));
-    for (int c=0;c<2;++c) { mean[c]/=P; se2[c]/=P*P; }
+    for (int c=0;c<2;++c) mean[c]/=P;
     const double tileMean=.5*(mean[0]+mean[1]);
     const double floor2=(.05*tileMean)*(.05*tileMean)+1e-12;
-    double rel[2]={0,0}, n[2]={0,0};
+    double rel[2]={0,0}, n[2]={0,0}, within=0, samples=0;
     for (int y=y0;y<min(params.height,y0+ADAPT_TILE);++y) for (int x=x0;x<min(params.width,x0+ADAPT_TILE);++x) {
-        const float* m[2]={BI.candStats+5*size_t(y*params.width+x),BI.candStats+5*(size_t(pixels)+size_t(y*params.width+x))};
+        const float* m[2]={BI.candStats+CAND_STRIDE*size_t(y*params.width+x),BI.candStats+CAND_STRIDE*(size_t(pixels)+size_t(y*params.width+x))};
         double ref=0; int modes=0;
         for (int c=0;c<2;++c) if (m[c][2]>0.f) { ref+=m[c][0]/m[c][2]; ++modes; }
         if (!modes) continue;
         ref/=modes;
+        const double scale=1./(ref*ref+floor2);
         for (int c=0;c<2;++c) {
             if (!(m[c][2]>0.f)) continue;
             const double mse=fmax(0.,(double(m[c][1])-2.*ref*m[c][0])/m[c][2]+ref*ref);
-            rel[c]+=mse/(ref*ref+floor2); n[c]+=m[c][2];
+            rel[c]+=mse*scale; n[c]+=m[c][2];
         }
+        if (m[0][5]>0.f) within+=double(m[0][4])/m[0][5]*scale;
+        samples+=m[0][2]+m[0][5];
     }
+    // tile means and their standard errors from the per-iteration tile means (__raygen__tileFold)
+    double tm[2]={mean[0],mean[1]}, se2[2]={0,0};
+    if (BI.tileMoments) for (int c=0;c<2;++c) {
+        const float* t=BI.tileMoments+ADAPT_MOMENTS*(2*size_t(tile)+c);
+        const double k=t[4];
+        if (!(k>0.)) continue;
+        tm[c]=t[2]/k;
+        if (k>1.) se2[c]=fmax(0.,(t[3]/k-tm[c]*tm[c]))/(k-1.);
+    }
+    float* out=BI.tileStats+ADAPT_STATS*size_t(tile);
+    out[0]=float(rel[0]); out[1]=float(rel[1]); out[2]=float(n[0]/P); out[3]=float(n[1]/P); out[4]=float(tileMean);
+    out[5]=float(tm[0]); out[6]=float(tm[1]); out[7]=float(se2[0]); out[8]=float(se2[1]);
     // dominance of the largest sample in the second moment (mean over pixels): light tails ~ a few / n, heavy tails -> 1
-    float* out=BI.tileStats+12*size_t(tile);
-    out[0]=float(rel[0]/P); out[1]=float(rel[1]/P); out[2]=float(n[0]/P); out[3]=float(n[1]/P); out[4]=float(tileMean);
-    out[5]=float(mean[0]); out[6]=float(mean[1]); out[7]=float(se2[0]); out[8]=float(se2[1]);
     out[9]=float(domN[0]?dom[0]/domN[0]:0.); out[10]=float(domN[1]?dom[1]/domN[1]:0.);
     out[11]=float(bdLight>0.?caustic/bdLight:0.);      // share of the bidirectional light merged from caustic photons
+    out[12]=float(within); out[13]=float(samples/P); out[14]=float(count); out[15]=0.f;
 }SG void vcmCameraPixel(int x,int y) {
     const int at=y*params.width+x;
     bidir::Camera cam; cam.init();
@@ -528,6 +592,7 @@ extern "C" __global__ void __raygen__tileStats() {
     if (BI.tileRel && BI.tileMode) cfg.rel=BI.tileRel[tileOfPixel(x,y)];
     // connections: the light path with this pixel's index (one light path per camera path), as a reservoir
     bidir::LocalVertices<bidir::LOCAL_VERTICES> own;
+    own.salt=rng.seed();
     if (cfg.useVC) {
         const bidir::Vertex* vs=static_cast<const bidir::Vertex*>(BI.vertices);
         const unsigned count=min(*BI.vertexCount,BI.vertexCapacity);
@@ -538,7 +603,7 @@ extern "C" __global__ void __raygen__tileStats() {
     const bidir::PixelPos pp=bidir::pixelSample(rng,x,y);
     const V c=bidir::cameraSubpath(OptixTracer{},L,cam,rng,w,pp.x,pp.y,cfg,own,merger);
     addImage(BI.image,float(x),float(y),finite3(c));
-    if (BI.candStats && BI.tileMode) BI.candStats[5*(size_t(params.width*params.height)+size_t(at))+4]+=fmaxf(0.f,luminance(finite3(merger.caustic)));
+    if (BI.candStats && BI.tileMode) BI.candStats[CAND_STRIDE*(size_t(params.width*params.height)+size_t(at))+4]+=fmaxf(0.f,luminance(finite3(merger.caustic)));
 }
 
 // ---- SPPM

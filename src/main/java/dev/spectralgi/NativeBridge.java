@@ -172,6 +172,8 @@ public final class NativeBridge {
     public static native void offlineCpuStop();
     /** Completed CPU iterations (BPT/VCM/PPM/SPPM) or mutations per pixel (MLT); path tracing: passes. */
     public static native int offlineCpuPasses();
+    /** The next offlineCpuStart continues at this many CPU passes (resumed checkpoint: new seeds, radius schedule goes on). */
+    public static native void offlineCpuResume(int passes);
     /** GPU passes of the offline renderer: samples (PT), iterations (BPT/VCM/PPM/SPPM), mutations per pixel (MLT). */
     public static native int offlinePasses();
     /** Denoiser AOVs + motion from a separate GPU first-hit pass (CPU-only renders); the image is not touched. */

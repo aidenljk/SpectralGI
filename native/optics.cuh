@@ -60,6 +60,8 @@ SG V stepAlong(V p,V ng,V dir) {
     return p+dir*(e/fmaxf(fabsf(dot3(dir,ng)),.05f));
 }
 SG unsigned kind(unsigned material) { return material&255u; }
+// Materials.classify("tinted_glass"): the only glass whose texture frame is kept (scene.cuh unpack).
+constexpr unsigned TINTED_GLASS=0x53505e02u;
 // Kinds: 0 opaque, 1 glass, 2 stained glass, 3 water, 4 cutout, 5 emissive, 6 ice, 7 thin film.
 SG bool dielectric(unsigned m) { unsigned k=kind(m); return (k>=1 && k<=3) || k==6; }
 // Thin translucent films (slime, honey): Fresnel + colour filter, no refraction or medium.

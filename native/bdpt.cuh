@@ -247,15 +247,18 @@ struct Vertex {                         // stored light-subpath vertex
                                         // ones and connect to / light-trace the medium ones (offline.cu PtCaustics)
     bool causticScatter;                // surface vertex reached straight from a pure caustic MEDIUM vertex (merged in PT
                                         // tiles with MIS against the connection to that medium vertex; 1/dVCM = its area pdf)
+    int band;                           // 0: all wavelengths; 1..NW: a wavelength branch (its own chains in the photon grids)
 };
 struct State {
     V o,d; SP beta; Wavelengths w; Media media; int len; bool finite, specular, light;
     float dVCM,dVC,dVM, carry;
+    int band;                           // 0: the packet's wavelengths together; 1..NW: one wavelength (splitting, offline.cuh)
+    int fresh;                          // after a split, at the next scattering vertex: 1 stop there, 2 the one branch going on (x NW)
 };
 enum Event { ESCAPE, VERTEX, SPECULAR, DEAD };
-// nopt: the normal a dielectric interface was actually solved with (water: the wave normal, or the face where the
-// wave normal fell back), for the shading-normal adjoint of light paths (specularEvent).
-struct Hitinfo { V p; Surface sf; Scatter sc; float dist; bool front, medium, film; Boundary b; Interface f; V nopt; };
+// side: how a dielectric interface was solved (offline.cuh interfaceSpectralN): its normal (water: the wave normal or
+// the face, chosen reciprocally), for the shading-normal adjoint of light paths, and which events may be taken.
+struct Hitinfo { V p; Surface sf; Scatter sc; float dist; bool front, medium, film; Boundary b; Interface f; InterfaceSide side; };
 
 // Follows the state's ray to its next event: media (freeFlight in offline.cuh: the same spatial regions and event
 // rules as the path tracer and the shadow rays), thin-film transmission (continues), dielectric or film reflection
@@ -286,7 +289,7 @@ template<class T,class S> Event advance(const T& tracer,State& st,S& rng,Hitinfo
         if (transmissive(sf.material) && !(sf.coverage>0.f && rng.next()<sf.coverage)) {
             hi.film=false;
             hi.b=boundary(st.media,sf.material,hi.front,sf.contact);
-            hi.f=interfaceSpectralN(st.d,sf.ng,sf.point,sf.material,hi.b,st.w.l[0],params.camera[C_TIME],hi.nopt);
+            hi.f=interfaceSpectralN(st.d,sf.ng,sf.point,sf.material,hi.b,laneWavelength(st.w,st.band),params.camera[C_TIME],hi.side);
             return SPECULAR;
         }
         hi.film=false;
@@ -303,40 +306,106 @@ inline void hitUpdate(State& st,const Hitinfo& hi) {
     st.dVCM/=c; st.dVC/=c; st.dVM/=c;
     st.carry=0.f;
 }
-// Specular event: reflection or refraction (hero decides, secondaries weighted or terminated).
-template<class S> bool specularEvent(State& st,const Hitinfo& hi,S& rng) {
-    V newDir;
-    if (hi.film) newDir=st.d-hi.sf.ng*(2.f*dot3(st.d,hi.sf.ng));
-    else {
-        const Interface& f=hi.f;
-        const bool disp=dispersive(hi.b.from,hi.b.to);
-        if (rng.next()<f.fresnel) {
-            if (disp && !singleWavelength(st.w))
-                for (int i=1;i<NW;++i) {
-                    const Interface fi=interfaceSpectral(st.d,hi.sf.ng,hi.sf.point,hi.sf.material,hi.b,st.w.l[i],params.camera[C_TIME]);
-                    st.beta.v[i]*=fi.fresnel/fmaxf(f.fresnel,1e-6f);
-                }
-            newDir=f.reflected;
-        } else {
-            if (disp) { terminateSecondary(st.w); }
-            newDir=f.refracted; st.media=hi.b.next;
-            if (!st.light) st.beta=st.beta*(f.eta*f.eta);    // radiance across the interface; importance unscaled
-        }
-        // Importance through a delta interface solved on a shading normal Ns (water waves) that is not the face Ng:
-        // the adjoint carries |wo.Ns||wi.Ng| / (|wo.Ng||wi.Ns|) (reflection and refraction alike; 1 on flat faces).
-        // Radiance (camera paths) needs no factor. Photons and VCM light vertices pass the same code.
-        if (st.light) {
-            const V wo=-st.d;
-            const float num=fabsf(dot3(wo,hi.nopt))*fabsf(dot3(newDir,hi.sf.ng));
-            const float den=fabsf(dot3(wo,hi.sf.ng))*fabsf(dot3(newDir,hi.nopt));
-            st.beta=den>0.f?st.beta*(num/den):sp(0.f);
-        }
+// Wavelength branches waiting to be traced. A path splits at most once (only while its wavelengths travel together),
+// so NW-1 entries always suffice; `extra` holds the caller's per-branch loop flags. NoSplit: the old collapse to the
+// hero wavelength (SPPM visible points: one camera path per pixel).
+// A branch carries one wavelength, so it is stored compactly (its channel's throughput only; the packet is the path's).
+SG float laneValue(const SP& s,int band) { return band<=1?s.v[0]:band==2?s.v[1]:band==3?s.v[2]:s.v[3]; }
+template<int N> struct SplitStack {
+    struct Branch { V o,d; float beta,dVCM,dVC,dVM; Media media; int len; unsigned flags; };
+    Branch b[N]; int n=0;
+    static constexpr bool enabled=true;
+    void push(const State& st,unsigned x) {
+        if (n>=N) return;
+        Branch& r=b[n++];
+        r.o=st.o; r.d=st.d; r.beta=laneValue(st.beta,st.band); r.dVCM=st.dVCM; r.dVC=st.dVC; r.dVM=st.dVM;
+        r.media=st.media; r.len=st.len;
+        r.flags=unsigned(st.band)|(st.finite?8u:0u)|(st.specular?16u:0u)|(st.light?32u:0u)|(unsigned(st.fresh)<<6)|(x<<8);
+    }
+    // st keeps the path's wavelength packet (splitting leaves it unchanged)
+    bool pop(State& st,unsigned& x) {
+        if (!n) return false;
+        const Branch& r=b[--n];
+        st.o=r.o; st.d=r.d; st.dVCM=r.dVCM; st.dVC=r.dVC; st.dVM=r.dVM; st.media=r.media; st.len=r.len; st.carry=0.f;
+        st.band=int(r.flags&7u); st.finite=r.flags&8u; st.specular=r.flags&16u; st.light=r.flags&32u; st.fresh=int((r.flags>>6)&3u); x=r.flags>>8;
+        st.beta=bandOnly(sp(r.beta),st.band-1);
+        return true;
+    }
+};
+struct NoSplit { static constexpr bool enabled=false; void push(const State&,unsigned) {} bool pop(State&,unsigned&) { return false; } };
+
+// Leaves a specular vertex along newDir (normal used: the interface's solved normal, for the importance adjoint).
+template<class S> bool leaveSpecular(State& st,const Hitinfo& hi,V newDir,S& rng) {
+    // Importance through a delta interface solved on a shading normal Ns (water waves) that is not the face Ng:
+    // the adjoint carries |wo.Ns||wi.Ng| / (|wo.Ng||wi.Ns|) (reflection and refraction alike; 1 on flat faces).
+    // Radiance (camera paths) needs no factor. Photons and VCM light vertices pass the same code.
+    if (st.light && !hi.film) {
+        const V wo=-st.d, ns=sideNormal(hi.side,st.d,hi.sf.ng);
+        const float num=fabsf(dot3(wo,ns))*fabsf(dot3(newDir,hi.sf.ng));
+        const float den=fabsf(dot3(wo,hi.sf.ng))*fabsf(dot3(newDir,ns));
+        st.beta=den>0.f?st.beta*(num/den):sp(0.f);
     }
     const float c=fabsf(dot3(hi.sf.ng,newDir));
     st.dVCM=0.f; st.dVC*=c; st.dVM*=c;
     st.o=offsetPoint(hi.sf.point,hi.sf.ng,newDir); st.d=newDir;
     ++st.len;
     return deepRoulette(st,rng);
+}
+// Specular event: reflection or refraction (hero - or the branch's wavelength - decides, the other wavelengths are
+// weighted; a dispersive refraction of the whole packet splits it into single-wavelength branches, see offline.cuh
+// bandOnly). extra: the caller's loop flags, stored with each new branch.
+template<class S,class Split> bool specularEvent(State& st,const Hitinfo& hi,S& rng,Split& split,unsigned extra=0u) {
+    V newDir;
+    if (hi.film) newDir=st.d-hi.sf.ng*(2.f*dot3(st.d,hi.sf.ng));
+    else {
+        const Interface& f=hi.f;
+        const bool disp=dispersive(hi.b.from,hi.b.to);
+        const bool packet=st.band==0 && !singleWavelength(st.w);
+        if (rng.next()<f.fresnel) {
+            if (!hi.side.rOk) return false;                 // absorbed (reciprocal wave normal)
+            if (disp && packet)
+                #pragma unroll
+                for (int i=1;i<NW;++i) {
+                    bool ok;
+                    const Interface fi=interfaceOnNormal(st.d,hi.sf.ng,hi.b,st.w.l[i],hi.side,ok);
+                    st.beta.v[i]*=fi.fresnel/fmaxf(f.fresnel,1e-6f);
+                }
+            newDir=f.reflected;
+        } else {
+            if (!hi.side.tOk) return false;
+            V outDir=f.refracted; float outEta=f.eta;
+            if (disp && packet) {
+                if (OFF.waveSplit && !st.light && st.specular && hi.b.next.current) {
+                    // camera paths ENTERING a medium before any scattering vertex: the hero wavelength alone, x NW (as
+                    // offlineSample: splitting there multiplied the whole path, merges included, by four); the pdf form,
+                    // as the light paths' collapse, so two collapsed ends compensate once (combined)
+                    terminateSecondary(st.w);
+                } else if (Split::enabled && OFF.waveSplit && (!st.light || sameMedium(hi.b.next.current,cameraMediumOf()))) {
+                    // (light paths split only into the camera's own medium: a camera path meets photons in another medium
+                    // through a dispersive interface too, collapsed to the hero (above), so only their hero lane would be
+                    // used - the other three were light-pass cost for nothing: pool from above, relMSE x1.4)
+                    // every branch is evaluated at its next scattering vertex (stored photon, light sampling, merging), then one
+                    // of them, chosen here uniformly, goes on x NW (offline.cuh): the dispersed light keeps all wavelengths
+                    // where it lands, the rest of the path costs what one path costs
+                    const int go=min(NW-1,int(rng.next()*NW));
+                    #pragma unroll
+                    for (int i=1;i<NW;++i) {
+                        bool ok;
+                        const Interface fi=interfaceOnNormal(st.d,hi.sf.ng,hi.b,st.w.l[i],hi.side,ok);
+                        if (!ok) continue;                      // total reflection (or absorbed) for this wavelength
+                        State b=st;
+                        b.band=i+1; b.media=hi.b.next; b.fresh=i==go?2:1;
+                        b.beta=bandOnly(st.beta,i)*((1.f-fi.fresnel)/fmaxf(1.f-f.fresnel,1e-6f)*(st.light?1.f:fi.eta*fi.eta));
+                        if (!spZero(b.beta) && leaveSpecular(b,hi,fi.refracted,rng)) split.push(b,extra);
+                    }
+                    st.band=1; st.beta=bandOnly(st.beta,0); st.fresh=go==0?2:1;
+                } else terminateSecondary(st.w);
+            }
+            newDir=outDir; st.media=hi.b.next;
+            if (!st.light) st.beta=st.beta*(outEta*outEta);  // radiance across the interface; importance unscaled
+        }
+    }
+    return leaveSpecular(st,hi,newDir,rng);
 }
 
 // lightPaths: light subpaths per iteration (connections, merging), or for PSSMLT the film area its camera positions
@@ -351,6 +420,8 @@ struct Config {
 
 // Scattering from a non-specular vertex (camera: radiance, light: importance), with the MIS update.
 template<class S> bool scatter(State& st,const Hitinfo& hi,S& rng,const Config& cfg) {
+    // wavelength branches: evaluated at this vertex, then only the chosen one goes on, x NW (see specularEvent)
+    if (st.fresh) { const bool goOn=st.fresh==2; st.fresh=0; if (!goOn) return false; st.beta=st.beta*float(NW); }
     V wi;
     const bool camera=!st.light;
     const float a=guideMixture(hi.sc,camera);
@@ -570,11 +641,19 @@ template<class T,class S,class Sink> void lightSubpath(const T& tracer,const Lig
     bool afterCausticMedium=false;          // the previous vertex was a pure caustic medium vertex
     const bool smallSource=e.finite || e.discBin>=0;     // lamps and the key light (sun / moon); not the sky
     struct Scored { int bin; float& s; ~Scored() { discRecord(bin,s); } } scored{e.discBin,score};
+    // wavelength branches (dispersive refraction): traced one after the other, each with the loop flags of its split
+    SplitStack<NW-1> pending;
+    // (one pop site, outside the tracing loop: the state stays in registers while a branch is traced)
+    for (unsigned x=0;;) {
     for (;;) {
         const Event ev=advance(tracer,st,rng,hi);
-        if (ev==ESCAPE || ev==DEAD) return;
+        if (ev==ESCAPE || ev==DEAD) break;
         hitUpdate(st,hi);
-        if (ev==SPECULAR) { delta=true; lastDelta=true; if (!specularEvent(st,hi,rng)) return; continue; }
+        if (ev==SPECULAR) {
+            delta=true; lastDelta=true;
+            if (!specularEvent(st,hi,rng,pending,3u|(scattered?4u:0u)|(afterCausticMedium?8u:0u))) break;
+            continue;
+        }
         const bool caustic=delta && !scattered && smallSource;
         const bool causticScatter=afterCausticMedium && !lastDelta && !hi.medium;
         if (OFF.guideTrain) {
@@ -587,7 +666,7 @@ template<class T,class S,class Sink> void lightSubpath(const T& tracer,const Lig
         }
         if (cfg.useVC || cfg.useVM) {
             Vertex v; v.p=hi.p; v.beta=st.beta; v.sc=hi.sc; v.dVCM=st.dVCM; v.dVC=st.dVC; v.dVM=st.dVM; v.len=st.len;
-            v.single=singleWavelength(st.w); v.mergeable=!hi.medium; v.delta=delta; v.caustic=caustic; v.causticScatter=causticScatter;
+            v.single=singleWavelength(st.w); v.mergeable=!hi.medium; v.delta=delta; v.caustic=caustic; v.causticScatter=causticScatter; v.band=st.band;
             sink.vertex(v);
         }
 #ifdef SPECTRALGI_OPTIX
@@ -599,10 +678,13 @@ template<class T,class S,class Sink> void lightSubpath(const T& tracer,const Lig
         scattered=true;
         afterCausticMedium=caustic && hi.medium;
         // nothing after the first non-delta vertex is a pure caustic photon (one more vertex after a medium one)
-        if (cfg.causticOnly && !afterCausticMedium) return;
+        if (cfg.causticOnly && !afterCausticMedium) break;
         lastDelta=false;
         if (sink.wantsSplats() && cfg.useVC) { Splat s; if (connectCamera(tracer,cam,st,hi,cfg,s)) sink.splat(s); }
-        if (!scatter(st,hi,rng,cfg)) return;
+        if (!scatter(st,hi,rng,cfg)) break;
+    }
+        if (!pending.pop(st,x)) return;
+        delta=x&1u; lastDelta=x&2u; scattered=x&4u; afterCausticMedium=x&8u;
     }
 }
 
@@ -618,6 +700,8 @@ template<class T,class S,class Own,class Merger> V cameraSubpath(const T& tracer
     V color=gray(0.f);
     Hitinfo hi;
     bool delta=false;                        // a specular event since the camera (importons, see below)
+    SplitStack<NW-1> pending;                // wavelength branches (dispersive refraction), traced in turn
+    for (unsigned x=0;;) {
     for (;;) {
         const Event ev=advance(tracer,st,rng,hi);
         if (ev==DEAD) break;
@@ -627,7 +711,7 @@ template<class T,class S,class Own,class Merger> V cameraSubpath(const T& tracer
             const float wE=cfg.useVC?emitterWeight(L,st,hi):1.f;
             color=color+toRgb(st.beta*spec(hi.sf.emission,st.w)*wE,st.w);
         }
-        if (ev==SPECULAR) { delta=true; if (!specularEvent(st,hi,rng)) break; continue; }
+        if (ev==SPECULAR) { delta=true; if (!specularEvent(st,hi,rng,pending)) break; continue; }
         // importons (light-path guide); the first camera vertex only points at the camera (light tracing's job): it
         // counts for the cell's importance (sun disc scores) but not for directions
         // (cfg.rel: relMSE weight of the pixel's tile, Adaptive; 1 otherwise)
@@ -640,6 +724,7 @@ template<class T,class S,class Own,class Merger> V cameraSubpath(const T& tracer
             for (int i=0;i<own.count();++i) {
                 const Vertex& lv=own.at(i);
                 if (OFF.maxDepth>0 && st.len+lv.len>OFF.maxDepth+1) continue;
+                if (spZero(st.beta*lv.beta)) continue;      // wavelength branches of different lanes never meet
                 connected=connected+connect(tracer,st,hi,lv,cfg,rng.seed());
             }
             color=color+connected*own.scale();
@@ -650,23 +735,27 @@ template<class T,class S,class Own,class Merger> V cameraSubpath(const T& tracer
         }
         if (!scatter(st,hi,rng,cfg)) break;
     }
+        if (!pending.pop(st,x)) break;
+        delta=true;
+    }
     return color;
 }
 
 // Fixed-capacity storage usable on the GPU (local memory) and the CPU: reservoirs (Algorithm R) instead of
 // truncation. Beyond the capacity every item is kept with probability K/seen, and the kept ones are weighted
-// seen/K (scale()), so the stored subset estimates the full sum without bias. The replacement choice hashes the
-// item itself, so the result stays a deterministic function of the random numbers (PSSMLT primary samples).
+// seen/K (scale()), so the stored subset estimates the full sum without bias. The replacement choices come from
+// `salt`, one random number per reservoir drawn by its owner from its own random stream (PSSMLT: a primary sample,
+// so the result stays a deterministic function of the primary samples) - independent of the items themselves, as
+// Algorithm R needs (hashing the item's position made the choice a fixed function of the path).
 constexpr int LOCAL_VERTICES=16, MLT_SPLATS=32;
-SG unsigned reservoirSlot(V p,unsigned seen) {
-    return hash32(__float_as_uint(p.x)*0x9e3779b9u^__float_as_uint(p.y)*0x85ebca6bu^__float_as_uint(p.z)*0xc2b2ae35u^seen*0x27d4eb2fu)%seen;
-}
+SG unsigned reservoirSlot(unsigned salt,unsigned seen) { return hash32(salt^hash32(seen*0x27d4eb2fu+0x9e3779b9u))%seen; }
+SG unsigned saltOf(float u) { return hash32(__float_as_uint(u)*0x85ebca6bu+0xc2b2ae35u); }
 template<int K> struct LocalVertices {
-    Vertex v[K]; int n=0, seen=0;
+    Vertex v[K]; int n=0, seen=0; unsigned salt=0;
     void vertex(const Vertex& x) {
         ++seen;
         if (n<K) { v[n++]=x; return; }
-        const unsigned j=reservoirSlot(x.p,unsigned(seen));
+        const unsigned j=reservoirSlot(salt,unsigned(seen));
         if (j<unsigned(K)) v[j]=x;
     }
     int count() const { return n; }
@@ -675,11 +764,11 @@ template<int K> struct LocalVertices {
     int subsampled() const { return seen>K?seen-K:0; }     // vertices represented by others (reported only)
 };
 template<int N> struct SplatList {
-    Splat s[N]; int n=0, seen=0, subsampled=0, subsampledVertices=0;
+    Splat s[N]; int n=0, seen=0, subsampled=0, subsampledVertices=0; unsigned salt=0;
     void splat(const Splat& x) {
         ++seen;
         if (n<N) { s[n++]=x; return; }
-        const unsigned j=reservoirSlot(vec(x.x,x.y,x.rgb.x),unsigned(seen));
+        const unsigned j=reservoirSlot(salt,unsigned(seen));
         if (j<unsigned(N)) s[j]=x;
     }
     float scale() const { return seen>N?float(seen)/float(N):1.f; }
@@ -705,6 +794,7 @@ template<class T,class S> float mltEvaluate(const T& tracer,const Lights& L,cons
     const float px=-cam.margin+ps.next()*(cam.W+2.f*cam.margin), py=-cam.margin+ps.next()*(cam.H+2.f*cam.margin);
     LocalVertices<LOCAL_VERTICES> own;
     SplatList<MLT_SPLATS-1> splats;
+    own.salt=saltOf(ps.next()); splats.salt=saltOf(ps.next());     // reservoir choices: primary samples too
     PairSink<LocalVertices<LOCAL_VERTICES>,SplatList<MLT_SPLATS-1>> sink{&own,&splats};
     lightSubpath(tracer,L,cam,ps,w,cfg,sink);
     NoMerger nm;
@@ -750,7 +840,7 @@ template<class T,class S> V sppmCamera(const T& tracer,const Lights& L,const Cam
         st.carry=0.f;
         if (ev==VERTEX && !hi.medium && kind(hi.sf.material)==5 && hi.front && st.specular)
             direct=direct+toRgb(st.beta*spec(hi.sf.emission,st.w),st.w);
-        if (ev==SPECULAR) { if (!specularEvent(st,hi,rng)) break; continue; }
+        if (ev==SPECULAR) { NoSplit ns; if (!specularEvent(st,hi,rng,ns)) break; continue; }   // one visible point per pixel
         {
             Illum il;
             if (illuminate(L,hi.p,rng,st.w,il) && (il.finite || !st.media.current)) {
@@ -773,7 +863,8 @@ template<class T,class S> V sppmCamera(const T& tracer,const Lights& L,const Cam
                     bool delta=false;            // went through dielectric / film reflections (light sampling cannot)
                     while (e2==SPECULAR && hi.medium) {
                         probe.carry=0.f;
-                        if (!specularEvent(probe,h2,rng)) { e2=DEAD; break; }
+                        NoSplit ns;
+                        if (!specularEvent(probe,h2,rng,ns)) { e2=DEAD; break; }
                         delta=true;
                         e2=advance(tracer,probe,rng,h2);
                     }
@@ -816,13 +907,15 @@ template<class T,class S,class D> void sppmPhoton(const T& tracer,const Lights& 
     st.o=e.origin; st.d=e.dir; st.w=w; st.media={e.medium,0u}; st.len=1; st.finite=e.finite; st.light=true;
     st.beta=e.Le*((e.finite?e.cosLight:1.f)/e.emissionPdfW);
     Hitinfo hi;
+    SplitStack<NW-1> pending;                // photons split per wavelength at dispersive refractions
+    unsigned x=0;
     for (;;) {
         const Event ev=advance(tracer,st,rng,hi);
-        if (ev==ESCAPE || ev==DEAD) break;
+        if (ev==ESCAPE || ev==DEAD) { if (pending.pop(st,x)) continue; break; }
         st.carry=0.f;
-        if (ev==SPECULAR) { if (!specularEvent(st,hi,rng)) break; continue; }
+        if (ev==SPECULAR) { if (!specularEvent(st,hi,rng,pending)) { if (pending.pop(st,x)) continue; break; } continue; }
         if (!hi.medium && st.len>1) deposit(hi,st);
-        if (!scatter(st,hi,rng,cfg)) break;
+        if (!scatter(st,hi,rng,cfg)) { if (pending.pop(st,x)) continue; break; }
     }
 }
 // Flux a photon at a surface vertex adds to a visible point (pure BSDF value: photon power is per area).

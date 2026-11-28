@@ -1,0 +1,3 @@
+# cellar: lantern lower, fox beside it, closer camera
+go-d|18000|tp @s 2006 172 1206 0 20|20
+cellar|18000|setblock 2006 165 1206 minecraft:chain;setblock 2006 164 1206 minecraft:lantern[hanging=true];kill @e[type=fox,distance=..30];summon minecraft:fox 2007.3 161.07 1208.0 {Sleeping:1b,NoAI:1b,Rotation:[140f,0f],PersistenceRequired:1b};tp @s 2004.0 161.0 1204.2 319 -10.6|10

@@ -110,19 +110,19 @@ final class PbrAtlas {
 
     static int defaultSpec(String name) {
         switch (name) {
-            case "iron_block": return spec(191, 230, 0);
-            case "gold_block": return spec(200, 231, 0);
+            // vanilla metals: their texture IS the metal colour, so LabPBR's "albedo as F0" (255); the predefined metals
+            case "gold_block": return spec(200, 255, 0);
             case "netherite_block": return spec(170, 255, 0);
-            case "light_weighted_pressure_plate": return spec(170, 231, 0);
+            case "light_weighted_pressure_plate": return spec(170, 255, 0);
         }
         if (name.contains("copper") && !name.contains("copper_ore") && !name.startsWith("raw_copper")) {
-            if (name.startsWith("exposed_")) return spec(150, 234, 0);
+            if (name.startsWith("exposed_")) return spec(150, 255, 0);
             if (name.startsWith("weathered_")) return spec(90, 30, 0);
             if (name.startsWith("oxidized_")) return spec(70, 20, 0);
-            return spec(180, 234, 0);
+            return spec(180, 255, 0);
         }
         if (IRON.contains(name) || name.startsWith("cauldron") || name.startsWith("hopper")
-                || name.startsWith("iron_door") || name.startsWith("lightning_rod")) return spec(150, 230, 0);
+                || name.startsWith("iron_door") || name.startsWith("lightning_rod")) return spec(150, 255, 0);
         if (name.startsWith("polished_") || name.startsWith("smooth_") || name.endsWith("_concrete")
                 || name.contains("quartz") && !name.contains("nether_quartz_ore")) return spec(150, 10, 0);
         if (name.endsWith("_glazed_terracotta")) return spec(220, 10, 0);
@@ -160,7 +160,7 @@ final class PbrAtlas {
         if (metal) return new Profile(base, .3f, .35f, 0, 0);
         if (name.endsWith("_ore") || name.startsWith("deepslate_") && name.endsWith("_ore") || name.equals("ancient_debris_side")
                 || name.equals("nether_gold_ore") || name.equals("nether_quartz_ore") || name.equals("gilded_blackstone")) {
-            int oreF0 = name.contains("gold") ? 231 : name.contains("diamond") ? 44 : name.contains("emerald") ? 15
+            int oreF0 = name.contains("gold") ? 255 : name.contains("diamond") ? 44 : name.contains("emerald") ? 15
                       : name.contains("quartz") ? 12 : name.contains("lapis") ? 12 : name.contains("redstone") ? 11 : 0;
             int oreSmooth = name.contains("gold") ? 175 : name.contains("diamond") || name.contains("emerald") ? 215
                           : name.contains("lapis") || name.contains("quartz") ? 150 : 90;

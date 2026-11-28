@@ -32,7 +32,10 @@ final class OfflineSettingsScreen extends GameOptionsScreen {
     OfflineSettingsScreen(Screen parent, RenderQueue.Job job, boolean readOnly) {
         super(parent, MinecraftClient.getInstance().options, Lang.text(readOnly ? "spectralgi.offline.title_view" : "spectralgi.offline.title"));
         this.job = job;
-        this.s = job != null ? job.settings : Settings.offlineDefaults();
+        // a job's settings are edited as a copy and written back on close only while the job is not rendering: a job
+        // that started while this screen was open kept rendering with the object being edited (budget, outputs and
+        // manifest could differ from what it started with)
+        this.s = job != null ? (readOnly ? job.settings : job.settings.copy()) : Settings.offlineDefaults();
         this.readOnly = readOnly;
     }
 
@@ -211,7 +214,10 @@ final class OfflineSettingsScreen extends GameOptionsScreen {
     @Override
     public void close() {
         if (readOnly) { super.close(); return; }
-        if (job != null) RenderQueue.save(job); else Settings.saveOfflineDefaults(s);
+        if (job != null) {
+            if (job.status.equals("rendering")) SpectralClient.LOG.info("Job {} started rendering while its settings were open: changes discarded", job.id);
+            else { job.settings = s; RenderQueue.save(job); }
+        } else Settings.saveOfflineDefaults(s);
         super.close();
     }
 }

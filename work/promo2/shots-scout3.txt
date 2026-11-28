@@ -1,0 +1,9 @@
+# scout 3: jagged peaks from above the trees, frozen peaks
+peaksB-0|11600|tp @s 827 215 3011 0 14|30
+peaksB-90|11600|tp @s 827 215 3011 90 14|6
+peaksB-180|11600|tp @s 827 215 3011 180 14|6
+peaksB-270|11600|tp @s 827 215 3011 270 14|6
+frozen-0|11600|spreadplayers -133 2979 0 1 false @s;tp @s ~ ~14 ~ 0 10|30
+frozen-90|11600|tp @s ~ ~ ~ 90 10|6
+frozen-180|11600|tp @s ~ ~ ~ 180 10|6
+frozen-270|11600|tp @s ~ ~ ~ 270 10|6

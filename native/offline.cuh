@@ -39,20 +39,68 @@ SG bool dispersive(unsigned from,unsigned to) {
     const bool solid=OFF.dispersion && (a==1 || a==2 || a==6 || b==1 || b==2 || b==6);
     return water || solid;
 }
-// used: the normal the interface was actually solved with (the wave normal, or the face where it fell back).
-SG Interface interfaceSpectralN(V dir,V ng,V point,unsigned material,Boundary b,float lambda,float time,V& used) {
-    V face=dot3(dir,ng)<0.f?ng:-ng;
-    V optical=kind(material)==3?waterNormalAt(face,point,time):face;
-    const float ni=b.from?spectralIndex(b.from,lambda):1.f, nt=b.to?spectralIndex(b.to,lambda):1.f;
-    Interface f=solveInterface(dir,optical,ni,nt);
-    used=optical;
-    if(dot3(dir,optical)>-.001f || dot3(f.reflected,face)<=0.f || (f.fresnel<1.f && dot3(f.refracted,face)>=0.f)) {
-        f=solveInterface(dir,face,ni,nt); used=face;
+// Water's wave normal, chosen reciprocally. A direction is "admissible" when it meets the wave normal of the side it
+// comes from head-on (dot < -1e-3); the interface is solved on the wave normal for admissible directions and on the
+// face otherwise, and an event (reflection or refraction) is only taken when its REVERSE - the outgoing direction
+// turned around - is admissible exactly when the incoming one was. The reverse then picks the same normal and retraces
+// the same pair with the same Fresnel factor, so camera paths, light paths and photons sample one and the same
+// interface: a BSDF and its adjoint share their support (Veach 1997, ch. 5). (The old rule fell back to the face when
+// a direction hit the back of a wave, which the reverse direction did not do: low sun entering the water had 31%
+// transmission one way and total reflection the other.) Events that fail the test are absorbed - grazing light on the
+// back of a wave, a mirror direction below the face: the masking a real wave does there.
+// (The wave normal of the other side of a face is exactly the negated one - waterNormal depends on the face only through
+// its sign - so the reverse test needs no second evaluation: -out comes from dir's side when out leaves on that side,
+// where it meets ns, and from the other side otherwise, where it meets -ns.)
+SG bool reverseAdmissible(V out,V face,V ns) {
+    return (dot3(out,face)>0.f?-dot3(out,ns):dot3(out,ns))<-1e-3f;
+}
+SG float interfaceIndex(unsigned m,float lambda) { return m?spectralIndex(m,lambda):1.f; }
+// The solved interface of one hit: the normal it was solved with (the wave normal, or the face), whether that was the
+// wave normal, and whether reflection / refraction may be taken (reciprocal choice above; no refraction at total
+// internal reflection); ns (the wave normal of dir's side, the face for other materials) for further wavelengths
+// (interfaceOnNormal). The face and the normal used follow from dir and ng (sideFace / sideNormal): the record stays as
+// small as the single normal it replaces (hit records live across traces).
+struct InterfaceSide { V ns; bool wave, water, rOk, tOk; };
+SG V sideFace(V dir,V ng) { return dot3(dir,ng)<0.f?ng:-ng; }
+SG V sideNormal(const InterfaceSide& s,V dir,V ng) { return s.wave?s.ns:sideFace(dir,ng); }
+SG Interface interfaceSpectralN(V dir,V ng,V point,unsigned material,Boundary b,float lambda,float time,InterfaceSide& side) {
+    const V face=sideFace(dir,ng);
+    const float ni=interfaceIndex(b.from,lambda), nt=interfaceIndex(b.to,lambda);
+    side.water=kind(material)==3;
+    if(!side.water) {
+        const Interface f=solveInterface(dir,face,ni,nt);
+        side.ns=face; side.wave=false; side.rOk=true; side.tOk=f.fresnel<1.f;
+        return f;
     }
+    const V ns=waterNormalAt(face,point,time);
+    side.ns=ns; side.wave=dot3(dir,ns)<-1e-3f;
+    const Interface f=solveInterface(dir,side.wave?ns:face,ni,nt);
+    side.rOk=reverseAdmissible(f.reflected,face,ns)==side.wave;
+    side.tOk=f.fresnel<1.f && reverseAdmissible(f.refracted,face,ns)==side.wave;
     return f;
 }
-SG Interface interfaceSpectral(V dir,V ng,V point,unsigned material,Boundary b,float lambda,float time) {
-    V used; return interfaceSpectralN(dir,ng,point,material,b,lambda,time,used);
+// Another wavelength on the same normal (dispersion: the normal choice depends on the direction only); tOk as above.
+SG Interface interfaceOnNormal(V dir,V ng,Boundary b,float lambda,const InterfaceSide& side,bool& tOk) {
+    const V face=sideFace(dir,ng);
+    const Interface f=solveInterface(dir,side.wave?side.ns:face,interfaceIndex(b.from,lambda),interfaceIndex(b.to,lambda));
+    tOk=f.fresnel<1.f && (!side.water || reverseAdmissible(f.refracted,face,side.ns)==side.wave);
+    return f;
+}
+// Wavelength splitting (dispersive refraction): band 0 = the packet's four wavelengths travel together, band 1..NW =
+// wavelength band-1 alone. A path of four wavelengths that refracts dispersively becomes four single-wavelength
+// branches, each refracted with its own index and carrying only its own channel (the other channels zero), weighted
+// (1-F_i)/(1-F_hero) against the hero's sampling of the event. Every branch is a path of its own wavelength sampled
+// with that wavelength's density, so its channel keeps the ordinary 1/NW share of the packet estimate - unlike the
+// collapse to the hero (x NW, the other three dropped: every caustic of a dispersive interface turned into one
+// saturated wavelength per path; under water that was all sunlight, relMSE 8.5x that without dispersion).
+// (Selects, not array indexing with a run-time lane: a dynamically indexed per-thread array lives in local memory,
+// which cost the path tracer 24% when the interface wavelength was read as w.l[lane].)
+SG float laneWavelength(const Wavelengths& w,int band) { return band<=1?w.l[0]:band==2?w.l[1]:band==3?w.l[2]:w.l[3]; }
+SG SP bandOnly(const SP& s,int lane) {
+    SP r;
+#pragma unroll
+    for(int i=0;i<NW;++i) r.v[i]=i==lane?s.v[i]:0.f;
+    return r;
 }
 
 // ---- spectral media
@@ -222,6 +270,9 @@ struct PathState {
     MneePlane mnee;       // with PATH_MNEE: the last vertex's manifold support
     V exit;               // with PATH_REFRACT1: where the path left the water
     float vcDVC;          // with PATH_MCAM: the VCM camera-path quantity dVC carried from that medium vertex (caustic MIS)
+    int band;             // 0: all wavelengths of the packet; 1..NW: a single-wavelength branch (wavelength splitting)
+    int fresh;            // after a split, at the next scattering vertex: 1 stop there, 2 the one branch going on (x NW)
+    int trailMark;        // guide training: trail entries this branch shares with the path it split from
 };
 constexpr unsigned PATH_BENT=1u, PATH_CAMERA=2u, PATH_LAST=4u, PATH_SPECULAR=8u;
 // Manifold sampling ownership: the last vertex was under water with manifold NEE on (16), and since then exactly
@@ -602,8 +653,17 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
         const float now=luminance(rgb), dl=now-trailLum; trailLum=now;
         if(dl!=0.f) for(int i=0;i<trailN;++i) trail[i].sum+=dl/trail[i].beta;
     };
+    auto recordTrail=[&](int from) {        // complete entries -> radiance guide (second moment: variance-aware)
+        for(int i=from;i<trailN;++i) if(trail[i].sum>0.f && trail[i].pdf>0.f) {
+            const float wl=trail[i].w*trail[i].sum;
+            guideRecord(trail[i].p,trail[i].d,OFF.guideSecondMoment?wl*wl/trail[i].pdf:wl/trail[i].pdf,GUIDE_RADIANCE);
+        }
+        trailN=min(trailN,from);
+    };
     while(top>0) {
         PathState s=stack[--top];
+        // a wavelength branch shares the trail up to its split; what the previous branch added after it is complete
+        if(train && s.trailMark<trailN) { distribute(); recordTrail(s.trailMark); }
         for(int events=0;;++events) {
             // no deterministic event cap: very long chains end by compensated roulette (unbiased)
             if(events>=4096) { if(random01(seed)>=.95f) break; s.beta=s.beta*(1.f/.95f); }
@@ -679,28 +739,74 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                         }
                     } else {
                         Boundary b=boundary(s.media,sf.material,front,sf.contact);
-                        // Fresnel per wavelength for the reflection weights; the hero decides.
-                        Interface f=interfaceSpectral(s.d,sf.ng,sf.point,sf.material,b,s.w.l[0],params.camera[C_TIME]);
+                        // Fresnel per wavelength for the reflection weights; the hero (or the branch's own wavelength)
+                        // decides; the normal is chosen reciprocally (interfaceSpectralN).
+                        InterfaceSide side;
+                        Interface f=interfaceSpectralN(s.d,sf.ng,sf.point,sf.material,b,laneWavelength(s.w,s.band),params.camera[C_TIME],side);
                         const bool disp=dispersive(b.from,b.to);
+                        const bool packet=s.band==0 && !singleWavelength(s.w);     // four wavelengths still together
+                        // VCM dVC through a specular vertex (caustic MIS of PT tiles): x |cos out| / |cos in| (geometric
+                        // normal), for reflection AND refraction - with wave normals a reflection changes the angle too
+                        auto dvc=[&](PathState& t,V out) {
+                            if(!(t.flags&PATH_MCAM)) return;
+                            const float cin=fabsf(dot3(sf.ng,s.d)), cout=fabsf(dot3(sf.ng,out));
+                            t.vcDVC*=cin>1e-6f?cout/cin:0.f;
+                        };
                         if(random01(seed)<f.fresnel) {
-                            if(disp && !singleWavelength(s.w))
+                            if(!side.rOk) break;                  // absorbed: the reverse would not make this choice
+                            if(disp && packet)
+                                #pragma unroll
                                 for(int i=1;i<NW;++i) {
-                                    const Interface fi=interfaceSpectral(s.d,sf.ng,sf.point,sf.material,b,s.w.l[i],params.camera[C_TIME]);
+                                    bool ok;
+                                    const Interface fi=interfaceOnNormal(s.d,sf.ng,b,s.w.l[i],side,ok);
                                     s.beta.v[i]*=fi.fresnel/fmaxf(f.fresnel,1e-6f);
                                 }
+                            dvc(s,f.reflected);
                             s.d=f.reflected;
                             s.flags&=~(PATH_MNEE|PATH_REFRACT1);   // a reflection: not a manifold path
                         } else {
-                            if(disp) terminateSecondary(s.w);
-                            if(s.flags&PATH_MCAM) {          // VCM dVC through a specular vertex: x |cos out| / |cos in|
-                                const float cin=fabsf(dot3(sf.ng,s.d)), cout=fabsf(dot3(sf.ng,f.refracted));
-                                s.vcDVC*=cin>1e-6f?cout/cin:0.f;
+                            if(!side.tOk) break;
+                            // manifold ownership of a refraction out through the water surface (same for every branch)
+                            const bool refract1=(s.flags&PATH_MNEE) && !(s.flags&PATH_REFRACT1) && kind(sf.material)==3 && kind(b.from)==3 && !b.to && fabsf(sf.ng.y)>.92f;
+                            V outDir=f.refracted; float outEta=f.eta;
+                            if(disp && packet) {
+                                if(OFF.waveSplit && s.depth==0 && b.next.current) {
+                                    // The camera's first chain ENTERING a medium (a pool seen from above, a window): the hero
+                                    // wavelength alone, x NW. Splitting here made every pixel behind the surface four full
+                                    // paths - each merging against the photon map - and cost more than its colour noise (equal
+                                    // time, pool from above: relMSE x1.6); a random wavelength instead of the hero lost the
+                                    // iterations' golden-ratio stratification of the hero (x1.3). The hero's photons are the
+                                    // lane-1 chain of the split light paths. Light paths, the way out of a medium (sky and sun
+                                    // glints seen from under water) and deeper vertices keep splitting. (The collapse is the
+                                    // pdf form, terminateSecondary, as for light paths, so a merge or connection of two
+                                    // collapsed ends compensates once - bidir::combined.)
+                                    terminateSecondary(s.w);
+                                } else if(OFF.waveSplit && top+NW-1<=OFFLINE_STACK) {
+                                    const int go=min(NW-1,int(random01(seed)*NW));   // the branch that goes on after its next vertex
+                                    // wavelength splitting: the other wavelengths continue as branches of their own
+                                    #pragma unroll
+                                    for(int i=1;i<NW;++i) {
+                                        bool ok;
+                                        const Interface fi=interfaceOnNormal(s.d,sf.ng,b,s.w.l[i],side,ok);
+                                        if(!ok) continue;                  // total reflection (or absorbed) for this wavelength
+                                        PathState t=s;
+                                        t.band=i+1; t.trailMark=trailN; t.fresh=i==go?2:1;
+                                        t.beta=bandOnly(s.beta,i)*((1.f-fi.fresnel)/fmaxf(1.f-f.fresnel,1e-6f)*fi.eta*fi.eta);
+                                        dvc(t,fi.refracted);
+                                        t.d=fi.refracted; t.media=b.next;
+                                        if(refract1) { t.flags|=PATH_REFRACT1; t.exit=sf.point; } else t.flags&=~(PATH_MNEE|PATH_REFRACT1);
+                                        t.flags|=PATH_BENT;
+                                        t.o=offsetPoint(sf.point,sf.ng,t.d);
+                                        if(!spZero(t.beta)) stack[top++]=t;
+                                    }
+                                    s.band=1; s.beta=bandOnly(s.beta,0); s.fresh=go==0?2:1;
+                                } else terminateSecondary(s.w);
                             }
-                            s.d=f.refracted; s.media=b.next;
-                            s.beta=s.beta*(f.eta*f.eta);         // radiance across the interface
-                            if((s.flags&PATH_MNEE) && !(s.flags&PATH_REFRACT1) && kind(sf.material)==3 && kind(b.from)==3 && !b.to && fabsf(sf.ng.y)>.92f) {
-                                s.flags|=PATH_REFRACT1; s.exit=sf.point;
-                            } else s.flags&=~(PATH_MNEE|PATH_REFRACT1);
+                            dvc(s,outDir);
+                            s.d=outDir; s.media=b.next;
+                            s.beta=s.beta*(outEta*outEta);       // radiance across the interface
+                            if(refract1) { s.flags|=PATH_REFRACT1; s.exit=sf.point; }
+                            else s.flags&=~(PATH_MNEE|PATH_REFRACT1);
                         }
                         s.flags|=PATH_BENT;
                     }
@@ -809,6 +915,9 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
             // ---- continuation: splitting x roulette, realised by stochastic rounding (unbiased)
             ++s.depth;
             if(OFF.maxDepth>0 && s.depth>=OFF.maxDepth) s.flags|=PATH_LAST;
+            // wavelength branches: evaluated at this vertex (light sampling, merging above), then only the chosen one
+            // goes on, x NW (unbiased: each one with probability 1/NW)
+            if(s.fresh) { const bool goOn=s.fresh==2; s.fresh=0; if(!goOn) break; s.beta=s.beta*float(NW); }
             float q=splitHere;
             if(s.depth>=OFF.rrDepth) q*=fminf(1.f,spMax(s.beta));
             q=fminf(q,float(1+min(budget,OFFLINE_STACK-top)));
@@ -870,12 +979,6 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
             if(!continued) break;
         }
     }
-    if(train) {
-        distribute();
-        for(int i=0;i<trailN;++i) if(trail[i].sum>0.f && trail[i].pdf>0.f) {
-            const float wl=trail[i].w*trail[i].sum;
-            guideRecord(trail[i].p,trail[i].d,OFF.guideSecondMoment?wl*wl/trail[i].pdf:wl/trail[i].pdf,GUIDE_RADIANCE);   // second moment (variance-aware)
-        }
-    }
+    if(train) { distribute(); recordTrail(0); }
     return rgb;
 }

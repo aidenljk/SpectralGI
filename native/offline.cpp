@@ -176,6 +176,9 @@ static std::vector<F4> cSum, cSq, cAlb, cNor;
 static std::vector<std::thread> workers;
 static std::atomic<bool> stopWorkers{false};
 static std::atomic<unsigned> nextPass{0};
+// A resumed job's CPU passes continue at the count saved with its checkpoint: new seeds (no sample of the first run is
+// taken again - that doubled the counts without new information) and the merging radius schedule goes on.
+static unsigned passBase=0;
 static std::atomic<unsigned> arrived{0};        // path tracing: workers done with the current pass (generation barrier)
 static std::mutex readLock;
 static std::thread advancedThread;
@@ -259,7 +262,7 @@ static void aovPass(int threads) {
             for (int k=0;k<32;++k) {
                 const bidir::Event ev=bidir::advance(EmbreeTracer{},st,rng,hi);
                 if (ev==bidir::ESCAPE || ev==bidir::DEAD) break;
-                if (ev==bidir::SPECULAR) { st.carry=0.f; if (!bidir::specularEvent(st,hi,rng)) break; continue; }
+                if (ev==bidir::SPECULAR) { st.carry=0.f; bidir::NoSplit ns; if (!bidir::specularEvent(st,hi,rng,ns)) break; continue; }
                 if (hi.medium) { st.o=hi.p; st.carry=0.f; continue; }
                 const Bsdf& m=hi.sc.bsdf;
                 const V a=m.diffuse+specularAlbedo(m.f0,sqrtf(m.alpha),fabsf(dot3(m.ns,hi.sc.wo)));
@@ -296,9 +299,10 @@ static void advancedDriver(int threads) {
       for (auto& n : cNor) if (n.w>0) n.w=1.f; }
     const int mode=cpuOffline.integrator;
     const unsigned seed=hash32(cpuOffline.seed*0x9e3779b9u+0x7f4a7c15u);
+    const int first=int(nextPass.load());          // 0, or the passes of the run a checkpoint was saved from
     if (mode==2 || mode==3 || mode==4) {
         std::vector<V> img;
-        for (int it=0; !stopWorkers.load(); ++it) {
+        for (int it=first; !stopWorkers.load(); ++it) {
             bidir::vcmIteration(EmbreeTracer{},L,cam,mode-2,it,hash32(seed+unsigned(it)),threads,img,stopWorkers);
             if (stopWorkers.load()) break;
             std::lock_guard<std::mutex> guard(readLock);
@@ -450,6 +454,7 @@ void cpuStop() {
 }
 
 int cpuPasses() { return int(nextPass.load()); }
+void cpuResumeAt(unsigned passes) { passBase=passes; }
 void cpuOverflow(unsigned* out) { for (int k=0;k<4;++k) out[k]=cpuDrops[k].load(); }
 size_t vertexBytes() { return sizeof(bidir::Vertex); }
 size_t visibleBytes() { return sizeof(bidir::VisiblePoint); }
@@ -500,7 +505,7 @@ void cpuStart(CpuScene&& scene,int threads,const std::string& dir) {
     }
     if (lo.x>hi.x) { lo=gray(-1.f); hi=gray(1.f); }
     sceneCenter=(lo+hi)*.5f; sceneRadius=fmaxf(1.f,.5f*sqrtf(dot3(hi-lo,hi-lo))*1.01f);
-    stopWorkers=false; nextPass=0; arrived=0;
+    stopWorkers=false; nextPass=passBase; arrived=0; passBase=0;
     for (auto& d : cpuDrops) d=0;                   // counts describe this job only
     const unsigned n=unsigned(std::max(1,threads));
     if (cpuOffline.integrator>=2) advancedThread=std::thread(advancedDriver,int(n));

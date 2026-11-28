@@ -138,11 +138,14 @@ public final class RenderQueue {
             Path props = tmp.resolve("job.properties");
             if (!Files.isRegularFile(props)) throw new IOException("not a SpectralGI job export (job.properties missing)");
             try (Reader in = Files.newBufferedReader(props)) { p.load(in); }
-            String base = p.getProperty("id", "imported").replaceAll("[^A-Za-z0-9._-]", "_");
+            // the id names files and folders (queue/<id>.job, renders/<id>/, imported/<id>): letters, digits, '-' and
+            // '_' only - a '.' let an id like ".." resolve to the parent folder and the import overwrite files there
+            String base = safeId(p.getProperty("id", "imported"));
             String id = base;
             for (int n = 2; Files.exists(QUEUE.resolve(id + ".job")) || jobExists(id); ++n) id = base + "-" + n;
             Files.createDirectories(IMPORTED);
             Path scene;
+            if (!IMPORTED.resolve(id).normalize().getParent().equals(IMPORTED.normalize())) throw new IOException("bad job id " + id);
             if (folder) {
                 scene = IMPORTED.resolve(id);
                 Path src = tmp.resolve("scene");
@@ -168,6 +171,19 @@ public final class RenderQueue {
         }
     }
     private static boolean jobExists(String id) { return jobs.stream().anyMatch(j -> j.id.equals(id)); }
+    /** A file-name-safe job id (letters, digits, '-', '_'; never empty, never a path). */
+    static String safeId(String raw) {
+        String s = raw == null ? "" : raw.replaceAll("[^A-Za-z0-9_-]", "_");
+        return s.isEmpty() || s.chars().allMatch(c -> c == '_') ? "imported" : s;
+    }
+    /** base, or base-2, base-3, ... when a job or an output folder of that id exists already (ids made from the clock
+     *  collided when two photos were taken within one second). */
+    static synchronized String uniqueId(String base) {
+        if (jobs.isEmpty()) load();
+        String id = base;
+        for (int n = 2; Files.exists(QUEUE.resolve(id + ".job")) || Files.exists(RENDERS.resolve(id)) || jobExists(id); ++n) id = base + "-" + n;
+        return id;
+    }
 
     static synchronized void remove(Job job) {
         jobs.remove(job);
@@ -272,7 +288,7 @@ public final class RenderQueue {
     /** Renders one still: progressive passes until the sample budget, time limit or noise threshold. */
     public static void renderPhoto(Job job) throws IOException {
         SceneSnapshot scene = SceneSnapshot.load(job.scene);
-        OfflineSettings s = job.settings;
+        OfflineSettings s = job.settings.copy();            // what this run uses, whatever an open editor does
         int w = s.width > 0 ? s.width : scene.width, h = s.height > 0 ? s.height : scene.height;
         scene.camera[13] = (float)w / h;
         job.exposure = scene.exposure;
@@ -300,8 +316,8 @@ public final class RenderQueue {
      * same sums, so the result equals an uninterrupted run of the same length.
      */
     static final class Checkpoint {
-        static final int MAGIC = 0x53474350, VERSION = 1;
-        ByteBuffer sum, sq, alb, nor; int pass, iteration; double seconds;
+        static final int MAGIC = 0x53474350, VERSION = 2;       // 2: + CPU passes (1 is still read)
+        ByteBuffer sum, sq, alb, nor; int pass, iteration, cpuPasses = -1; double seconds;
 
         static Path file(Job job) { return job.output().resolve("checkpoint.bin"); }
         /** Settings that do not change the estimate (stop conditions, outputs, denoiser) are not part of it: a new stop
@@ -329,6 +345,7 @@ public final class RenderQueue {
                         new java.util.zip.GZIPOutputStream(Files.newOutputStream(tmp), 1 << 16)))) {
                     out.writeInt(MAGIC); out.writeInt(VERSION); out.writeUTF(signature(s, w, h));
                     out.writeInt(pass); out.writeInt(iteration); out.writeDouble(seconds);
+                    out.writeInt(s.devices != OfflineSettings.Devices.GPU ? NativeBridge.offlineCpuPasses() : 0);
                     for (ByteBuffer b : new ByteBuffer[]{sum, sq, alb, nor}) { byte[] a = new byte[w * h * 16]; b.duplicate().clear().get(a); out.write(a); }
                 }
                 Files.move(tmp, file(job), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
@@ -341,11 +358,14 @@ public final class RenderQueue {
             if (!Files.isRegularFile(f)) return null;
             try (java.io.DataInputStream in = new java.io.DataInputStream(new java.io.BufferedInputStream(
                     new java.util.zip.GZIPInputStream(Files.newInputStream(f), 1 << 16)))) {
-                if (in.readInt() != MAGIC || in.readInt() != VERSION) return null;
+                if (in.readInt() != MAGIC) return null;
+                final int version = in.readInt();
+                if (version < 1 || version > VERSION) return null;
                 String stored = in.readUTF();
                 if (!stored.equals(signature(s, w, h)) && !stored.equals(legacySignature(s, w, h)) && !stored.equals(fullSignature(s, w, h))) return null;
                 Checkpoint c = new Checkpoint();
                 c.pass = in.readInt(); c.iteration = in.readInt(); c.seconds = in.readDouble();
+                if (version >= 2) c.cpuPasses = in.readInt();
                 ByteBuffer[] b = new ByteBuffer[4];
                 for (int i = 0; i < 4; ++i) { byte[] a = new byte[w * h * 16]; in.readFully(a); b[i] = direct(w, h); b[i].put(a).flip(); }
                 c.sum = b[0]; c.sq = b[1]; c.alb = b[2]; c.nor = b[3];
@@ -376,7 +396,12 @@ public final class RenderQueue {
         final boolean gpu = s.devices != OfflineSettings.Devices.CPU;
         final boolean cpu = s.devices != OfflineSettings.Devices.GPU;
         if (!gpu) NativeBridge.offlineAov();                  // AOVs + motion for the denoisers (image stays CPU-only)
-        if (cpu) NativeBridge.offlineCpuStart(Math.max(1, Runtime.getRuntime().availableProcessors() - 2));
+        if (cpu) {
+            // a resumed job's CPU passes continue where they stopped (new seeds; radius schedule of CPU VCM / PPM goes
+            // on). Checkpoints without the CPU count: the GPU pass count, which is at least the CPU's in GPU + CPU runs.
+            NativeBridge.offlineCpuResume(cp == null ? 0 : cp.cpuPasses >= 0 ? cp.cpuPasses : cp.pass);
+            NativeBridge.offlineCpuStart(Math.max(1, Runtime.getRuntime().availableProcessors() - 2));
+        }
         try {
             return progressiveLoop(job, w, h, s, sum, sq, start, tile, gpu, cpu, bidirectional, cp != null ? cp.pass : 0);
         } finally {
@@ -562,7 +587,9 @@ public final class RenderQueue {
         ExrWriter.write(dir.resolve("albedo.exr"), w, h, acc.albedo());
         ExrWriter.write(dir.resolve("normal.exr"), w, h, acc.normal());
         float[] shown = acc.beauty();
-        if (s.denoiser == OfflineSettings.Denoiser.OIDN) {
+        // a still has no previous frame: the temporal denoiser (cinema) means the single-frame one here (it used to be
+        // accepted and silently skipped)
+        if (s.denoiser != OfflineSettings.Denoiser.NONE) {
             float[] out = denoise(w, h, acc.beauty(), acc.albedo(), acc.normal());
             ExrWriter.write(dir.resolve("denoised.exr"), w, h, out);
             shown = out;

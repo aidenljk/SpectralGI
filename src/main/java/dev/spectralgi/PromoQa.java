@@ -20,6 +20,8 @@ final class PromoQa {
     private PromoQa() {}
     static final String FILE = System.getProperty("spectralgi.qaPromo", "");
     static final boolean ENABLED = !FILE.isEmpty();
+    /** -Dspectralgi.qaPromoScout=true: real-time screenshots only (no RTX OFF shot, no snapshot) - to look for views. */
+    static final boolean SCOUT = Boolean.getBoolean("spectralgi.qaPromoScout");
     private record Shot(String name, int time, String[] commands, int settleMs, int recordMs) {}
     private static List<Shot> shots;
     private static int index, frame, state, lastCount = -1;
@@ -83,12 +85,14 @@ final class PromoQa {
                 if ((since(start) * 1000 >= s.settleMs() && since(stableSince) > 2.0) || since(start) * 1000 > s.settleMs() + 30000) { state = 2; frame = 0; phase = System.nanoTime(); }
             }
             case 2 -> {                    // vanilla ("RTX OFF")
+                if (SCOUT) { state = 3; frame = 0; phase = System.nanoTime(); return; }
                 if (frame == 1) SpectralClient.setEnabled(false);
                 if (frame > 3 && since(phase) > 1.5) { screenshot(client, s.name() + "-off.png"); SpectralClient.setEnabled(true); state = 3; frame = 0; phase = System.nanoTime(); }
             }
             case 3 -> {                    // real time, after the history converged
                 if (since(phase) > 5.0) {
                     screenshot(client, s.name() + "-rt.png");
+                    if (SCOUT) { ++index; state = 0; return; }
                     if (s.recordMs() > 0) {
                         try {
                             Cinema.startRecording(12, 1280, 800);

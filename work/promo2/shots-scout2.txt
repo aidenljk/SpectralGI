@@ -1,0 +1,9 @@
+# scout 2: cherry grove and jagged peaks, four directions, late afternoon
+cherry-0|11600|spreadplayers 1275 451 0 1 false @s;tp @s ~ ~10 ~ 0 12|25
+cherry-90|11600|tp @s ~ ~ ~ 90 12|6
+cherry-180|11600|tp @s ~ ~ ~ 180 12|6
+cherry-270|11600|tp @s ~ ~ ~ 270 12|6
+peaks-0|11600|spreadplayers 827 3011 0 1 false @s;tp @s ~ ~8 ~ 0 12|25
+peaks-90|11600|tp @s ~ ~ ~ 90 12|6
+peaks-180|11600|tp @s ~ ~ ~ 180 12|6
+peaks-270|11600|tp @s ~ ~ ~ 270 12|6

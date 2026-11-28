@@ -92,8 +92,10 @@ SG void decodeSpec(unsigned s,V albedo,V& diffuse,V& f0,float& alpha,float& tran
     float rough=1.f-(s&255u)*(1.f/255.f);
     alpha=fmaxf(rough,.045f); alpha*=alpha;
     int g=(s>>8)&255, b=(s>>16)&255;
+    // metals: 230..237 predefined (their N, K reflectance TINTED by the albedo, as LabPBR specifies: the albedo then
+    // tints the reflections instead of shading diffusely), 238..255 albedo as F0
     if(g<230) { f0=gray(g*(1.f/255.f)); diffuse=albedo; }
-    else { f0=g<=237?labMetal(g):albedo; diffuse=gray(0.f); }
+    else { f0=g<=237?labMetal(g)*albedo:albedo; diffuse=gray(0.f); }
     translucency=b>=65?.5f*(b-65)*(1.f/190.f):0.f;
 }
 // Medium beyond a face shared by two adjacent transmissive blocks (see boundary()). The mod writes it
@@ -129,8 +131,10 @@ SG Surface unpack(Hit h,V origin,V dir) {
         return s;
     }
     if(k==1 || k==2) {
-        // Glass frame/streak texels (alpha 255) are an opaque film; stained glass
-        // interiors (alpha ~0.4-0.64) stay dielectric and tint by absorption instead.
+        // Glass, glass panes and stained glass (panes' edge strips included) are clean dielectrics:
+        // vanilla's frame/streak texels are ignored (they read as an opaque white grid), stained
+        // glass tints by absorption. Only tinted glass keeps its frame texels (alpha > .7) as film.
+        if(m!=TINTED_GLASS) return s;
         s.coverage=sat((texAlpha-.7f)*(1.f/.3f));
         if(s.coverage<=0.f) return s;
     }

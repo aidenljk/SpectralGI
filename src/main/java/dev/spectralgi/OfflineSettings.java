@@ -132,10 +132,11 @@ public final class OfflineSettings {
             s.denoiser = Denoiser.valueOf(p.getProperty("denoiser", s.denoiser.name()));
             s.devices = Devices.valueOf(p.getProperty("devices", s.devices.name()));
         } catch (IllegalArgumentException ignored) {}
-        // Files from before the mode existed: a non-default integrator was chosen by hand (stays manual), the old
-        // default (path tracing) becomes Adaptive.
+        // Files from before the mode existed keep what they were set up with: their integrator, by hand (turning old
+        // path-tracing jobs into Adaptive ones made a re-render of an old job a different estimator under the same
+        // name). New jobs get Adaptive from the defaults (photo()).
         String mode = p.getProperty("mode");
-        s.adaptive = mode != null ? mode.equals("ADAPTIVE") : s.integrator == Integrator.PATH;
+        s.adaptive = mode != null && mode.equals("ADAPTIVE");
         s.adaptiveMerging = b(p, "adaptiveMerging", s.adaptiveMerging);
         s.adaptiveForce = i(p, "adaptiveForce", 0);
         s.strict = b(p, "strict", s.strict); s.samples = i(p, "samples", s.samples); s.timeLimit = i(p, "timeLimit", s.timeLimit);

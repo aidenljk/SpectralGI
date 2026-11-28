@@ -1,0 +1,13 @@
+# scout 4: meadow, flower forest, birch forest at golden hour
+meadow-0|11700|spreadplayers 987 835 0 1 false @s;tp @s ~ ~10 ~ 0 8|30
+meadow-90|11700|tp @s ~ ~ ~ 90 8|6
+meadow-180|11700|tp @s ~ ~ ~ 180 8|6
+meadow-270|11700|tp @s ~ ~ ~ 270 8|6
+flower-0|11700|spreadplayers 1947 1187 0 1 false @s;tp @s ~ ~10 ~ 0 8|30
+flower-90|11700|tp @s ~ ~ ~ 90 8|6
+flower-180|11700|tp @s ~ ~ ~ 180 8|6
+flower-270|11700|tp @s ~ ~ ~ 270 8|6
+birch-0|11700|spreadplayers 2331 1187 0 1 false @s;tp @s ~ ~10 ~ 0 8|30
+birch-90|11700|tp @s ~ ~ ~ 90 8|6
+birch-180|11700|tp @s ~ ~ ~ 180 8|6
+birch-270|11700|tp @s ~ ~ ~ 270 8|6

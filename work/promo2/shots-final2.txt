@@ -1,0 +1,7 @@
+# final capture 2 (radius 12): aquarium, cellar, cherry grove, lake
+go-c|9000|tp @s 1948 72 1225 0 20|25
+aqua|9000|fill 1944 65 1234 1954 71 1241 minecraft:air;kill @e[type=!player,distance=..40];fill 1944 64 1234 1954 64 1241 minecraft:sand;fill 1946 65 1236 1949 65 1239 minecraft:spruce_planks;fill 1946 66 1236 1949 69 1239 minecraft:glass hollow;fill 1947 69 1237 1948 69 1238 minecraft:air;fill 1947 67 1237 1948 68 1238 minecraft:water;setblock 1948 67 1238 minecraft:seagrass;setblock 1947 67 1237 minecraft:sea_pickle[pickles=3,waterlogged=true];summon minecraft:axolotl 1947.6 67.1 1237.6 {NoAI:1b,Variant:0,Rotation:[160f,0f],PersistenceRequired:1b};summon minecraft:tropical_fish 1948.3 68.0 1238.2 {NoAI:1b,Variant:65536,Rotation:[250f,0f],PersistenceRequired:1b};summon minecraft:cat 1951.6 65.0 1237.9 {NoAI:1b,Sitting:1b,variant:"minecraft:calico",Rotation:[90f,0f],PersistenceRequired:1b};tp @s 1950.6 66.4 1233.2 13.4 4|15
+go-d|18000|tp @s 2006 172 1206 0 20|20
+cellar|18000|tp @s 2003.0 162.0 1203.0 320.2 -5|10
+cherry|11600|tp @s 1275.5 95 450.5 180 12|35
+lake|12100|tp @s 988.5 106 835.5 270 12|35

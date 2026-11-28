@@ -1,0 +1,8 @@
+# final capture: aquarium (two sun times), cellar, cherry grove, sunset lake
+go-c|9000|tp @s 1948 72 1225 0 20|25
+aqua-a|9000|fill 1945 65 1235 1952 70 1240 minecraft:air;kill @e[type=!player,distance=..40];fill 1946 65 1236 1950 65 1239 minecraft:spruce_planks;fill 1946 66 1236 1950 69 1239 minecraft:glass hollow;fill 1947 69 1237 1949 69 1238 minecraft:air;fill 1947 67 1237 1949 68 1238 minecraft:water;setblock 1949 67 1238 minecraft:seagrass;setblock 1947 67 1237 minecraft:sea_pickle[pickles=3,waterlogged=true];setblock 1949 67 1237 minecraft:tube_coral_fan[waterlogged=true];summon minecraft:axolotl 1948.0 67.1 1237.5 {NoAI:1b,Variant:0,Rotation:[90f,0f],PersistenceRequired:1b};summon minecraft:tropical_fish 1948.6 68.0 1238.2 {NoAI:1b,Variant:65536,Rotation:[200f,0f],PersistenceRequired:1b};summon minecraft:cat 1944.3 65.0 1238.0 {NoAI:1b,Sitting:1b,variant:"minecraft:calico",Rotation:[270f,0f],PersistenceRequired:1b};tp @s 1944.0 66.6 1232.5 318 6|15
+aqua-b|4000|tp @s 1944.0 66.6 1232.5 318 6|8
+go-d|18000|tp @s 2006 172 1206 0 20|25
+cellar|18000|tp @s 2004.0 162.1 1203.6 325 -8|10
+cherry|11600|tp @s 1275.5 95 450.5 180 12|30
+lake|11900|tp @s 988.5 106 835.5 270 12|30

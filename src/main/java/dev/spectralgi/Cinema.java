@@ -44,7 +44,9 @@ final class Cinema {
 
     static void startRecording(int radius, int width, int height) throws IOException {
         if (stream != null) return;
-        String name = "rec-" + java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
+        final String base0 = "rec-" + java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
+        String name = base0;
+        for (int n = 2; Files.exists(RECORDINGS.resolve(name)); ++n) name = base0 + "-" + n;     // two within a second
         recording = RECORDINGS.resolve(name);
         Files.createDirectories(recording);
         SceneSnapshot base = SceneSnapshot.capture(radius, width, height, ENTITY_ROWS);
@@ -196,10 +198,14 @@ final class Cinema {
         Keyframe k0 = keys.get(Math.max(0, i - 1)), k3 = keys.get(Math.min(n - 1, i + 2));
         double span = Math.max(1e-6, k2.time() - k1.time()), t = Math.min(1, Math.max(0, (time - k1.time()) / span));
         if (n == 1) t = 0;
+        // yaw unwrapped around k1 (179 -> -179 is a 2 degree turn, not 358 degrees the long way round)
+        double y1 = k1.yaw(), y0 = y1 + wrap(k0.yaw() - y1), y2 = y1 + wrap(k2.yaw() - y1), y3 = y2 + wrap(k3.yaw() - y2);
         return new double[]{catmull(k0.x(), k1.x(), k2.x(), k3.x(), t), catmull(k0.y(), k1.y(), k2.y(), k3.y(), t),
-                            catmull(k0.z(), k1.z(), k2.z(), k3.z(), t), catmull(k0.yaw(), k1.yaw(), k2.yaw(), k3.yaw(), t),
+                            catmull(k0.z(), k1.z(), k2.z(), k3.z(), t), catmull(y0, y1, y2, y3, t),
                             catmull(k0.pitch(), k1.pitch(), k2.pitch(), k3.pitch(), t), catmull(k0.fov(), k1.fov(), k2.fov(), k3.fov(), t)};
     }
+    /** An angle difference in degrees mapped to (-180, 180]. */
+    private static double wrap(double d) { d = ((d + 180) % 360 + 360) % 360 - 180; return d == -180 ? 180 : d; }
 
     /** Rewrites the camera basis of `block` for a keyframe pose (yaw/pitch in degrees, Minecraft convention). */
     static void applyPose(float[] block, double[] pose, double originX, double originZ) {
@@ -237,10 +243,13 @@ final class Cinema {
         List<Keyframe> track = readTrack(dir);
         List<TimedPatch> textures = readTextures(dir);          // entity textures that appeared while recording
         int texturesApplied = 0;
-        OfflineSettings s = job.settings;
+        OfflineSettings s = job.settings.copy();            // what this run uses, whatever an open editor does
         int w = s.width > 0 ? s.width : base.width, h = s.height > 0 ? s.height : base.height;
         base.upload();
-        float duration = !track.isEmpty() ? track.get(track.size() - 1).time() : frames.isEmpty() ? 0 : frames.get(frames.size() - 1).time();
+        // a track of one key is a fixed camera over the whole recording (its time alone cut the clip to one frame)
+        float duration = track.size() >= 2 ? track.get(track.size() - 1).time()
+                : !frames.isEmpty() ? Math.max(frames.get(frames.size() - 1).time(), track.isEmpty() ? 0 : track.get(0).time())
+                : track.isEmpty() ? 0 : track.get(0).time();
         int count = Math.max(1, (int)Math.floor(duration * s.fps) + 1);
         float[] previous = null;
         double previousOx = 0, previousOz = 0;
@@ -311,6 +320,8 @@ final class Cinema {
                 shown = RenderQueue.denoise(w, h, acc.beauty(), acc.albedo(), acc.normal());
             }
             if (s.png) RenderQueue.writePng(out.resolve(name + ".png"), w, h, shown, cameraFrame != null ? cameraFrame.exposure() : base.exposure);
+            // without PNGs the denoised frames are delivered as EXR (they existed only inside the PNGs before)
+            else if (s.denoiser != OfflineSettings.Denoiser.NONE) ExrWriter.write(out.resolve(name + "-denoised.exr"), w, h, shown);
             previous = camera; previousOx = ox; previousOz = oz;
             job.progress = (f + 1) / (double)count;
         }
@@ -319,6 +330,7 @@ final class Cinema {
         String manifest = last != null ? RenderQueue.manifest(base, last, w, h, s).replaceAll("(?m)^raw=.*\\R", "")
                                        : "estimator=" + s.estimator() + "\n";
         Files.writeString(out.resolve("render.txt"), manifest + String.format(java.util.Locale.ROOT,
-                "frames=%d%nfps=%d%nframes_raw=frame-NNNNN.exr%nframes_shown=frame-NNNNN.png (%s)%n", count, s.fps, s.denoiser));
+                "frames=%d%nfps=%d%nframes_raw=frame-NNNNN.exr%nframes_shown=%s (%s)%n", count, s.fps,
+                s.png ? "frame-NNNNN.png" : s.denoiser != OfflineSettings.Denoiser.NONE ? "frame-NNNNN-denoised.exr" : "frame-NNNNN.exr", s.denoiser));
     }
 }

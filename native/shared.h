@@ -41,6 +41,9 @@ struct PixelInfo { float coverage, guideBase, virtualScale, tintR, tintG, tintB,
 // Path guides of the Adaptive integrator (guide.cuh).
 constexpr int GUIDE_BINS=64, GUIDE_STRIDE=66;   // directions per cell; training stride: bins, record count, cell size
 constexpr int GUIDE_DISC=64;                    // sun disc histogram: GUIDE_DISC^2 bins over [-1,1]^2
+// Tile-local Adaptive statistics: per pixel and mode CAND_STRIDE floats (candStats), per tile ADAPT_STATS floats
+// (tileStats), per tile and mode ADAPT_MOMENTS floats (tileMoments), at most ADAPT_MAX_K path-traced samples per pixel.
+constexpr int CAND_STRIDE=6, ADAPT_STATS=16, ADAPT_MOMENTS=5, ADAPT_MAX_K=8;
 constexpr float GUIDE_FLOOR=.1f;                // uniform share inside a trained guide
 constexpr float GUIDE_MIN_RECORDS=32.f;         // records before a cell is guided
 constexpr int GUIDE_PHOTON=0, GUIDE_IMPORTON=1, GUIDE_RADIANCE=2, GUIDE_IMPORTANCE=3;   // record kinds (guide.cuh)
@@ -152,6 +155,10 @@ struct OfflineParams {
                                     // same without the throughput factor (SPECTRALGI_GUIDE_MODE)
     int ptcOff;                     // diagnostics (SPECTRALGI_PTC_OFF): 1 light tracing, 2 connections, 4 surface merging, 8 volume merging
                                     // of the PT tiles' caustic estimators off (their paths go back to the path tracer)
+    int waveSplit;                  // 1: a dispersive refraction splits the packet into single-wavelength branches (0: collapse
+                                    // to the hero wavelength, SPECTRALGI_WAVE_SPLIT=0)
+    float* tileMoments;             // Adaptive: per tile and mode (stride ADAPT_MOMENTS): this iteration's luminance sum and
+                                    // pixel count, then the moments (sum, sum of squares, count) of the per-iteration tile means
     float prevCamera[CAMERA_FLOATS];
     float probe[3];                 // mediumAt query point (__raygen__mediumAt)
     unsigned int* probeResult;
