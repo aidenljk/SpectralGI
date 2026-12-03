@@ -1,0 +1,5 @@
+# batch 10: upper bound of camera-side reconnection: camera packets (diag 1) + light split everywhere with CRN
+coast-ub-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_DISP_DIAG=1;SPECTRALGI_WAVE_SPLIT=2
+aqua-ub-s1|all-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_DISP_DIAG=1;SPECTRALGI_WAVE_SPLIT=2
+coast-ub-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_DISP_DIAG=1;SPECTRALGI_WAVE_SPLIT=2
+aqua-ub-s2|all-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_DISP_DIAG=1;SPECTRALGI_WAVE_SPLIT=2

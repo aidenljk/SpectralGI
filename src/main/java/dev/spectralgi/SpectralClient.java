@@ -46,6 +46,8 @@ public final class SpectralClient {
     static boolean neuralCache = Settings.flag("neuralCache", false);
     // ReSTIR DI for the lamps at the camera-visible surface (native flag 256; never in the reference mode)
     static boolean restir = Settings.flag("restir", true);
+    // ReSTIR GI: light reaching the camera-visible surface from a second surface's diffuse lobe (native flag 512)
+    static boolean restirGi = Settings.flag("restirGi", true);
     static String dlssStatus = "DLSS not requested";
     private static int dlssW, dlssH, dlssQ = -1;
     private static int[] dlssSizes;   // optimal w, h, min w, h, max w, h
@@ -120,9 +122,14 @@ public final class SpectralClient {
         return fillingTranslucency ? !resident : presented && resident;
     }
 
+    /** View and projection of the current frame (shader pack uniforms, ShaderPost). */
+    static final Matrix4f lastView = new Matrix4f(), lastProjection = new Matrix4f();
+
     public static void render(RenderTickCounter tick, Camera camera, Matrix4f view, Matrix4f projection,
                               Runnable rasterWaterAndGlass) {
         presented = false;
+        lastView.set(view); lastProjection.set(projection);
+        if (RenderQueue.postHook == null) RenderQueue.postHook = ShaderPost::offlineImage;
         MinecraftClient client = MinecraftClient.getInstance();
         if (client.world == null || blockAtlas == null) return;
         boolean f8 = GLFW.glfwGetKey(client.getWindow().getHandle(), GLFW.GLFW_KEY_F8) == GLFW.GLFW_PRESS;
@@ -213,7 +220,7 @@ public final class SpectralClient {
                 glDepthMask(depthMask);
                 fillingTranslucency = false;
             }
-            lastGpu = presenter.frame(width, height, outW, outH, lens, flags | (reference ? 32 : denoiser > 0 ? 8 : 0) | (neuralCache && !reference ? 128 : 0) | (restir && !reference ? 256 : 0), bounces, photons,
+            lastGpu = presenter.frame(width, height, outW, outH, lens, flags | (reference ? 32 : denoiser > 0 ? 8 : 0) | (neuralCache && !reference ? 128 : 0) | (restir && !reference ? 256 : 0) | (restirGi && !reference ? 512 : 0), bounces, photons,
                                       projection.m22(), projection.m32());
             presented = true;
             if (dlssOn && !NativeBridge.dlssActive()) {
@@ -358,6 +365,8 @@ public final class SpectralClient {
     }
 
     public static void frameEnd() {
+        // every frame, title screen included (its render queue renders photos there too)
+        if (RenderQueue.postHook == null) RenderQueue.postHook = ShaderPost::offlineImage;
         // promo capture at the END of the frame: mid-frame (in render) the framebuffer had only the opaque terrain -
         // no water, no glass, no traced composite
         if (PromoQa.ENABLED) PromoQa.frame(MinecraftClient.getInstance());

@@ -260,11 +260,15 @@ SG ReservoirDI resEnd(const ResBuild& b,float Z) {
     return r;
 }
 // Whether a pixel whose primary surface is (q, n) in light-grid cell `cell` can produce lamp sample y (its target is
-// non-zero there, up to the BSDF itself): the lamp is in the cell's slots, faces q, and lies above the surface.
-SG bool restirDomain(V q,V n,int cell,const ReservoirDI& r,const LampPoint& y) {
+// non-zero there, up to the BSDF itself): the lamp is in the cell's slots, faces q, and lies above the surface - or on
+// either side of a translucent surface (foliage transmits: its target is non-zero for lamps behind it). n.w > 0 marks
+// translucency (restirNormal). Testing "above" only for leaves left the previous frame's candidates out of Z whenever a
+// lamp behind the leaf was kept, although their weights were in the sum: up to (4 + 80) / 4 = 21x too bright (white
+// leaves next to lamps; the OptiX denoiser smeared them into white sheets).
+SG bool restirDomain(V q,F4 n,int cell,const ReservoirDI& r,const LampPoint& y) {
     if(!lampInCell(cell,r.light)) return false;
     const V d=y.point-q;
-    return dot3(y.normal,d)<0.f && dot3(n,d)>0.f;
+    return dot3(y.normal,d)<0.f && (dot3(vec(n.x,n.y,n.z),d)>0.f || n.w>0.f);
 }
 // Two primary surfaces are close enough to share lamp samples: normals within ~25 degrees, the other point within 2%
 // of the distance off this surface's plane and the distances within 10%.
@@ -276,7 +280,101 @@ SG bool restirSimilar(V p,V n,float dist,F4 g,F4 gn) {
 }
 SG void restirInvalid(int at) {
     params.restirGeom[at]=F4{0.f,0.f,0.f,-1.f};
-    params.restirTemporal[at]=ReservoirDI{-1,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+    if(params.restirTemporal) params.restirTemporal[at]=ReservoirDI{-1,0.f,0.f,0.f,0.f,0.f,0.f,0.f};
+}
+
+// ---------------------------------------------------------------- ReSTIR GI (Ouyang et al. 2021), real time
+// The light the primary surface x1 receives from the DIFFUSE LOBE of the surface x2 its BSDF sample reaches straight
+// (nothing in between, no medium vertex) is resampled: the walk computes, for its own continuation, x2's outgoing
+// diffuse-lobe radiance towards x1 (direct light at x2 plus everything its continuation brings, through that lobe) and
+// hands it over instead of adding it (giCandidate); the GI pass combines that candidate with the previous frame's
+// reservoir of the same surface and shades the survivor. All other light (x1's direct light, x2's emission and specular
+// lobe, paths through glass / water / a medium vertex, ...) stays with the walk, so the techniques partition the paths.
+// Reconnection at x2 is exact for that lobe: in area measure the shift keeps x2 (Jacobian 1), and the lobe's value
+// depends on the outgoing direction only through coupling(ns.wo) (Ashikhmin-Shirley diffuse, bsdf.cuh), which the
+// stored Dt leaves out; x2's light samples and continuation keep their own sampling densities (any wo is integrated
+// correctly with them, and their MIS weights were computed with one consistent pair). Domain of a pixel: x2 in front of
+// both normals' sides for this x1, no shading-normal fallback at x2 for this direction (makeBsdf), x1's BSDF non-zero,
+// x2 visible straight from x1 (nothing at all in between). Spatio-temporal reuse with pairwise MIS (__raygen__restirGi).
+SG unsigned octPack(V n) {
+    const float s=fabsf(n.x)+fabsf(n.y)+fabsf(n.z);
+    float u=n.x/s, v=n.y/s;
+    if(n.z<0.f) { const float a=(1.f-fabsf(v))*(u>=0.f?1.f:-1.f), b=(1.f-fabsf(u))*(v>=0.f?1.f:-1.f); u=a; v=b; }
+    const unsigned qu=unsigned(fminf(65535.f,fmaxf(0.f,(u*.5f+.5f)*65535.f+.5f)));
+    const unsigned qv=unsigned(fminf(65535.f,fmaxf(0.f,(v*.5f+.5f)*65535.f+.5f)));
+    return qu|(qv<<16);
+}
+SG V octUnpack(unsigned w) {
+    const float u=float(w&65535u)*(2.f/65535.f)-1.f, v=float(w>>16)*(2.f/65535.f)-1.f;
+    V n=vec(u,v,1.f-fabsf(u)-fabsf(v));
+    if(n.z<0.f) { const float a=(1.f-fabsf(v))*(u>=0.f?1.f:-1.f), b=(1.f-fabsf(u))*(v>=0.f?1.f:-1.f); n.x=a; n.y=b; }
+    return unit(n);
+}
+SG ReservoirGI giEmpty() { ReservoirGI r{}; return r; }
+SG unsigned short f2h(float f) { unsigned short h; asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f)); return h; }
+SG float h2f(unsigned short h) { float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h)); return f; }
+SG void giSetDt(ReservoirGI& r,V dt,float M) {
+    r.dt0=unsigned(f2h(fminf(dt.x,65000.f)))|(unsigned(f2h(fminf(dt.y,65000.f)))<<16);
+    r.dt1=unsigned(f2h(fminf(dt.z,65000.f)))|(unsigned(f2h(fminf(M,65000.f)))<<16);
+}
+SG V giDt(const ReservoirGI& r) { return vec(h2f(r.dt0&65535u),h2f(r.dt0>>16),h2f(r.dt1&65535u)); }
+SG float giM(const ReservoirGI& r) { return h2f(r.dt1>>16); }
+SG float length3(V v) { return sqrtf(dot3(v,v)); }
+SG unsigned pack8(V c,float a) {
+    const auto q=[](float x) { return unsigned(fminf(255.f,fmaxf(0.f,x*255.f+.5f))); };
+    return q(c.x)|(q(c.y)<<8)|(q(c.z)<<16)|(q(a)<<24);
+}
+SG V unpack8(unsigned w,float& a) {
+    a=float(w>>24)*(1.f/255.f);
+    return vec(float(w&255u),float((w>>8)&255u),float((w>>16)&255u))*(1.f/255.f);
+}
+// Walk scratch in the candidate's x1 fields (the GI pass fills those from the home surface afterwards): target = the
+// candidate density (BSDF pdf x survival at x1, then x cos2 / d^2 x no-scatter at x2), x1..z1 = 1 / (throughput at x2 x
+// coupling(ns2.wo2)) per channel, n1g / n1s / diffuse1 = x2's own diffuse-lobe light (pixel units, float bits).
+SG void giScratchStart(ReservoirGI& r,float pdf) { r.target=pdf; }
+SG float giScratchPdf(const ReservoirGI& r) { return r.target; }
+SG void giScratchArrive(ReservoirGI& r,float pdf,V invT) {
+    r.target=pdf; r.x1=invT.x; r.y1=invT.y; r.z1=invT.z; r.n1g=r.n1s=r.diffuse1=0u;   // (0u = 0.f)
+}
+SG V giScratchLocal(const ReservoirGI& r) { return vec(__uint_as_float(r.n1g),__uint_as_float(r.n1s),__uint_as_float(r.diffuse1)); }
+SG void giScratchAdd(ReservoirGI& r,V c) {
+    const V l=giScratchLocal(r)+c;
+    r.n1g=__float_as_uint(l.x); r.n1s=__float_as_uint(l.y); r.diffuse1=__float_as_uint(l.z);
+}
+// The primary surface a reservoir belongs to: point and BSDF (for other pixels' MIS weights).
+SG void giHome(ReservoirGI& r,V p,const Bsdf& m) {
+    r.x1=p.x; r.y1=p.y; r.z1=p.z; r.n1g=octPack(m.ng); r.n1s=octPack(m.ns);
+    r.diffuse1=pack8(m.diffuse,m.translucency); r.f01=pack8(m.f0,sqrtf(fmaxf(m.alpha,0.f)));
+}
+// The BSDF of a reservoir's x1 as other pixels evaluate it (8-bit parameters, seen from `eye`: the camera of the frame
+// that wrote it). The same function gives the stored target, so every MIS weight uses one target function per input.
+SG Scatter giHomeScatter(const ReservoirGI& r,V eye) {
+    Scatter v; v.medium=false; v.g=0.f;
+    float t,a;
+    v.bsdf.diffuse=unpack8(r.diffuse1,t); v.bsdf.translucency=t;
+    v.bsdf.f0=unpack8(r.f01,a); v.bsdf.alpha=a*a;
+    v.bsdf.ng=octUnpack(r.n1g); v.bsdf.ns=octUnpack(r.n1s);
+    v.wo=unit(eye-vec(r.x1,r.y1,r.z1));
+    v.bsdf.pSpec=specularProbability(v.bsdf.diffuse,v.bsdf.f0,dot3(v.bsdf.ns,v.wo));
+    return v;
+}
+// Unshadowed integrand of a GI sample at the primary vertex v (x1 = p in medium m), RGB, area measure at x2:
+// f1d |cos1| x cos2 / d^2 x transmittance x coupling(ns2.wo2) Dt. Zero outside the pixel's domain (see above).
+// f1d: x1's DIFFUSE part only (diffuse + translucent lobes). Reusing samples through x1's specular lobe made reflections
+// on polished / smooth / glazed blocks a resampled, neighbour- and history-reused estimate: blurred, lagging behind the
+// view, changing from frame to frame. The specular share of the same light stays with the walk (path traced, see walk).
+SG V giIntegrand(const Scatter& v,V p,unsigned m,const ReservoirGI& r,V& wi,float& dist) {
+    const V x2=vec(r.x,r.y,r.z), delta=x2-p;
+    const float d2=dot3(delta,delta);
+    if(!(d2>1e-8f)) return gray(0.f);
+    dist=sqrtf(d2); wi=delta*(1.f/dist);
+    const float c2=-dot3(octUnpack(r.ng),wi), nv2=-dot3(octUnpack(r.ns),wi);
+    if(c2<=0.f || nv2<=1e-4f) return gray(0.f);
+    const BsdfEval e=evalScatter(v,wi);
+    if(maximum(e.diffuse)<=0.f) return gray(0.f);
+    V sS,sT; float g;
+    const V tr=scatteringMedium(m,sS,sT,g)?mediumTransmittance(m,dist):beer(m,dist);
+    return e.diffuse*tr*giDt(r)*(c2/d2*coupling(nv2));
 }
 
 
@@ -295,6 +393,8 @@ struct GuideSurface { V point,normal,albedo,f0; float alpha,distance; bool valid
 // neural radiance cache (a query for the batched inference pass, added to `pixel` afterwards);
 // 3 training path whose image contribution still ends into the cache like its neighbours (the
 // full path continues only to produce training targets).
+// GI_WALK: the build with the ReSTIR GI bookkeeping (__raygen__walkGi); the other build has none of it.
+template<bool GI_WALK>
 SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int maxScatter,
           V* guideAlbedo,bool skyNee,Demod* demod,int nrc,GuideSurface* surface=nullptr,unsigned pixel=0,
           bool sunDisc=true,bool scatterOnly=false) {
@@ -314,6 +414,16 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
     // no light-sampling strategy can produce it and light reached now takes MIS weight 1.
     bool envSampled=false, keyVisible=true, bent=false, entered=false, direct=true, nee=false;
     bool restirPrev=false;       // the last vertex was the primary surface with ReSTIR DI (it owns its cell's lamps)
+    // ReSTIR GI (see giIntegrand): -1 not used; 0 primary vertex eligible, no candidate yet; 1 it continued; 2 at x2 or
+    // later, collecting x2's diffuse-lobe light into giLo; 4 closed with a valid candidate (image frozen by the cache);
+    // 3 the continuation is not a GI sample (its light stays with the walk)
+    // The candidate's density, 1 / (throughput at x2 x coupling) and x2's own light live in the pixel's candidate record
+    // (giScratch): values kept alive across optixTrace cost registers in every path, GI on or off (+1 ms walk).
+    int giState=-1;
+    float segKeep=1.f;           // probability the last free-flight segment had no scattering collision
+    V giShare=gray(0.f);         // after x2: the share of later light that went through x2's diffuse lobe
+    V giRouted=gray(0.f);        // light after x2 routed to the GI sample, pixel units (also the cache's training target)
+    bool giVertex=false;         // the current vertex is x2
     // Lamps behind glass: light sampling connects a lamp point through ONE parallel slab along the
     // refracted path (see the lamp job below), so a BSDF path that crossed exactly that is the same
     // light path and shares it by MIS. slabPane, since the last vertex: 0 nothing crossed (or still
@@ -331,8 +441,19 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
     // last: the path reached its scattering cap; this segment only collects what it hits (emitters,
     // sky, sun) so every light keeps a sampling strategy at the final vertex.
     bool last=false;
+    // Light added to the pixel: after x2 (ReSTIR GI) the share that went through x2's diffuse lobe goes to the GI sample.
+    auto deposit=[&](V c,V d) {
+        if(giState==2 && !giVertex) {
+            const V gc=c*giShare;
+            giRouted=giRouted+gc;
+            c=c-gc; d=d-d*giShare;
+        }
+        radiance=radiance+c; diffuseRadiance=diffuseRadiance+d;
+    };
     for(int events=0;events<(strict?4096:96);++events) {
-        if(!traced) h=trace(o,dir);     // the walk's only closest-hit call site
+        // the walk's only closest-hit call site; before the first scattering vertex the ray still looks (VIS_LOOK: foliage
+        // as drawn, see scene.cuh foliageTested), after it it carries light
+        if(!traced) h=trace(o,dir,FAR_RAY,OPTIX_RAY_FLAG_NONE,scatterCount?RAY_LIGHT:255u);
         traced=false;
         if(!scatterCount && h.t>0.f) travelled+=h.t;
         Surface s;
@@ -359,6 +480,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
         Scatter vertex;
         bool inMedium=false, scatters=scatteringMedium(incident,sigmaS,sigmaT,g);
         V p;
+        segKeep=1.f;
         if(scatters) {
             float tmax=hit?h.t:openDepth(incident);
             V pick=vec(fmaxf(throughput.x,0.f),fmaxf(throughput.y,0.f),fmaxf(throughput.z,0.f));
@@ -377,7 +499,8 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
             } else {
                 V T=vec(expf(-sigmaT.x*tmax),expf(-sigmaT.y*tmax),expf(-sigmaT.z*tmax));
                 V S=vec(expf(-sigmaS.x*tmax),expf(-sigmaS.y*tmax),expf(-sigmaS.z*tmax));
-                throughput=throughput*T*(1.f/fmaxf(dot3(pick,S),1e-30f));
+                segKeep=fmaxf(dot3(pick,S),1e-30f);
+                throughput=throughput*T*(1.f/segKeep);
             }
         } else if(hit) throughput=throughput*beer(incident,h.t);
         // In-scattering companion of a split first interface: only paths that scatter in the
@@ -397,7 +520,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                         L=L+keyRadiance(keyLight(),dir)*sunShare;
                 }
                 V c=throughput*L*(scatters?gray(1.f):beer(media.current,openDepth(media.current)));
-                radiance=radiance+c; diffuseRadiance=diffuseRadiance+c*share;
+                deposit(c,c*share);
                 break;
             }
 
@@ -464,12 +587,31 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                     w=powerHeuristic(prevPdf,emitterAreaPdf(prevCell,s)/fmaxf(spread*fabsf(dot3(dir,s.ng)),1e-20f));
                 }
                 V c=throughput*s.emission*w;
-                radiance=radiance+c; diffuseRadiance=diffuseRadiance+c*share;
+                deposit(c,c*share);
             }
             p=s.point;
             vertex.medium=false;
             vertex.wo=-dir;
             vertex.bsdf=makeBsdf(s,vertex.wo);
+            // ReSTIR GI: the primary vertex's continuation reached x2 straight (no interface, no medium vertex) on a plain
+            // opaque surface whose shading normal needs no fallback for this direction: a GI sample (see giIntegrand)
+            if(giState==1) {
+                giState=3;
+                const float side=dot3(vertex.wo,s.ng)>=0.f?1.f:-1.f;
+                if(scatterCount==1 && chain==0 && !bent && !entered && !transmissive(s.material) && dot3(s.ns*side,vertex.wo)>1e-4f) {
+                    ReservoirGI& r=params.giCandidate[pixel];
+                    const V span=p-prevPos;
+                    const float d2=dot3(span,span);
+                    const float pdf=giScratchPdf(r)*fabsf(dot3(s.ng,dir))/fmaxf(d2,1e-12f)*segKeep;
+                    if(pdf>0.f && isfinite(pdf)) {
+                        const float k=1.f/fmaxf(coupling(dot3(vertex.bsdf.ns,vertex.wo)),1e-6f);
+                        r.x=p.x; r.y=p.y; r.z=p.z; r.ng=octPack(vertex.bsdf.ng); r.ns=octPack(vertex.bsdf.ns);
+                        giScratchArrive(r,pdf,vec(throughput.x>0.f?k/throughput.x:0.f,throughput.y>0.f?k/throughput.y:0.f,
+                                                  throughput.z>0.f?k/throughput.z:0.f));
+                        giState=2; giVertex=true;
+                    }
+                }
+            }
             if(guideAlbedo && !scatterCount) *guideAlbedo=vec(sat(s.albedo.x+s.f0.x),sat(s.albedo.y+s.f0.y),sat(s.albedo.z+s.f0.z));
         }
         // The terminal segment ends at the next scattering event (its emission is already counted).
@@ -509,9 +651,11 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                 if(split) demod->caustic=true;
             }
             // Optional artistic floor (off in reference mode) so sealed caves are not pure black.
-            if(!scatterCount && !strict) c=c+diffuseIrradianceBrdf(m,nv)*vec(.80f,.90f,1.10f)*(PI*params.camera[C_AMBIENT]);
+            if(!scatterCount && !strict && params.camera[C_AMBIENT]>0.f)   // < 0: eye model, no ambient floor
+                c=c+diffuseIrradianceBrdf(m,nv)*vec(.80f,.90f,1.10f)*(PI*params.camera[C_AMBIENT]);
             c=throughput*c;
-            radiance=radiance+c; diffuseRadiance=diffuseRadiance+c*(split?gray(1.f):share);
+            if(giVertex) giScratchAdd(params.giCandidate[pixel],c);   // caustic photons on x2's diffuse lobe: the GI sample's
+            else deposit(c,c*(split?gray(1.f):share));
         }
         if(maximum(k.E)>1e-7f && !((params.flags&SUN_ONLY) && !k.sun)) {
             V wi=sampleKeyCone(k,seed);
@@ -523,12 +667,18 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                 V full=throughput*e.value*k.E*w, fullD=throughput*e.diffuse*k.E*w;
                 V glassy=strict?full:throughput*(e.value-e.diffuse*mapped)*k.E;
                 V glassyD=strict?fullD:throughput*e.diffuse*k.E*(1.f-mapped);
-                if(!split) { fullD=full*share; glassyD=glassy*share; }
+                if(!split && !giVertex) { fullD=full*share; glassyD=glassy*share; }   // (at x2: x2's diffuse part)
                 offer({inMedium?origin:offsetPoint(origin,ng,wi),wi,full,glassy,fullD,glassyD,k.bend,FAR_RAY,0.f});
             }
         }
         // ReSTIR DI owns the lamps at the camera-visible surface (reservoir from the camera and spatial passes)
         const bool restirHere=(params.flags&RESTIR) && !strict && demod && !scatterCount && direct && !inMedium && params.restirFinal;
+        // ReSTIR GI at the camera-visible surface (it needs a continuation: the GI pass adds its sample in its place)
+        if(GI_WALK && giState<0 && split && continues && (params.flags&RESTIR_GI) && !strict && params.giCandidate && !transmissive(s.material)) {
+            giState=0;
+            params.giThroughput[pixel]=four(throughput,1.f);
+            params.giCandidate[pixel].W=0.f;
+        }
         if(restirHere && !(params.flags&(SUN_ONLY|NO_NEE))) {
             const ReservoirDI r=params.restirFinal[pixel];
             LampPoint lp;
@@ -567,7 +717,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
             if(chosen>0.f) {
                 {
                     float w=(soleNee?1.f:powerHeuristic(pdf,e.pdf))*wsum/((scatterCount?1.f:4.f)*chosen);
-                    V c=throughput*e.value*L*w, d=split?throughput*e.diffuse*L*w:c*share;
+                    V c=throughput*e.value*L*w, d=(split||giVertex)?throughput*e.diffuse*L*w:c*share;
                     // Visibility runs between the offset receiver and the sampled emitter point lifted
                     // off its surface, so an occluder right in front of the lamp is still found; the
                     // remainder of the true distance still counts for extinction.
@@ -628,10 +778,13 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                     float drawn=job.lamp*far*far/fmaxf(-dot3(lampNormal,line),1e-6f);
                     float w=light<1e19f?(soleNee || job.owned?1.f:powerHeuristic(light,e.pdf))*drawn/light:0.f;
                     c=job.base*e.value*through*w;
-                    d=split?job.base*e.diffuse*through*w:c*share;
+                    d=(split||giVertex)?job.base*e.diffuse*through*w:c*share;
                 }
-                radiance=radiance+c*T;
-                diffuseRadiance=diffuseRadiance+d*T;
+                if(giVertex) {                           // x2's light sample: its diffuse part is the GI sample's
+                    giScratchAdd(params.giCandidate[pixel],d*T);
+                    const V rest=(c-d)*T;
+                    radiance=radiance+rest; diffuseRadiance=diffuseRadiance+rest*share;
+                } else deposit(c*T,d*T);
             }
         }
         // Neural radiance cache, after this vertex's next-event estimation.
@@ -655,6 +808,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                     q.pixel=pixel;
                     static_cast<NrcQuery*>(params.nrcQueries)[slot]=q;
                     frozen=true; imageRadiance=radiance; imageDiffuse=diffuseRadiance;
+                    if(giState==2) giState=4;      // the GI sample ends here too (the rest only trains the cache)
                 } else if(slot<NRC_QUERY_CAPACITY) {
                     NrcQuery q;
                     q.p[0]=p.x; q.p[1]=p.y; q.p[2]=p.z; q.n[0]=n.x; q.n[1]=n.y; q.n[2]=n.z;
@@ -696,14 +850,18 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
             throughput=throughput*e.value*(1.f/e.pdf);
             prevPdf=e.pdf;
             if(split) share=ratio3(e.diffuse,e.value);
+            if(giVertex) giShare=ratio3(e.diffuse,e.value);   // later light: x2's diffuse-lobe share goes to the GI sample
             sunShare=gray(1.f)-ratio3(e.diffuse,e.value)*mapped;
         }
+        giVertex=false;
+        float survive=1.f;
         if(scatterCount>=(strict?2:1)) {
             // Roulette on the radiometric throughput, without the eta^2 radiance scaling.
-            float survive=clampf(maximum(throughput)/eta2,strict?.20f:.10f,strict?.86f:.90f);
+            survive=clampf(maximum(throughput)/eta2,strict?.20f:.10f,strict?.86f:.90f);
             if(random01(seed)>survive) break;
             throughput=throughput/survive;
         }
+        if(giState==0) { giScratchStart(params.giCandidate[pixel],prevPdf*survive); giState=1; }
         restirPrev=restirHere;
         prevPos=p; prevDir=wi; prevCell=params.flags&NO_NEE?-1:lightCellOf(p);
         envSampled=nee; keyVisible=true; bent=false; entered=false; chain=0; direct=false; slabPane=0.f;
@@ -711,14 +869,29 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
         o=inMedium?p:offsetPoint(p,ng,dir);
     }
     if(demod) demod->diffuse=frozen?imageDiffuse:diffuseRadiance;
+    V giSpecular=gray(0.f);      // the routed light's share through x1's specular lobe: the pixel's (path traced)
+    if(giState>=0) {             // the frame's GI candidate (W = 0: none; the candidate still counts in M)
+        ReservoirGI& r=params.giCandidate[pixel];
+        const bool ok=giState==2 || giState==4;   // (the scratch was written at x2: pdf > 0 and finite)
+        const V routed=ok?finite3(giScratchLocal(r)+giRouted):gray(0.f);
+        // Dt: x2's diffuse-lobe outgoing radiance towards x1 / coupling(ns2.wo2)
+        const V lo=ok?finite3(routed*vec(r.x1,r.y1,r.z1)):gray(0.f);
+        r.W=ok?1.f/giScratchPdf(r):0.f;
+        giSetDt(r,lo,1.f);
+        giSpecular=routed*(gray(1.f)-share);   // share: x1's diffuse share of the continuation (set at x1)
+    }
     // Training targets: radiance that arrived after each recorded vertex, divided by the
     // throughput there = a one-sample estimate of the radiance leaving that vertex.
     if(recordSlot>=0) {
         NrcRecord& r=static_cast<NrcRecord*>(params.nrcRecords)[recordSlot];
-        float end[3]={radiance.x,radiance.y,radiance.z};
+        // (light after x2 that went to the ReSTIR GI sample is still light leaving x2: it belongs to the target)
+        const V all=radiance+giRouted;
+        float end[3]={all.x,all.y,all.z};
         for(int c=0;c<3;++c) r.target[c]=r.throughput[c]>1e-6f?(end[c]-r.target[c])/r.throughput[c]:0.f;
         if(!(r.throughput[0]>1e-6f && r.throughput[1]>1e-6f && r.throughput[2]>1e-6f)) r.throughput[0]=r.throughput[1]=r.throughput[2]=0.f;
     }
+    // (after the training target, which already counts all routed light)
+    radiance=radiance+giSpecular; imageRadiance=imageRadiance+giSpecular;
     return frozen?imageRadiance:radiance;
 }
 // Where a world point (or a direction, for the sky) was in the previous frame, in
@@ -822,13 +995,163 @@ SG void restirCamera(int at,const Hit& h,const Surface& first,V dir,unsigned see
     if(!(params.restirMode&4)) Z=b.r.M;
     else if(Mprev>0.f && b.r.light>=0) {
         LampPoint y;
-        if(lampPoint(b.r,p,y) && restirDomain(vec(pg.x,pg.y,pg.z),vec(pn.x,pn.y,pn.z),lightCellOf(vec(pg.x,pg.y,pg.z)),b.r,y)) Z+=Mprev;
+        if(lampPoint(b.r,p,y) && restirDomain(vec(pg.x,pg.y,pg.z),pn,lightCellOf(vec(pg.x,pg.y,pg.z)),b.r,y)) Z+=Mprev;
     }
     params.restirTemporal[at]=resEnd(b,Z);
     params.restirGeom[at]=four(p,h.t);
-    params.restirNormal[at]=four(m.ns,0.f);
+    params.restirNormal[at]=four(m.ns,m.translucency);
     unsigned* hw=params.restirHit+4*size_t(at);
     hw[0]=__float_as_uint(h.t); hw[1]=h.primitive; hw[2]=h.instance; hw[3]=h.uv;
+}
+// The primary surface alone (ReSTIR GI without ReSTIR DI): what the reuse passes and the next frame need.
+SG void restirSurface(int at,const Hit& h,const Surface& first,V dir) {
+    params.restirGeom[at]=four(first.point,h.t);
+    { const Bsdf m=makeBsdf(first,-dir); params.restirNormal[at]=four(m.ns,m.translucency); }
+    unsigned* hw=params.restirHit+4*size_t(at);
+    hw[0]=__float_as_uint(h.t); hw[1]=h.primitive; hw[2]=h.instance; hw[3]=h.uv;
+}
+// ReSTIR GI pass (after the walk): the frame's candidate of this pixel (the walk's own continuation) and previous-frame
+// reservoirs (the reprojected pixel and random similar neighbours), resampled with pairwise MIS over targets that
+// include the visibility of x2 from each x1. The survivor is shaded into accum and kept for the next frame.
+// Measured (GiCheck, raw per-frame radiance vs a 6000-frame reference, relative L1): sunlit room lit through a ceiling
+// opening 1.12 (no GI reuse) / .82 temporal / .45 + 2 neighbours / .40 + 4; open sunlit floor .159 / .137 / .140 / .141;
+// means within 0.2% everywhere. (The 1/Z normalisation instead of MIS was unbiased in theory but, with neighbours whose
+// targets differ, produced outliers: +7.6% in one region of the open scene, -0.7..-2% overall in the room.)
+extern "C" __global__ void __raygen__restirGi() {
+    const uint3 id=optixGetLaunchIndex();
+    const int at=int(id.y)*params.width+int(id.x);
+    const F4 T1=params.giThroughput[at];
+    const F4 g=params.restirGeom[at];
+    if(!(T1.w>0.f) || !(g.w>0.f)) { params.giCurrent[at]=giEmpty(); return; }
+    const unsigned* hw=params.restirHit+4*size_t(at);
+    const Hit h={__uint_as_float(hw[0]),hw[1],hw[2],hw[3]};
+    // the camera pass's sample position (never the reference mode here: the frame's DLSS jitter or the centre)
+    const float jx=params.dlssOn?params.jitter[0]:.5f, jy=params.dlssOn?params.jitter[1]:.5f;
+    const V eye=cameraOrigin(), dir=rayDirection(params.camera,id.x+jx,id.y+jy);
+    const Surface s=unpack(h,eye,dir);
+    Scatter v; v.bsdf=makeBsdf(s,-dir); v.wo=-dir; v.medium=false; v.g=0.f;
+    const V p=s.point;
+    const unsigned medium=params.camera[C_UNDERWATER]>.5f?3u:0u;
+    unsigned seed=hash32(unsigned(at)*0x2c1b3c6du^hash32(unsigned(params.frame)*0x297a2d39u+0x51633e2du));
+    const ReservoirGI cand=params.giCandidate[at];
+    // Inputs: the canonical candidate c (this frame's walk, confidence 1) and k previous-frame reservoirs: the reprojected
+    // pixel (temporal, giMode & 1) and giNeighbours random pixels within giRadius of it (giMode & 2) whose surfaces are
+    // similar. Pairwise MIS (Lin et al. 2022, GRIS): the canonical technique is split into k copies, each paired with one
+    // reused input i under the balance heuristic with confidences (c_i = M_i, c_c / k), the pair's share being
+    // (c_i + c_c / k) / C; the weights of all inputs sum to one at every sample (unbiased) and only need the targets
+    // p_c(X_i) and p_i(X_c): 2k evaluations, each with the visibility of x2 from that x1 (one ray). Every target includes
+    // that visibility: only x2 visible from an x1 can be produced there.
+    constexpr int GI_REUSE=1+8;
+    int idx[GI_REUSE]; float Mi[GI_REUSE], tci[GI_REUSE], tii[GI_REUSE], tic[GI_REUSE];
+    int k=0;
+    float px,py;
+    if(params.giPrev && params.giPrevValid && params.historyValid && previousPixel(p,false,px,py)) {
+        const int reuse=((params.giMode&1)?1:0)+((params.giMode&2)?params.giNeighbours:0);
+        for(int t=0;t<reuse;++t) {
+            float qx=px, qy=py;
+            if(t>0 || !(params.giMode&1)) {
+                const float r=params.giRadius*sqrtf(random01(seed)), phi=2.f*PI*random01(seed);
+                qx+=r*cosf(phi); qy+=r*sinf(phi);
+            }
+            const int ix=int(floorf(qx)), iy=int(floorf(qy));
+            if(ix<0 || iy<0 || ix>=params.prevWidth || iy>=params.prevHeight) continue;
+            const int j=iy*params.prevWidth+ix;
+            bool dup=false;
+            for(int e=0;e<k;++e) dup|=idx[e]==j;
+            if(dup || !restirSimilar(p,v.bsdf.ns,h.t,params.restirPrevGeom[j],params.restirPrevNormal[j])) continue;
+            const float M=fminf(giM(params.giPrev[j]),params.giCap);
+            if(!(M>0.f)) continue;
+            idx[k]=j; Mi[k]=M; tci[k]=tii[k]=tic[k]=0.f; ++k;
+        }
+    }
+    // the canonical sample's own target (visible by construction)
+    float tcc=0.f;
+    {
+        V wi; float dist;
+        if(cand.W>0.f) tcc=fmaxf(luminance(giIntegrand(v,p,medium,cand,wi,dist)),0.f);
+    }
+    // 2k targets, one trace call site: steps 0..k-1 p_c(X_i) (from this x1), k..2k-1 p_i(X_c) (from x1_i)
+    for(int step=0;step<2*k;++step) {
+        const bool own=step<k;
+        const int e=own?step:step-k;
+        const ReservoirGI r=params.giPrev[idx[e]];
+        V o=gray(0.f), d=gray(0.f), x2=gray(0.f); float want=-1.f, t=0.f;
+        if(own) {
+            if(r.W>0.f) {
+                V wi; float dist;
+                t=fmaxf(luminance(giIntegrand(v,p,medium,r,wi,dist)),0.f);
+                if(t>0.f) { o=offsetPoint(p,v.bsdf.ng,wi); d=wi; x2=vec(r.x,r.y,r.z); }
+                tii[e]=r.target;           // the input's own target of its sample, stored with it
+            }
+        } else if(tcc>0.f) {
+            const Scatter home=giHomeScatter(r,read3(params.previous));
+            const V q=vec(r.x1,r.y1,r.z1);
+            V wi; float dist;
+            t=fmaxf(luminance(giIntegrand(home,q,medium,cand,wi,dist)),0.f);
+            if(t>0.f) { o=offsetPoint(q,home.bsdf.ng,wi); d=wi; x2=vec(cand.x,cand.y,cand.z); }
+        }
+        if(t>0.f) {
+            // occlusion only (any hit short of x2 ends the ray): nothing in between = visible
+            want=length3(x2-o);
+            const float limit=want-(.002f*want+.02f);
+            if(limit>0.f) {
+                const Hit th=trace(o,d,limit,OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT);
+                if(th.t>=0.f) t=0.f;
+            }
+        }
+        if(own) tci[e]=t; else tic[e]=t;
+    }
+    // MIS weights and streaming selection
+    float C=1.f;
+    for(int e=0;e<k;++e) C+=Mi[e];
+    const float cc=k>0?1.f/float(k):1.f;      // the canonical copy's confidence in each pair
+    float wsum=0.f;
+    int kept=-1;                              // -1 none, k canonical, 0..k-1 reused input
+    float keptT=0.f;
+    if(tcc>0.f) {
+        float m=0.f;
+        if(k==0) m=1.f;
+        else for(int e=0;e<k;++e) {
+            const float share=(Mi[e]+cc)/C, den=Mi[e]*tic[e]+cc*tcc;
+            m+=den>0.f?share*cc*tcc/den:0.f;
+        }
+        const float w=m*tcc*cand.W;
+        if(w>0.f && isfinite(w)) { wsum=w; kept=k; keptT=tcc; }
+    }
+    for(int e=0;e<k;++e) {
+        if(!(tci[e]>0.f)) continue;
+        const ReservoirGI r=params.giPrev[idx[e]];
+        const float share=(Mi[e]+cc)/C, den=Mi[e]*tii[e]+cc*tci[e];
+        const float m=den>0.f?share*Mi[e]*tii[e]/den:0.f;
+        const float w=m*tci[e]*r.W;
+        if(w>0.f && isfinite(w)) {
+            wsum+=w;
+            if(random01(seed)*wsum<w) { kept=e; keptT=tci[e]; }
+        }
+    }
+    ReservoirGI out=kept==k?cand:kept>=0?params.giPrev[idx[kept]]:giEmpty();
+    giSetDt(out,giDt(out),C);
+    giHome(out,p,v.bsdf);
+    out.target=0.f;
+    if(kept>=0) {             // this x1's target of the kept sample as the next frame evaluates it (visible: kept)
+        V wi; float dist;
+        out.target=fmaxf(luminance(giIntegrand(giHomeScatter(out,eye),p,medium,out,wi,dist)),0.f);
+    }
+    if(kept>=0) {
+        V wi; float dist;
+        const V F=giIntegrand(v,p,medium,out,wi,dist);
+        out.W=keptT>0.f?wsum/keptT:0.f;
+        if(!(out.W>0.f) || !isfinite(out.W)) out.W=0.f;
+        const V c=finite3(color3(T1)*F*out.W);
+        F4& a=params.accum[at];
+        a.x+=c.x; a.y+=c.y; a.z+=c.z;
+        if(params.accumDiffuse && params.accumDiffuse[at].w>0.f) {
+            // the classic denoiser's demodulated diffuse part: all of it (the GI sample goes through x1's diffuse lobe)
+            F4& ad=params.accumDiffuse[at];
+            ad.x+=c.x; ad.y+=c.y; ad.z+=c.z;
+        }
+    } else out.W=0.f;
+    params.giCurrent[at]=out;
 }
 // ReSTIR DI, spatial pass (test mode 16, between the camera and walk passes): this pixel's reservoir and those of
 // restirNeighbours random neighbours within restirRadius pixels whose primary surfaces are similar, re-targeted at
@@ -875,7 +1198,7 @@ extern "C" __global__ void __raygen__restir() {
             for(int k=1;k<used;++k) {
                 const F4 q=params.restirGeom[idx[k]], qn=params.restirNormal[idx[k]];
                 const V qp=vec(q.x,q.y,q.z);
-                if(restirDomain(qp,vec(qn.x,qn.y,qn.z),lightCellOf(qp),b.r,y)) Z+=Ms[k];
+                if(restirDomain(qp,qn,lightCellOf(qp),b.r,y)) Z+=Ms[k];
             }
         }
     }
@@ -891,7 +1214,7 @@ extern "C" __global__ void __raygen__camera() {
     float jy=reference?random01(seed):params.dlssOn?params.jitter[1]:.5f;
     V eye=cameraOrigin(),dir=rayDirection(params.camera,id.x+jx,id.y+jy);
     float radius=params.camera[C_RADIUS]>0.f?params.camera[C_RADIUS]:FAR_RAY;
-    Hit h=trace(eye,dir,radius*1.75f,OPTIX_RAY_FLAG_NONE,VIS_PRIMARY);   // entities: rasterized by vanilla
+    Hit h=trace(eye,dir,radius*1.75f,OPTIX_RAY_FLAG_NONE,VIS_PRIMARY|VIS_LOOK);   // entities: rasterized by vanilla
     Media medium={params.camera[C_UNDERWATER]>.5f?3u:0u,0u};
     V sigmaS,sigmaT; float g;
     bool cameraScatters=scatteringMedium(medium.current,sigmaS,sigmaT,g);
@@ -911,16 +1234,19 @@ extern "C" __global__ void __raygen__camera() {
         if(params.compositeDepth) params.compositeDepth[at]=1e4f;
         if(params.albedo) params.albedo[at]=four(gray(1.f),params.hdri?1.f:0.f);
         writeDlssGuides(id,at,jx,jy,dir,true,gray(0.f),gray(0.f),-dir,1.f,1e4f);
-        if((params.flags&RESTIR) && params.restirGeom) restirInvalid(at);
+        if((params.flags&(RESTIR|RESTIR_GI)) && params.restirGeom) restirInvalid(at);
         return;
     }
     bool hitSomething=h.t>=0.f;
     Surface first;
     if(hitSomething) first=unpack(h,eye,dir);
-    if((params.flags&RESTIR) && !reference && params.restirGeom) {
-        // ReSTIR DI at an opaque primary surface (the walk uses it only if the camera ray reaches it unscattered)
-        if(hitSomething && !transmissive(first.material)) restirCamera(at,h,first,dir,hash32(seed^0x6a09e667u));
-        else restirInvalid(at);
+    if((params.flags&(RESTIR|RESTIR_GI)) && !reference && params.restirGeom) {
+        // ReSTIR DI at an opaque primary surface (the walk uses it only if the camera ray reaches it unscattered);
+        // ReSTIR GI needs the surface record as well
+        if(hitSomething && !transmissive(first.material)) {
+            if(params.flags&RESTIR) restirCamera(at,h,first,dir,hash32(seed^0x6a09e667u));
+            else restirSurface(at,h,first,dir);
+        } else restirInvalid(at);
     }
     V guideAlbedo=hitSomething?first.albedo:gray(1.f);
     int maxScatter=reference?(1<<20):max(1,min(12,params.bounces));
@@ -971,7 +1297,7 @@ extern "C" __global__ void __raygen__camera() {
         // also ends the split: there the bands land within 0.4% of the glass thickness of each other.
         if(kind(first.material)!=3 && green.fresnel<1.f && front) {
             V inside=offsetPoint(first.point,first.ng,green.refracted);
-            Hit exit=trace(inside,green.refracted,8.f,OPTIX_RAY_FLAG_NONE,VIS_PRIMARY);
+            Hit exit=trace(inside,green.refracted,8.f,OPTIX_RAY_FLAG_NONE,VIS_PRIMARY|VIS_LOOK);
             if(exit.t>0.f) {
                 Surface back=unpack(exit,inside,green.refracted);
                 if(fabsf(dot3(back.ng,first.ng))>.9999f) {
@@ -1115,7 +1441,8 @@ extern "C" __global__ void __raygen__camera() {
 
 // Walk pass: one thread per queued start. Light-only starts (water glitter) trace their shadow ray here,
 // so the whole frame has two trace call sites per loop (walk, shadowRay) and no primary-pass state.
-extern "C" __global__ void __raygen__walk() {
+template<bool GI_WALK>
+SG void walkPass() {
     const unsigned index=optixGetLaunchIndex().x;
     const unsigned count=min(*params.startCount,params.startCapacity);
     if(index>=count) return;
@@ -1140,7 +1467,7 @@ extern "C" __global__ void __raygen__walk() {
         Demod demod{gray(0.f),gray(0.f),false,false};
         GuideSurface behind{};
         const bool guide=flags&START_GUIDE, skyNee=flags&START_SKYNEE;
-        result=walk(origin,dir,h,flags&START_TRACED,media,band,seed,maxScatter,
+        result=walk<GI_WALK>(origin,dir,h,flags&START_TRACED,media,band,seed,maxScatter,
                     guide && params.albedo?&guideAlbedo:nullptr,skyNee,(flags&START_DEMOD)?&demod:nullptr,mode,
                     guide && skyNee && params.dlssOn?&behind:nullptr,q.pixel,!(flags&START_NOSUN),flags&START_SCATTERONLY);
         if(guideAlbedo.x>=0.f) { F4& a=params.albedo[q.pixel]; a.x=guideAlbedo.x; a.y=guideAlbedo.y; a.z=guideAlbedo.z; }
@@ -1167,6 +1494,8 @@ extern "C" __global__ void __raygen__walk() {
         atomicAdd(&a->x,c.x); atomicAdd(&a->y,c.y); atomicAdd(&a->z,c.z);
     }
 }
+extern "C" __global__ void __raygen__walk() { walkPass<false>(); }
+extern "C" __global__ void __raygen__walkGi() { walkPass<true>(); }
 // Finish pass: the summed radiance becomes the DLSS colour input, or the classic resolve inputs with the
 // first surface's diffuse illumination demodulated (stored divided by its albedo; channels with almost
 // no diffuse albedo stay in the remainder, as do emission, reflections and views through glass/water).
@@ -1176,8 +1505,8 @@ extern "C" __global__ void __raygen__finish() {
     const PixelInfo info=params.pixelInfo[at];
     const V result=finite3(color3(params.accum[at]));
     if(params.dlssOn) {
-        const float limit=64.f/currentExposure();
-        surf2Dwrite(make_float4(fminf(result.x,limit),fminf(result.y,limit),fminf(result.z,limit),info.coverage),
+        const float limit=64.f/currentExposure(), k=params.dlssPreExposure>0.f?params.dlssPreExposure:1.f;
+        surf2Dwrite(make_float4(fminf(result.x,limit)*k,fminf(result.y,limit)*k,fminf(result.z,limit)*k,info.coverage),
                     params.dlssSurface[0],int(id.x)*16,params.height-1-int(id.y));
         return;
     }
@@ -1209,25 +1538,27 @@ SG void writeOutputDepth(int at,unsigned x,unsigned y,int ow,int oh) {
     }
     params.outputDepth[at]=z;
 }
+// Filmic shoulder with a neutral white point and sRGB; premultiplied alpha (the composite blends ONE,
+// ONE_MINUS_SRC_ALPHA). With the eye model the colour goes through its adaptation state (no glare in this fallback).
 SG unsigned displayColor(V c,float alpha) {
-    // Continuous filmic shoulder with a neutral white point followed by sRGB.
-    float a[3]={c.x,c.y,c.z}, exposure=exposureValue();
-    unsigned out=__float2uint_rn(sat(alpha)*255.f)<<24;
-    for(int i=0;i<3;++i) {
-        float x=fmaxf(0.f,a[i])*exposure;
-        float film=sat((x*(2.51f*x+.03f))/(x*(2.43f*x+.59f)+.14f));
-        float gamma=film<=.0031308f?12.92f*film:1.055f*powf(film,1.f/2.4f)-.055f;
-        out|=(__float2uint_rn(sat(gamma)*255.f)<<(8*i));
-    }
-    return out;
+    const float* s=params.exposure;
+    const bool eye=eyeModel() && params.camera[C_MANUAL]<=0.f && s && s[11]>.5f;
+    const V d=eye?eyeDisplayLinear(c,s)*exp2f(params.camera[C_EV]):c*exposureValue();
+    const float a=sat(alpha);
+    return __float2uint_rn(a*255.f)<<24 | __float2uint_rn(filmEncode(d.z)*a*255.f)<<16 |
+           __float2uint_rn(filmEncode(d.y)*a*255.f)<<8 | __float2uint_rn(filmEncode(d.x)*a*255.f);
 }
-// Center-weighted log-luminance histogram over a sparse 1/16 pixel subset of a width x height image.
+// Center-weighted log-luminance histogram over a sparse 1/16 pixel subset of a width x height image, plus the
+// photopic / scotopic sums of the eye model.
 SG void meter(uint3 id,V c,int width,int height) {
     if(!params.histogram || (id.x&3u) || (id.y&3u)) return;
-    float ev=log2f(fmaxf(luminance(c),1e-7f));
-    int bin=min(EXPOSURE_BINS-1,max(0,int((ev+16.f)*(EXPOSURE_BINS/20.f))));
+    const float Y=luminance(c);
     float cx=(id.x+.5f)/width-.5f, cy=(id.y+.5f)/height-.5f;
-    atomicAdd(params.histogram+bin,cx*cx+cy*cy<.09f?3u:1u);
+    atomicAdd(params.histogram+exposureBin(log2f(fmaxf(Y,1e-12f))),cx*cx+cy*cy<.09f?3u:1u);
+    if(Y>0.f) {
+        atomicAdd(reinterpret_cast<float*>(params.histogram+EXPOSURE_BINS+2),Y);
+        atomicAdd(reinterpret_cast<float*>(params.histogram+EXPOSURE_BINS+3),eyeScotopic(c));
+    }
 }
 extern "C" __global__ void __raygen__resolve() {
     uint3 id=optixGetLaunchIndex();
@@ -1335,30 +1666,54 @@ extern "C" __global__ void __raygen__resolve() {
 }
 // Runs once after the frame: robust mean of the 45..97th percentile in log2 space,
 // partial adaptation (dark scenes end ~1 stop darker than daylight), asymmetric speed.
+// (Fallback for post.cu's exposure kernel; the eye model steps at a nominal 60 Hz here.)
 extern "C" __global__ void __raygen__exposure() {
     unsigned* bins=params.histogram;
     float* state=params.exposure;
     if(!bins || !state) return;
-    float total=0.f;
-    for(int i=0;i<EXPOSURE_BINS;++i) total+=float(bins[i]);
-    if(total<1.f) return;
-    float lo=.45f*total,hi=.97f*total,acc=0.f,sum=0.f,weight=0.f;
-    for(int i=0;i<EXPOSURE_BINS;++i) {
-        float c=float(bins[i]), a=fmaxf(acc,lo), b=fminf(acc+c,hi);
-        if(b>a) { sum+=((i+.5f)*(20.f/EXPOSURE_BINS)-16.f)*(b-a); weight+=b-a; }
-        acc+=c;
-        bins[i]=0u;
-    }
     if(bins[EXPOSURE_BINS+1]) state[2]=float(bins[EXPOSURE_BINS])/float(bins[EXPOSURE_BINS+1]);
-    bins[EXPOSURE_BINS]=bins[EXPOSURE_BINS+1]=0u;
-    if(weight<=0.f) return;
-    float average=sum/weight;
+    const float sumY=reinterpret_cast<float*>(bins)[EXPOSURE_BINS+2], sumS=reinterpret_cast<float*>(bins)[EXPOSURE_BINS+3];
+    bins[EXPOSURE_BINS]=bins[EXPOSURE_BINS+1]=bins[EXPOSURE_BINS+2]=bins[EXPOSURE_BINS+3]=0u;
+    float average,bright;
+    const bool ok=exposureMean(bins,average,bright);
+    for(int i=0;i<EXPOSURE_BINS;++i) bins[i]=0u;
+    if(!ok) return;
+    if(eyeModel()) {
+        eyeUpdate(state,average,sumY>0.f?sumS/sumY:2.5f,1.f/60.f);
+        state[0]*=exp2f(params.camera[C_EV]);
+        state[1]=exp2f(average);
+        return;
+    }
+    state[11]=0.f;
     float target=clampf(log2f(.30f)-.70f*average+params.camera[C_EV],-4.f,7.f);
     float now=state[0]>0.f?log2f(state[0]):target;
-    if(!(now==now)) now=target;
+    if(!(now==now) || now>9.f) now=target;
     now+=(target-now)*(target>now?.035f:.07f);
     state[0]=exp2f(now);
     state[1]=exp2f(average);
+}
+// Eye model: how much of the sun's (moon's) disc the eye sees (glare veil in post.cu). EYE_KEY_RAYS threads, one ray
+// each toward a stratified point of the disc, seeing the scene as light does (foliage gaps let the sun through).
+// Writes the key light's irradiance and direction (thread 0) and one visibility per ray into the exposure state.
+extern "C" __global__ void __raygen__eyeKey() {
+    float* s=params.exposure;
+    const unsigned i=optixGetLaunchIndex().x;
+    if(!s || i>=unsigned(EYE_KEY_RAYS)) return;
+    const KeyLight k=keyLight();
+    const bool up=k.sun?k.dir.y>-.015f:k.dir.y>0.f;
+    if(i==0) {
+        const V E=up && params.camera[C_UNDERWATER]<=.5f?k.E:gray(0.f);
+        s[12]=E.x; s[13]=E.y; s[14]=E.z; s[16]=k.dir.x; s[17]=k.dir.y; s[18]=k.dir.z;
+    }
+    float seen=0.f;
+    if(up && params.camera[C_UNDERWATER]<=.5f) {
+        const float r=sqrtf((i+.5f)/EYE_KEY_RAYS)*sqrtf(2.f*k.oneMinusCos), phi=2.39996323f*i;
+        const Frame f=frameOf(k.dir);
+        const V d=unit(toWorld(f,vec(r*cosf(phi),r*sinf(phi),1.f)));
+        const Hit h=trace(cameraOrigin(),d,FAR_RAY,OPTIX_RAY_FLAG_NONE,RAY_LIGHT);
+        seen=h.t<0.f?1.f:0.f;
+    }
+    s[20+i]=seen;
 }
 
 extern "C" __global__ void __raygen__display() {
@@ -1367,6 +1722,8 @@ extern "C" __global__ void __raygen__display() {
         // Display-size DLSS result; DLSS upscales the vanilla-blend alpha together with the colour.
         int at=id.y*params.outWidth+id.x;
         float4 c=tex2D<float4>(params.dlssOutput,id.x+.5f,params.outHeight-id.y-.5f);   // NGX rows: top down
+        const float k=params.dlssPreExposure>0.f?1.f/params.dlssPreExposure:1.f;          // pre-exposed output
+        c.x*=k; c.y*=k; c.z*=k;
         // Exposure follows the reconstructed image: the log-average of noisy input samples drops
         // with their noise, so metering the input would change exposure with the noise level.
         meter(id,vec(c.x,c.y,c.z),params.outWidth,params.outHeight);

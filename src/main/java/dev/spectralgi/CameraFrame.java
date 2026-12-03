@@ -22,6 +22,9 @@ final class CameraFrame {
     static float ev = Settings.number("exposure", 0, -8, 8);
     private static final float manual = Settings.number("manualExposure", 0, 0, 4096);
     private static final float ambient = Settings.number("ambient", .0008f, 0, .25f);
+    // Human eye model (optics.cuh eyeUpdate): the display follows the eye's adaptation (cones, rods, bleaching, glare)
+    // and the night is lit at its physical level; sent as camera[28] = -1 (no ambient floor then).
+    static volatile boolean eyeModel = Settings.flag("eyeModel", true);
     private static final float hdriGain = Settings.number("hdriIntensity", 1, 0, 64);
     private static final float hdriTurn = (float)Math.toRadians(Settings.number("hdriRotation", 0, -360, 360));
     // Air haze scattering coefficient per block (0 = clear air, e.g. .002 for visible god rays).
@@ -66,7 +69,7 @@ final class CameraFrame {
         result[25] = rain;
         result[26] = ev;
         result[27] = manual;
-        result[28] = ambient;
+        result[28] = eyeModel ? -1f : ambient;
         result[29] = hdriGain;
         result[30] = hdriTurn;
         result[31] = haze;

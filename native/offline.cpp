@@ -147,20 +147,16 @@ static Embree embree;
 static void* embreeDevice{};
 static void* embreeScene{};
 
-// Alpha-tested cutouts and masked emitters: the same test as __anyhit__trace.
-static void cutoutFilter(const RTCFilterArgs* args) {
-    if (args->N!=1 || !args->valid[0]) return;
-    const RTCHit* hit=static_cast<const RTCHit*>(args->hit);
-    const Quad& q=params.sections[hit->geomID][hit->primID>>1];
-    if (kind(q.material)!=4 && !maskedEmitter(q.material)) return;
-    if ((textureAt(q,hit->primID&1,hit->u,hit->v)>>24)<96) args->valid[0]=0;
-}
-
+// the current ray's full length for the filter (foliageTested: segments ending inside a leaf block); filters run on the
+// calling thread during rtcIntersect1
+static thread_local float rayLimit=1e30f;
 struct EmbreeTracer {
-    Hit closest(V o,V d,float tmax) const {
+    // look: see scene.cuh VIS_LOOK (carried to the filter in the ray's id field)
+    Hit closest(V o,V d,float tmax,bool look=false) const {
         RTCRayHit rh{};
+        rayLimit=tmax;
         rh.ray.org_x=o.x; rh.ray.org_y=o.y; rh.ray.org_z=o.z; rh.ray.tnear=.00015f;
-        rh.ray.dir_x=d.x; rh.ray.dir_y=d.y; rh.ray.dir_z=d.z; rh.ray.tfar=tmax; rh.ray.mask=0xffffffffu;
+        rh.ray.dir_x=d.x; rh.ray.dir_y=d.y; rh.ray.dir_z=d.z; rh.ray.tfar=tmax; rh.ray.mask=0xffffffffu; rh.ray.id=look?1u:0u;
         rh.hit.geomID=0xffffffffu; rh.hit.primID=0xffffffffu; rh.hit.instID[0]=0xffffffffu;
         embree.intersect1(embreeScene,&rh,nullptr);
         if (rh.hit.geomID==0xffffffffu) return {-1.f,0,0,0};
@@ -170,6 +166,20 @@ struct EmbreeTracer {
 };
 
 static CpuScene cpu;
+// Alpha-tested cutouts and masked emitters: the same test as __anyhit__trace (foliage light model included).
+static void cutoutFilter(const RTCFilterArgs* args) {
+    if (args->N!=1 || !args->valid[0]) return;
+    const RTCHit* hit=static_cast<const RTCHit*>(args->hit);
+    const Quad& q=params.sections[hit->geomID][hit->primID>>1];
+    if (kind(q.material)!=4 && !maskedEmitter(q.material)) return;
+    const RTCRay* ray=static_cast<const RTCRay*>(args->ray);
+    if (kind(q.material)==4 && (q.material&FOLIAGE) && !params.foliageOff && ray->id==0u) {
+        const auto& off=cpu.offsets[hit->geomID];
+        const V o=vec(ray->org_x-off[0],ray->org_y-off[1],ray->org_z-off[2]), d=vec(ray->dir_x,ray->dir_y,ray->dir_z);
+        if (!foliageTested(q,o,d,ray->tfar,rayLimit)) { args->valid[0]=0; return; }
+    }
+    if ((textureAt(q,hit->primID&1,hit->u,hit->v)>>24)<96) args->valid[0]=0;
+}
 static std::vector<const Quad*> sectionPointers;
 static OfflineParams cpuOffline;
 static std::vector<F4> cSum, cSq, cAlb, cNor;
@@ -257,7 +267,7 @@ static void aovPass(int threads) {
             bidir::State st{};
             st.o=read3(params.camera); st.d=rayDirectionSized(params.camera,x+.5f,y+.5f,W,H);
             st.w=sampleWavelengths(.5f); st.media={cameraMediumOf(),0u};
-            st.len=1; st.finite=true; st.beta=sp(1.f);
+            st.len=1; st.finite=true; st.beta=sp(1.f); st.look=true;
             bidir::Hitinfo hi;
             for (int k=0;k<32;++k) {
                 const bidir::Event ev=bidir::advance(EmbreeTracer{},st,rng,hi);
@@ -475,7 +485,7 @@ void cpuStart(CpuScene&& scene,int threads,const std::string& dir) {
     params.env=cpu.env.data(); params.envCdf=cpu.envCdf.data();
     if (cpu.hdriW>0 && !cpu.hdri.empty()) { params.hdri=cpu.hdri.data(); params.hdriWidth=cpu.hdriW; params.hdriHeight=cpu.hdriH; }
     params.atlasUvHeight=cpu.atlasUvRows;
-    std::copy(cpu.wavePhase,cpu.wavePhase+WAVE_PHASES,params.wavePhase);
+    std::copy(cpu.wavePhase,cpu.wavePhase+WAVE_PHASES,params.wavePhase); params.foliageOff=std::getenv("SPECTRALGI_FOLIAGE") && std::getenv("SPECTRALGI_FOLIAGE")[0]=='0' ? 1 : 0;
     params.width=cpu.width; params.height=cpu.height; params.flags=cpu.flags; params.bounces=12;
     std::copy(cpu.camera,cpu.camera+32,params.camera); std::copy(cpu.camera,cpu.camera+32,params.previous);
     params.scene=1;
@@ -490,7 +500,7 @@ void cpuStart(CpuScene&& scene,int threads,const std::string& dir) {
     cpuOffline.guideAlphaC=cpuOffline.guideAlphaL=cpuOffline.guideImp=nullptr; cpuOffline.guideMask=0;
     cpuOffline.discAcc=nullptr; cpuOffline.discProb=nullptr; cpuOffline.discAlpha=1.f;
     cpuOffline.candStats=nullptr; cpuOffline.techStats=nullptr;
-    cpuOffline.causticHead=cpuOffline.causticNext=cpuOffline.causticCount=nullptr; cpuOffline.ptCaustics=0; cpuOffline.causticOwned=0; cpuOffline.tileRel=nullptr; cpuOffline.causticMedium=cpuOffline.causticMediumCount=nullptr; cpuOffline.causticMediumCapacity=0; cpuOffline.mediumHead=nullptr; cpuOffline.mediumRadius=0.f;
+    cpuOffline.causticHead=cpuOffline.causticNext=cpuOffline.causticCount=nullptr; cpuOffline.causticHead2=cpuOffline.causticNext2=nullptr; cpuOffline.ptCaustics=0; cpuOffline.causticOwned=0; cpuOffline.tileRel=nullptr; cpuOffline.causticMedium=cpuOffline.causticMediumCount=nullptr; cpuOffline.causticMediumCapacity=0; cpuOffline.mediumHead=nullptr; cpuOffline.mediumRadius=0.f;
     // Adaptive is a GPU driver; CPU workers of such a job add unguided path-tracing samples (unbiased; merged by count)
     if (cpuOffline.integrator==7) cpuOffline.integrator=0;
     params.offline=&cpuOffline;
@@ -510,6 +520,90 @@ void cpuStart(CpuScene&& scene,int threads,const std::string& dir) {
     const unsigned n=unsigned(std::max(1,threads));
     if (cpuOffline.integrator>=2) advancedThread=std::thread(advancedDriver,int(n));
     else for (unsigned i=0;i<n;++i) workers.emplace_back(worker,i,n);
+}
+
+// ---------------------------------------------------------------- Eye model for photos / cinema frames (CPU)
+void eyeGlareWeightsHost(float degPerPx,float* eta) { eyeGlareWeights(degPerPx,eta); }
+
+// rgb: w x h linear radiance (3 floats per pixel). out: display-relative linear colour as the eye would see the scene
+// after adapting to it (steady state of optics.cuh eyeUpdate for the image's own metered level and S/P ratio), with the
+// glare of the light above display white (the same pyramid as post.cu); ev: exposure compensation (stops).
+// carried: null (a still: the steady state) or EYE_STATE_FLOATS kept across the frames of a video, advanced by dt seconds
+// per frame (the eye adapts over time as in real time; all zero = start adapted). Returns the effective exposure.
+float eyeImage(const float* rgb,int w,int h,float degPerPx,float ev,float* out,float* carried,float dt) {
+    unsigned bins[EXPOSURE_SLOTS]{};
+    double sumY=0, sumS=0;
+    for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+        const float* p=rgb+3*(size_t(y)*w+x);
+        const V c=vec(std::isfinite(p[0])?p[0]:0.f,std::isfinite(p[1])?p[1]:0.f,std::isfinite(p[2])?p[2]:0.f);
+        const float Y=luminance(c);
+        const float cx=(x+.5f)/w-.5f, cy=(y+.5f)/h-.5f;
+        bins[exposureBin(std::log2(std::max(Y,1e-12f)))]+=cx*cx+cy*cy<.09f?2u:1u;
+        if (Y>0) { sumY+=Y; sumS+=eyeScotopic(c); }
+    }
+    float own[EYE_STATE_FLOATS]{}, average=0, bright=0;
+    float* state=carried ? carried : own;
+    if (!exposureMean(bins,average,bright)) average=-30.f;
+    eyeUpdate(state,average,sumY>0 ? float(sumS/sumY) : 2.5f,carried && dt>0 ? dt : 1e4f);
+    const float gain=std::exp2(ev);
+    const size_t n=size_t(w)*h;
+    std::vector<V> d(n);
+    for (size_t i=0;i<n;++i) {
+        const float* p=rgb+3*i;
+        const V c=vec(std::isfinite(p[0])?p[0]:0.f,std::isfinite(p[1])?p[1]:0.f,std::isfinite(p[2])?p[2]:0.f);
+        d[i]=eyeDisplayLinear(c,state)*gain;
+    }
+    // Glare pyramid (post.cu glareSource / glareDown / glareUp).
+    auto bilinear=[](const std::vector<V>& img,int iw,int ih,float fx,float fy) {
+        fx=clampf(fx,0.f,iw-1.f); fy=clampf(fy,0.f,ih-1.f);
+        const int x0=int(fx), y0=int(fy), x1=std::min(x0+1,iw-1), y1=std::min(y0+1,ih-1);
+        const float ax=fx-x0, ay=fy-y0;
+        return mix3(mix3(img[size_t(y0)*iw+x0],img[size_t(y0)*iw+x1],ax),mix3(img[size_t(y1)*iw+x0],img[size_t(y1)*iw+x1],ax),ay);
+    };
+    std::vector<V> level[EYE_GLARE_LEVELS], sum[EYE_GLARE_LEVELS];
+    int dw[EYE_GLARE_LEVELS], dh[EYE_GLARE_LEVELS];
+    for (int k=0;k<EYE_GLARE_LEVELS;++k) {
+        dw[k]=std::max(1,((k ? dw[k-1] : w)+1)/2); dh[k]=std::max(1,((k ? dh[k-1] : h)+1)/2);
+        level[k].assign(size_t(dw[k])*dh[k],gray(0.f));
+    }
+    for (int y=0;y<dh[0];++y) for (int x=0;x<dw[0];++x) {
+        V s=gray(0.f);
+        for (int k=0;k<4;++k) {
+            const V v=d[size_t(std::min(h-1,2*y+(k>>1)))*w+std::min(w-1,2*x+(k&1))];
+            const float l=luminance(v);
+            if (l>1.f) s=s+v*(1.f-1.f/l);
+        }
+        level[0][size_t(y)*dw[0]+x]=s*.25f;
+    }
+    for (int k=1;k<EYE_GLARE_LEVELS;++k)
+        for (int y=0;y<dh[k];++y) for (int x=0;x<dw[k];++x) {
+            const float cx=2.f*x+.5f, cy=2.f*y+.5f;
+            const auto& src=level[k-1];
+            level[k][size_t(y)*dw[k]+x]=(bilinear(src,dw[k-1],dh[k-1],cx-1,cy-1)+bilinear(src,dw[k-1],dh[k-1],cx+1,cy-1)+
+                                         bilinear(src,dw[k-1],dh[k-1],cx-1,cy+1)+bilinear(src,dw[k-1],dh[k-1],cx+1,cy+1))*.25f;
+        }
+    float eta[EYE_GLARE_LEVELS];
+    eyeGlareWeights(degPerPx,eta);
+    for (int k=EYE_GLARE_LEVELS-1;k>=0;--k) {
+        sum[k].assign(size_t(dw[k])*dh[k],gray(0.f));
+        for (int y=0;y<dh[k];++y) for (int x=0;x<dw[k];++x) {
+            V v=level[k][size_t(y)*dw[k]+x]*eta[k];
+            if (k+1<EYE_GLARE_LEVELS) {
+                const float fx=(x+.5f)*.5f-.5f, fy=(y+.5f)*.5f-.5f;
+                V u=gray(0.f);
+                for (int j=-1;j<=1;++j) for (int i=-1;i<=1;++i)
+                    u=u+bilinear(sum[k+1],dw[k+1],dh[k+1],fx+i*.5f,fy+j*.5f)*((i?1.f:2.f)*(j?1.f:2.f));
+                v=v+u*(1.f/16.f);
+            }
+            sum[k][size_t(y)*dw[k]+x]=v;
+        }
+    }
+    for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+        const V v=d[size_t(y)*w+x]+bilinear(sum[0],dw[0],dh[0],(x+.5f)*.5f-.5f,(y+.5f)*.5f-.5f);
+        float* o=out+3*(size_t(y)*w+x);
+        o[0]=v.x; o[1]=v.y; o[2]=v.z;
+    }
+    return state[0]*gain;
 }
 
 // Adds the CPU accumulation (sums and sample counts) to the caller's buffers (float4 per pixel).

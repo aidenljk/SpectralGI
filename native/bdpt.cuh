@@ -251,6 +251,7 @@ struct Vertex {                         // stored light-subpath vertex
 };
 struct State {
     V o,d; SP beta; Wavelengths w; Media media; int len; bool finite, specular, light;
+    bool look;                          // camera subpath before its first scattering vertex: rays look (scene.cuh VIS_LOOK)
     float dVCM,dVC,dVM, carry;
     int band;                           // 0: the packet's wavelengths together; 1..NW: one wavelength (splitting, offline.cuh)
     int fresh;                          // after a split, at the next scattering vertex: 1 stop there, 2 the one branch going on (x NW)
@@ -265,7 +266,7 @@ struct Hitinfo { V p; Surface sf; Scatter sc; float dist; bool front, medium, fi
 // (SPECULAR), opaque surface or medium scattering (VERTEX), or escape.
 template<class T,class S> Event advance(const T& tracer,State& st,S& rng,Hitinfo& hi) {
     for (int films=0;;) {
-        const Hit h=tracer.closest(st.o,st.d,offlineFar());
+        const Hit h=tracer.closest(st.o,st.d,offlineFar(),st.look);
         const bool hit=h.t>=0.f;
         const MediumSpec ms=mediumSpectral(st.media.current,st.w);
         const FreeFlight ff=freeFlight(ms,st.media.current,st.o,st.d,hit,h.t,st.beta,st.w,rng);
@@ -311,28 +312,39 @@ inline void hitUpdate(State& st,const Hitinfo& hi) {
 // hero wavelength (SPPM visible points: one camera path per pixel).
 // A branch carries one wavelength, so it is stored compactly (its channel's throughput only; the packet is the path's).
 SG float laneValue(const SP& s,int band) { return band<=1?s.v[0]:band==2?s.v[1]:band==3?s.v[2]:s.v[3]; }
+// Common random numbers for wavelength branches: every branch of one split continues from the random state the split
+// left (rngSave / rngRestore), so the branches take the same decisions (free-flight distances, light samples, lobes)
+// on their slightly different rays. Each branch stays an ordinary sample of its own wavelength (unbiased); sharing the
+// numbers only correlates them, which is what lets the RGB weights of the four wavelengths cancel again - with
+// independent numbers a dispersed path's colour noise was that of single-wavelength samples (red ~200x a packet's for
+// water light). Samplers without a plain state (PSSMLT's primary samples) keep their own order.
+template<class S> SG unsigned rngSave(const S&) { return 0u; }
+SG unsigned rngSave(const Rng& r) { return r.s; }
+template<class S> SG void rngRestore(S&,unsigned) {}
+SG void rngRestore(Rng& r,unsigned s) { if (s) r.s=s; }
 template<int N> struct SplitStack {
-    struct Branch { V o,d; float beta,dVCM,dVC,dVM; Media media; int len; unsigned flags; };
+    struct Branch { V o,d; float beta,dVCM,dVC,dVM; Media media; int len; unsigned flags, rng; };
     Branch b[N]; int n=0;
     static constexpr bool enabled=true;
-    void push(const State& st,unsigned x) {
+    void push(const State& st,unsigned x,unsigned rng) {
         if (n>=N) return;
         Branch& r=b[n++];
         r.o=st.o; r.d=st.d; r.beta=laneValue(st.beta,st.band); r.dVCM=st.dVCM; r.dVC=st.dVC; r.dVM=st.dVM;
-        r.media=st.media; r.len=st.len;
-        r.flags=unsigned(st.band)|(st.finite?8u:0u)|(st.specular?16u:0u)|(st.light?32u:0u)|(unsigned(st.fresh)<<6)|(x<<8);
+        r.media=st.media; r.len=st.len; r.rng=rng;
+        r.flags=unsigned(st.band)|(st.finite?8u:0u)|(st.specular?16u:0u)|(st.light?32u:0u)|(unsigned(st.fresh)<<6)|(st.look?256u:0u)|(x<<9);
     }
     // st keeps the path's wavelength packet (splitting leaves it unchanged)
-    bool pop(State& st,unsigned& x) {
+    template<class S> bool pop(State& st,unsigned& x,S& rng) {
         if (!n) return false;
         const Branch& r=b[--n];
         st.o=r.o; st.d=r.d; st.dVCM=r.dVCM; st.dVC=r.dVC; st.dVM=r.dVM; st.media=r.media; st.len=r.len; st.carry=0.f;
-        st.band=int(r.flags&7u); st.finite=r.flags&8u; st.specular=r.flags&16u; st.light=r.flags&32u; st.fresh=int((r.flags>>6)&3u); x=r.flags>>8;
+        st.band=int(r.flags&7u); st.finite=r.flags&8u; st.specular=r.flags&16u; st.light=r.flags&32u; st.fresh=int((r.flags>>6)&3u); st.look=r.flags&256u; x=r.flags>>9;
         st.beta=bandOnly(sp(r.beta),st.band-1);
+        if (OFF.waveCrn) rngRestore(rng,r.rng);
         return true;
     }
 };
-struct NoSplit { static constexpr bool enabled=false; void push(const State&,unsigned) {} bool pop(State&,unsigned&) { return false; } };
+struct NoSplit { static constexpr bool enabled=false; void push(const State&,unsigned,unsigned) {} template<class S> bool pop(State&,unsigned&,S&) { return false; } };
 
 // Leaves a specular vertex along newDir (normal used: the interface's solved normal, for the importance adjoint).
 template<class S> bool leaveSpecular(State& st,const Hitinfo& hi,V newDir,S& rng) {
@@ -359,7 +371,7 @@ template<class S,class Split> bool specularEvent(State& st,const Hitinfo& hi,S& 
     if (hi.film) newDir=st.d-hi.sf.ng*(2.f*dot3(st.d,hi.sf.ng));
     else {
         const Interface& f=hi.f;
-        const bool disp=dispersive(hi.b.from,hi.b.to);
+        const bool disp=dispersive(hi.b.from,hi.b.to) && !(OFF.dispDiag&(st.light?2:1));
         const bool packet=st.band==0 && !singleWavelength(st.w);
         if (rng.next()<f.fresnel) {
             if (!hi.side.rOk) return false;                 // absorbed (reciprocal wave normal)
@@ -375,12 +387,12 @@ template<class S,class Split> bool specularEvent(State& st,const Hitinfo& hi,S& 
             if (!hi.side.tOk) return false;
             V outDir=f.refracted; float outEta=f.eta;
             if (disp && packet) {
-                if (OFF.waveSplit && !st.light && st.specular && hi.b.next.current) {
+                if (OFF.waveSplit==1 && !st.light && st.specular && hi.b.next.current) {
                     // camera paths ENTERING a medium before any scattering vertex: the hero wavelength alone, x NW (as
                     // offlineSample: splitting there multiplied the whole path, merges included, by four); the pdf form,
                     // as the light paths' collapse, so two collapsed ends compensate once (combined)
                     terminateSecondary(st.w);
-                } else if (Split::enabled && OFF.waveSplit && (!st.light || sameMedium(hi.b.next.current,cameraMediumOf()))) {
+                } else if (Split::enabled && OFF.waveSplit && (!st.light || OFF.waveSplit==2 || sameMedium(hi.b.next.current,cameraMediumOf()))) {
                     // (light paths split only into the camera's own medium: a camera path meets photons in another medium
                     // through a dispersive interface too, collapsed to the hero (above), so only their hero lane would be
                     // used - the other three were light-pass cost for nothing: pool from above, relMSE x1.4)
@@ -388,6 +400,7 @@ template<class S,class Split> bool specularEvent(State& st,const Hitinfo& hi,S& 
                     // of them, chosen here uniformly, goes on x NW (offline.cuh): the dispersed light keeps all wavelengths
                     // where it lands, the rest of the path costs what one path costs
                     const int go=min(NW-1,int(rng.next()*NW));
+                    const unsigned crn=rngSave(rng);           // every branch continues from here (common random numbers)
                     #pragma unroll
                     for (int i=1;i<NW;++i) {
                         bool ok;
@@ -396,8 +409,9 @@ template<class S,class Split> bool specularEvent(State& st,const Hitinfo& hi,S& 
                         State b=st;
                         b.band=i+1; b.media=hi.b.next; b.fresh=i==go?2:1;
                         b.beta=bandOnly(st.beta,i)*((1.f-fi.fresnel)/fmaxf(1.f-f.fresnel,1e-6f)*(st.light?1.f:fi.eta*fi.eta));
-                        if (!spZero(b.beta) && leaveSpecular(b,hi,fi.refracted,rng)) split.push(b,extra);
+                        if (!spZero(b.beta) && leaveSpecular(b,hi,fi.refracted,rng)) split.push(b,extra,crn);
                     }
+                    if (OFF.waveCrn) rngRestore(rng,crn);       // (a deep roulette above must not move the shared state)
                     st.band=1; st.beta=bandOnly(st.beta,0); st.fresh=go==0?2:1;
                 } else terminateSecondary(st.w);
             }
@@ -448,6 +462,7 @@ template<class S> bool scatter(State& st,const Hitinfo& hi,S& rng,const Config& 
     st.dVM=(c/fwd.pdf)*(st.dVM*rev+st.dVCM*cfg.vcFactor+(merge?1.f:0.f));
     st.dVCM=1.f/fwd.pdf;
     if (!(cfg.ppm && hi.medium)) st.specular=false;
+    st.look=false;
     st.o=hi.medium?hi.p:offsetPoint(hi.p,hi.sc.bsdf.ng,wi); st.d=wi;
     ++st.len;
     return (OFF.maxDepth<=0 || st.len<=OFF.maxDepth+1) && deepRoulette(st,rng);
@@ -457,10 +472,10 @@ template<class S> bool scatter(State& st,const Hitinfo& hi,S& rng,const Config& 
 struct Splat { float x,y; V rgb; };
 
 // Transmittance of a connection segment (media, films; dielectrics block).
-template<class T> SP visibility(const T& tracer,V from,V to,Media media,const Wavelengths& w,unsigned seed) {
+template<class T> SP visibility(const T& tracer,V from,V to,Media media,const Wavelengths& w,unsigned seed,bool look=false) {
     const V d=to-from; const float l=sqrtf(dot3(d,d));
     if (!(l>1e-6f)) return sp(0.f);
-    return shadowSpectral(tracer,from,d*(1.f/l),l,media,w,seed);
+    return shadowSpectral(tracer,from,d*(1.f/l),l,media,w,seed,look);
 }
 inline V startOf(const Hitinfo& hi,V dir) { return hi.medium?hi.p:offsetPoint(hi.p,hi.sc.bsdf.ng,dir); }
 inline V startOf(const Vertex& v,V dir) { return v.sc.medium?v.p:offsetPoint(v.p,v.sc.bsdf.ng,dir); }
@@ -497,7 +512,7 @@ template<class T> bool connectCamera(const T& tracer,const Camera& cam,const Sta
     if (bidirOnly()) mis=bidirOnly()==3?1.f:0.f;
     if (unweighted) mis=1.f;
     if (wLightOut) *wLightOut=(cameraPdfA/cfg.lightPaths)*(st.dVCM+st.dVC*rev);   // (medium vertex: no merging term)
-    const SP Tr=visibility(tracer,startOf(hi,toCam),cam.pos,st.media,st.w,hash32(__float_as_uint(px)*31u^__float_as_uint(py)));
+    const SP Tr=visibility(tracer,startOf(hi,toCam),cam.pos,st.media,st.w,hash32(__float_as_uint(px)*31u^__float_as_uint(py)),true);
     if (spZero(Tr)) return false;
     const SP contrib=st.beta*value*Tr*(mis*imageToSolid/(d2*cfg.lightPaths));
     out={px,py,toRgb(contrib,st.w)};
@@ -627,7 +642,7 @@ template<class T,class S,class Sink> void lightSubpath(const T& tracer,const Lig
     Emission e;
     if (!emit(tracer,L,rng,w,e)) return;
     State st{};
-    st.o=e.origin; st.d=e.dir; st.w=w; st.media={e.medium,0u}; st.len=1; st.finite=e.finite; st.specular=false; st.light=true;
+    st.o=e.origin; st.d=e.dir; st.w=w; st.media={e.medium,0u}; st.len=1; st.finite=e.finite; st.specular=false; st.light=true; st.look=false;
     st.beta=e.Le*((e.finite?e.cosLight:1.f)/e.emissionPdfW);
     st.dVCM=e.directPdfA/e.emissionPdfW;
     st.dVC=(e.finite?e.cosLight:1.f)/e.emissionPdfW;
@@ -683,7 +698,7 @@ template<class T,class S,class Sink> void lightSubpath(const T& tracer,const Lig
         if (sink.wantsSplats() && cfg.useVC) { Splat s; if (connectCamera(tracer,cam,st,hi,cfg,s)) sink.splat(s); }
         if (!scatter(st,hi,rng,cfg)) break;
     }
-        if (!pending.pop(st,x)) return;
+        if (!pending.pop(st,x,rng)) return;
         delta=x&1u; lastDelta=x&2u; scattered=x&4u; afterCausticMedium=x&8u;
     }
 }
@@ -694,7 +709,7 @@ template<class T,class S,class Own,class Merger> V cameraSubpath(const T& tracer
                                                                   float px,float py,const Config& cfg,const Own& own,Merger& merger) {
     State st{};
     st.o=cam.pos; st.d=rayDirectionSized(params.camera,px,py,cam.W,cam.H); st.w=w;
-    st.media={cameraMediumOf(),0u}; st.len=1; st.finite=true; st.specular=true; st.light=false;
+    st.media={cameraMediumOf(),0u}; st.len=1; st.finite=true; st.specular=true; st.light=false; st.look=true;
     st.beta=sp(1.f);
     st.dVCM=cfg.lightPaths/fmaxf(cam.pixelPdfW(st.d),1e-30f); st.dVC=0.f; st.dVM=0.f;
     V color=gray(0.f);
@@ -735,7 +750,7 @@ template<class T,class S,class Own,class Merger> V cameraSubpath(const T& tracer
         }
         if (!scatter(st,hi,rng,cfg)) break;
     }
-        if (!pending.pop(st,x)) break;
+        if (!pending.pop(st,x,rng)) break;
         delta=true;
     }
     return color;
@@ -829,7 +844,7 @@ template<class T,class S> V sppmCamera(const T& tracer,const Lights& L,const Cam
     Config cfg; cfg.useVC=true; cfg.useVM=false; cfg.lightPaths=1;
     State st{};
     st.o=cam.pos; st.d=rayDirectionSized(params.camera,px,py,cam.W,cam.H); st.w=w;
-    st.media={cameraMediumOf(),0u}; st.len=1; st.finite=true; st.specular=true; st.light=false;
+    st.media={cameraMediumOf(),0u}; st.len=1; st.finite=true; st.specular=true; st.light=false; st.look=true;
     st.beta=sp(1.f); st.dVCM=0.f; st.dVC=0.f; st.dVM=0.f;
     V direct=gray(0.f); vp.valid=0;
     Hitinfo hi;
@@ -904,18 +919,18 @@ template<class T,class S,class D> void sppmPhoton(const T& tracer,const Lights& 
     if (!emit(tracer,L,rng,w,e)) return;
     Config cfg; cfg.useVC=true; cfg.useVM=false; cfg.lightPaths=1;
     State st{};
-    st.o=e.origin; st.d=e.dir; st.w=w; st.media={e.medium,0u}; st.len=1; st.finite=e.finite; st.light=true;
+    st.o=e.origin; st.d=e.dir; st.w=w; st.media={e.medium,0u}; st.len=1; st.finite=e.finite; st.light=true; st.look=false;
     st.beta=e.Le*((e.finite?e.cosLight:1.f)/e.emissionPdfW);
     Hitinfo hi;
     SplitStack<NW-1> pending;                // photons split per wavelength at dispersive refractions
     unsigned x=0;
     for (;;) {
         const Event ev=advance(tracer,st,rng,hi);
-        if (ev==ESCAPE || ev==DEAD) { if (pending.pop(st,x)) continue; break; }
+        if (ev==ESCAPE || ev==DEAD) { if (pending.pop(st,x,rng)) continue; break; }
         st.carry=0.f;
-        if (ev==SPECULAR) { if (!specularEvent(st,hi,rng,pending)) { if (pending.pop(st,x)) continue; break; } continue; }
+        if (ev==SPECULAR) { if (!specularEvent(st,hi,rng,pending)) { if (pending.pop(st,x,rng)) continue; break; } continue; }
         if (!hi.medium && st.len>1) deposit(hi,st);
-        if (!scatter(st,hi,rng,cfg)) { if (pending.pop(st,x)) continue; break; }
+        if (!scatter(st,hi,rng,cfg)) { if (pending.pop(st,x,rng)) continue; break; }
     }
 }
 // Flux a photon at a surface vertex adds to a visible point (pure BSDF value: photon power is per area).

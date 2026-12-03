@@ -12,7 +12,8 @@ extern "C" { __constant__ Params params; }
 #include "bdpt.cuh"
 
 // ---------------------------------------------------------------- Offline (photo / cinema / reference)
-struct OptixTracer { Hit closest(V o,V d,float tmax) const { return trace(o,d,tmax); } };
+// look: a ray that looks at the scene (camera chain, connection to the camera): foliage as drawn (scene.cuh VIS_LOOK)
+struct OptixTracer { Hit closest(V o,V d,float tmax,bool look=false) const { return trace(o,d,tmax,OPTIX_RAY_FLAG_NONE,look?255u:RAY_LIGHT); } };
 // One thread per pixel of the current tile, samplesPerLaunch camera samples each. The pixel filter is a
 // truncated Gaussian sampled by importance (filtered image estimated without bias), or a box (radius .5).
 extern "C" __global__ void __raygen__offline() {
@@ -227,6 +228,11 @@ struct GlobalVertices {
             int cx,cy,cz; cellOf(v.p,cx,cy,cz);
             BI.causticNext[i]=atomicExch(BI.causticHead+cellHash(cx,cy,cz,v.band),i);
             if (BI.causticCount && v.caustic) atomicAdd(BI.causticCount,1u);
+            if (BI.causticHead2) {                      // and the coarse one (footprint-widened merges)
+                const float s=1.f/BI.causticCell2;
+                const int qx=int(floorf((v.p.x-BI.gridLo[0])*s)), qy=int(floorf((v.p.y-BI.gridLo[1])*s)), qz=int(floorf((v.p.z-BI.gridLo[2])*s));
+                BI.causticNext2[i]=atomicExch(BI.causticHead2+cellHash(qx,qy,qz,v.band),i);
+            }
         }
         if (causticMedium) {                            // list of medium ones (connections from PT tiles) ...
             const unsigned j=atomicAdd(BI.causticMediumCount,1u);
@@ -330,27 +336,38 @@ struct PtCaustics {
     bool fixedWavelengths() const { return active; }
     Wavelengths wavelengths() const { return w; }
     SG unsigned mediumCount() { return min(BI.causticMediumCount?*BI.causticMediumCount:0u,BI.causticMediumCapacity); }
-    V merge(V p,const Scatter& v,const SP& beta,const Wavelengths& sw,int depth) const {
+    // Merging radius at a camera vertex: this iteration's radius, widened to the pixel footprint `foot` there (first
+    // vertex behind the camera's specular chain; 0 elsewhere) up to 4x - a far point otherwise merged through a disc
+    // much smaller than its pixel and saw single photons as spikes. Per vertex the estimate is an ordinary kernel
+    // estimate of its own radius, which shrinks with the iterations like the set radius (consistent). Used by merge()
+    // and, for its MIS partner, connect() at the same vertex.
+    SG float radiusAt(float foot) { return BI.causticHead2?fminf(fmaxf(foot,BI.radius),4.f*BI.radius):BI.radius; }
+    // alone: no connect() at this vertex (a wavelength branch ending here): photons that scattered once after their
+    // caustic chain are merged with weight 1 (merging alone is a consistent estimator of those paths)
+    V merge(V p,const Scatter& v,const SP& beta,const Wavelengths& sw,int depth,float foot,bool alone) const {
         const bidir::Vertex* vs=static_cast<const bidir::Vertex*>(BI.vertices);
         const unsigned count=min(*BI.vertexCount,BI.vertexCapacity);
-        const float r2=BI.radius*BI.radius, mis2=PI*r2*float(mediumCount())/float(M);
+        const float rad=radiusAt(foot), r2=rad*rad, mis2=PI*r2*float(mediumCount())/float(M);
+        const bool coarse=rad>BI.radius;
+        const unsigned* head=coarse?BI.causticHead2:BI.causticHead;
+        const unsigned* next=coarse?BI.causticNext2:BI.causticNext;
         SP sum=sp(0.f), sumHero=sp(0.f);
-        const float s=1.f/BI.gridCell;
+        const float s=1.f/(coarse?BI.causticCell2:BI.gridCell);
         const int camLane=singleWavelength(sw)?1:laneOf(beta);
         const int bx=int(floorf((p.x-BI.gridLo[0])*s-.5f)), by=int(floorf((p.y-BI.gridLo[1])*s-.5f)), bz=int(floorf((p.z-BI.gridLo[2])*s-.5f));
         for (int dz=0;dz<2;++dz) for (int dy=0;dy<2;++dy) for (int dx=0;dx<2;++dx) {
             const int cx=bx+dx, cy=by+dy, cz=bz+dz;
             for (int lane=0;lane<=NW;++lane) if (laneMeets(camLane,lane))
-            for (unsigned i=BI.causticHead[cellHash(cx,cy,cz,lane)]; i!=0xffffffffu && i<count; i=BI.causticNext[i]) {
+            for (unsigned i=head[cellHash(cx,cy,cz,lane)]; i!=0xffffffffu && i<count; i=next[i]) {
                 const bidir::Vertex& lv=vs[i];
-                int vx,vy,vz; cellOf(lv.p,vx,vy,vz);
+                const int vx=int(floorf((lv.p.x-BI.gridLo[0])*s)), vy=int(floorf((lv.p.y-BI.gridLo[1])*s)), vz=int(floorf((lv.p.z-BI.gridLo[2])*s));
                 if (vx!=cx || vy!=cy || vz!=cz) continue;
                 const V d=lv.p-p;
                 if (dot3(d,d)>r2) continue;
                 if (OFF.maxDepth>0 && depth+1+lv.len>OFF.maxDepth+1) continue;
                 float wgt=1.f;
                 if (!lv.caustic && (OFF.ptcOff&2)) continue;          // diagnostics: those paths back to the path tracer
-                if (!lv.caustic) {                                  // once scattered in a medium: MIS with connect()
+                if (!lv.caustic && !alone) {                        // once scattered in a medium: MIS with connect()
                     const float R=mis2/fmaxf(lv.dVCM,1e-30f);         // 1/dVCM = area pdf from the medium vertex
                     wgt=R/(1.f+R);
                 }
@@ -370,11 +387,11 @@ struct PtCaustics {
     }
     // Unbiased given the light pass: M of the Nc stored medium photons chosen uniformly, each standing for Nc / M of
     // them; the light-path estimator carries 1 / N.
-    template<class T> V connect(const T& tracer,V p,const Scatter& v,const SP& beta,const Wavelengths& sw,const Media& media,unsigned& seed) const {
+    template<class T> V connect(const T& tracer,V p,const Scatter& v,const SP& beta,const Wavelengths& sw,const Media& media,unsigned& seed,float foot) const {
         const unsigned nc=mediumCount();
         if (!nc || v.medium) return gray(0.f);          // surface vertices only (see NoPtMerge)
         const bidir::Vertex* vs=static_cast<const bidir::Vertex*>(BI.vertices);
-        const float mis2=PI*BI.radius*BI.radius*float(nc)/float(M);
+        const float rad=radiusAt(foot), mis2=PI*rad*rad*float(nc)/float(M);   // the merging partner's radius here
         V rgb=gray(0.f);
         for (int m=0;m<M;++m) {
             const unsigned j=min(nc-1u,unsigned(random01(seed)*float(nc)));

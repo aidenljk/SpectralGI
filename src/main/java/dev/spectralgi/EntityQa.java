@@ -28,6 +28,9 @@ final class EntityQa {
         if (!ENABLED || client.currentScreen != null || client.player == null) return;
         if (HOLD) {
             if (++frame == 60) command(client, "execute as @p at @s positioned over motion_blocking_no_leaves run tp @s ~ ~ ~");
+            // -Dspectralgi.qaPitch=deg: look down (the floor around the first-person player)
+            if (frame == 70 && System.getProperty("spectralgi.qaPitch") != null)
+                command(client, "execute as @p at @s run tp @s ~ ~ ~ ~ " + Float.parseFloat(System.getProperty("spectralgi.qaPitch")));
             if (frame == 80) {
                 command(client, "execute as @p at @s run summon minecraft:pig ^ ^ ^3 {NoAI:1b,Tags:[\"sgqa\"]}");
                 command(client, "execute as @p at @s run summon minecraft:villager ^1.6 ^ ^4.5 {NoAI:1b,Tags:[\"sgqa\"]}");

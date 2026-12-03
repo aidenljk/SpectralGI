@@ -1,0 +1,82 @@
+package dev.spectralgi;
+
+import java.util.function.Supplier;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.widget.ButtonWidget;
+import net.minecraft.screen.ScreenTexts;
+import net.minecraft.text.Text;
+
+/** F7 -> More: renderer extras outside the picture presets, and the shader pack's state. Saved when the screen closes. */
+final class MoreScreen extends Screen {
+    private final Screen parent;
+    private int panelLeft, panelTop, panelRight, panelBottom, statusY;
+
+    MoreScreen(Screen parent) {
+        super(Lang.text("spectralgi.more.title"));
+        this.parent = parent;
+    }
+
+    @Override
+    protected void init() {
+        int column = Math.max(90, Math.min(180, (width - 24) / 2 - 4));
+        int rows = 5, row = Math.max(21, Math.min(24, (height - 60) / (rows + 2)));
+        int content = 22 + rows * row + 14 + row;
+        int top = Math.max(4, (height - content) / 2);
+        int left = width / 2 - column - 4, right = width / 2 + 4;
+        panelLeft = left - 8; panelRight = right + column + 8; panelTop = top - 6; panelBottom = top + content + 2;
+        int y = top + 22;
+        toggle(left, y, column, () -> Lang.text("spectralgi.more.restir", ScreenTexts.onOrOff(SpectralClient.restir)),
+               () -> { SpectralClient.restir = !SpectralClient.restir; Settings.put("restir", SpectralClient.restir); });
+        toggle(right, y, column, () -> Lang.text("spectralgi.more.restir_gi", ScreenTexts.onOrOff(SpectralClient.restirGi)),
+               () -> { SpectralClient.restirGi = !SpectralClient.restirGi; Settings.put("restirGi", SpectralClient.restirGi); });
+        y += row;
+        toggle(left, y, column, () -> Lang.text("spectralgi.more.entities", ScreenTexts.onOrOff(LiveEntities.enabled)),
+               () -> { LiveEntities.enabled = !LiveEntities.enabled; Settings.put("liveEntities", LiveEntities.enabled); });
+        toggle(right, y, column, () -> Lang.text("spectralgi.more.self_shadow", ScreenTexts.onOrOff(LiveEntities.selfShadow)),
+               () -> { LiveEntities.selfShadow = !LiveEntities.selfShadow; Settings.put("selfShadow", LiveEntities.selfShadow); });
+        y += row;
+        toggle(left, y, column, () -> Lang.text("spectralgi.more.eye", ScreenTexts.onOrOff(CameraFrame.eyeModel)),
+               () -> { CameraFrame.eyeModel = !CameraFrame.eyeModel; Settings.put("eyeModel", CameraFrame.eyeModel); });
+        addDrawableChild(ButtonWidget.builder(Lang.text("spectralgi.more.pack_reload"), b -> ShaderPost.reload())
+                .dimensions(right, y, column, 20).build());
+        y += row;
+        addDrawableChild(ButtonWidget.builder(Lang.text("spectralgi.more.pack_folder"), b -> {
+            try { java.nio.file.Files.createDirectories(ShaderPack.directory()); } catch (java.io.IOException ignored) {}
+            net.minecraft.util.Util.getOperatingSystem().open(ShaderPack.directory().toFile());
+        }).dimensions(left, y, column, 20).build());
+        y += row;
+        statusY = y + 4;
+        y += 14;
+        addDrawableChild(ButtonWidget.builder(ScreenTexts.DONE, b -> close()).dimensions(width / 2 - column / 2, y + row - 20, column, 20).build());
+    }
+
+    private void toggle(int x, int y, int w, Supplier<Text> label, Runnable action) {
+        addDrawableChild(ButtonWidget.builder(label.get(), b -> { action.run(); b.setMessage(label.get()); }).dimensions(x, y, w, 20).build());
+    }
+
+    @Override
+    public boolean shouldPause() { return false; }
+
+    @Override
+    public void renderBackground(DrawContext context, int mouseX, int mouseY, float delta) {
+        context.fill(panelLeft, panelTop, panelRight, panelBottom, 0xA0101418);
+    }
+
+    @Override
+    public void render(DrawContext context, int mouseX, int mouseY, float delta) {
+        super.render(context, mouseX, mouseY, delta);
+        context.drawCenteredTextWithShadow(textRenderer, title, width / 2, panelTop + 10, 0xFFFFFF);
+        String state = ShaderPost.packName.isEmpty() || !ShaderPost.enabled ? Lang.text("spectralgi.more.pack_none").getString()
+                : ShaderPost.packName + (ShaderPost.status().isEmpty() ? "" : " - " + ShaderPost.status());
+        Text line = Lang.text("spectralgi.more.pack_status", state);
+        context.drawCenteredTextWithShadow(textRenderer, Text.literal(textRenderer.trimToWidth(line.getString(), panelRight - panelLeft - 8)),
+                width / 2, statusY, 0xA0A0A0);
+    }
+
+    @Override
+    public void close() {
+        Settings.save();
+        if (client != null) client.setScreen(parent);
+    }
+}

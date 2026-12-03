@@ -16,8 +16,8 @@ final class SettingsScreen extends Screen {
     private static final String[] QUALITY_KEYS = {"performance", "balanced", "quality", "ultra_performance", "", "dlaa"};
     private static final String[] DENOISERS = {"off", "optix", "dlss"};
     private static final float[] HAZE = {0, .004f, .01f, .02f, .05f};
-    private static final int ROWS = 8, TITLE = 22, STATUS = 16;
-    private int ROW = 24;                     // shrinks to 21 on short screens (720p at GUI scale 3)
+    private static final int ROWS = 9, TITLE = 20, STATUS = 16;
+    private int ROW = 24;                     // shrinks to 20 on short screens (9 rows fit 720p at GUI scale 3)
     private final java.util.List<Runnable> refresh = new java.util.ArrayList<>();
     private final Screen parent;
     private int panelLeft, panelTop, panelRight, panelBottom;
@@ -31,7 +31,7 @@ final class SettingsScreen extends Screen {
     protected void init() {
         // Two columns of at most 180 px that always fit, the whole block centred vertically.
         refresh.clear();
-        ROW = Math.max(21, Math.min(24, (height - 8 - TITLE - STATUS) / (ROWS + 1)));
+        ROW = Math.max(20, Math.min(24, (height - 8 - TITLE - STATUS) / (ROWS + 1)));
         int column = Math.max(90, Math.min(180, (width - 24) / 2 - 4));
         int content = TITLE + ROWS * ROW + STATUS + ROW;
         int top = Math.max(4, (height - content) / 2);
@@ -84,6 +84,24 @@ final class SettingsScreen extends Screen {
         addDrawableChild(ButtonWidget.builder(dev.spectralgi.Lang.text("spectralgi.settings.cinema"), b -> client.setScreen(new CinemaScreen(this)))
                 .dimensions(left, y, column, 20).build());
         addDrawableChild(ButtonWidget.builder(dev.spectralgi.Lang.text("spectralgi.settings.offline"), b -> client.setScreen(new OfflineSettingsScreen(this, OfflineSettings.defaults())))
+                .dimensions(right, y, column, 20).build());
+        y += ROW;
+        // shader pack (post-processing of the traced image, ShaderPost): off or one of the packs in <game>/shaderpacks
+        free(left, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.shader_pack", ShaderPost.enabled && !ShaderPost.packName.isEmpty()
+                       ? Text.literal(textRenderer.trimToWidth(ShaderPost.packName.replaceAll("(?i)\\.zip$", ""), column - 60))
+                       : dev.spectralgi.Lang.text("spectralgi.settings.shader_pack.off")),
+               () -> {
+                   java.util.List<String> packs = new java.util.ArrayList<>();
+                   packs.add("");
+                   packs.addAll(ShaderPack.available());
+                   String now = ShaderPost.enabled ? ShaderPost.packName : "";
+                   String next = packs.get((Math.max(0, packs.indexOf(now)) + 1) % packs.size());
+                   ShaderPost.enabled = !next.isEmpty();
+                   if (!next.isEmpty()) ShaderPost.packName = next;
+                   Settings.put("shaderPack", ShaderPost.packName); Settings.put("shaderPackOn", ShaderPost.enabled);
+                   ShaderPost.reload();
+               });
+        addDrawableChild(ButtonWidget.builder(dev.spectralgi.Lang.text("spectralgi.settings.more"), b -> client.setScreen(new MoreScreen(this)))
                 .dimensions(right, y, column, 20).build());
         y += ROW + STATUS;
         addDrawableChild(ButtonWidget.builder(dev.spectralgi.Lang.text("spectralgi.settings.reset"), b -> { resetDefaults(); clearAndInit(); })

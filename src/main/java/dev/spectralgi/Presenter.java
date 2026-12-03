@@ -27,12 +27,13 @@ final class Presenter {
             in vec2 uv;
             out vec4 result;
             void main() {
-                vec4 color = texture(traced, uv);
-                if (color.a < 0.003) discard;
+                vec4 color = texture(traced, uv);    // premultiplied: rgb + dst (1 - a)
+                if (color.a < 0.003 && max(color.r, max(color.g, color.b)) < 0.003) discard;
                 float depth = 0.0;
                 if (useDepth != 0) {
                     float z = texture(tracedDepth, uv).r;
-                    if (z > 0.0) {
+                    if (z >= 1000.0) depth = 1.0;      // sky: eye-model glare / sky brightness over vanilla's sky only
+                    else if (z > 0.0) {
                         z = max(z * 0.998 - 0.02, 0.06);
                         depth = clamp(0.5 * (depthTerms.x * -z + depthTerms.y) / z + 0.5, 0.0, 1.0);
                     }
@@ -140,7 +141,8 @@ final class Presenter {
             glDepthMask(useDepth);
             glEnable(GL_BLEND);
             glBlendEquation(GL_FUNC_ADD);
-            glBlendFuncSeparate(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA,GL_ZERO,GL_ONE);
+            // premultiplied colour (display pass): the eye model can veil / brighten vanilla's sky where alpha is 0
+            glBlendFuncSeparate(GL_ONE,GL_ONE_MINUS_SRC_ALPHA,GL_ZERO,GL_ONE);
             glDisable(GL_CULL_FACE);
             glDisable(GL_SCISSOR_TEST);
             glUseProgram(program);

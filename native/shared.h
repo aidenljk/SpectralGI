@@ -20,7 +20,15 @@ constexpr float LIGHT_CELL = 4.f;
 constexpr int CAMERA_FLOATS = 32;
 constexpr int ENV_W = 128, ENV_H = 64;           // Lat-long environment used for lighting.
 constexpr int ENV_CDF = ENV_W*ENV_H + 2*ENV_H + 1;
-constexpr int EXPOSURE_BINS = 64;
+// Log2-luminance histogram (radiance units) over EXPOSURE_EV_MIN .. +SPAN: wide enough for a moonless night (eye
+// model) and the sun's glints. Two diagnostic counters follow the bins, then two float sums (photopic, scotopic
+// luminance of the metered pixels: the S/P ratio of the eye model).
+constexpr int EXPOSURE_BINS = 128;
+constexpr float EXPOSURE_EV_MIN = -36.f, EXPOSURE_EV_SPAN = 42.f;
+constexpr int EXPOSURE_SLOTS = EXPOSURE_BINS + 4;
+// Eye model state (optics.cuh eyeUpdate): 32 floats; [12..14] visible key-light irradiance, [16..18] its direction,
+// [20..31] visibility of 12 rays toward the key disc (__raygen__eyeKey). Glare pyramid levels (post.cu).
+constexpr int EYE_STATE_FLOATS = 32, EYE_KEY_RAYS = 12, EYE_GLARE_LEVELS = 9;
 constexpr int WAVE_PHASES = 7;            // see wavePhases() below
 // A camera path segment queued by the primary pass (__raygen__camera) and traced by the walk pass
 // (__raygen__walk, one thread per start), so the walk does not carry the primary pass's state.
@@ -40,6 +48,24 @@ struct PixelInfo { float coverage, guideBase, virtualScale, tintR, tintG, tintB,
 // frame re-evaluates it exactly; W = wsum / (M target(sample)) is the contribution weight in AREA measure (pixel- and
 // frame-independent). light < 0: no sample.
 struct ReservoirDI { int light; float r0, r1, r2, W, M, target, pad; };
+// ReSTIR GI (real time, flag RESTIR_GI): one reservoir per pixel for the light its primary surface x1 receives from the
+// diffuse lobe of a second surface x2 (reconnection vertex). The sample is x2 itself: its point, geometric normal facing
+// the x1 it was found from, shading normal (octahedral, 16+16 bits each) and Dt = the radiance x2's diffuse lobe sends
+// towards x1 divided by coupling(ns.wo) - the only factor of that lobe that depends on the outgoing direction - so any
+// other x1 re-aims it exactly. W: unbiased contribution weight in AREA measure at x2 (frame- and pixel-independent);
+// M: confidence (candidate count). x1 and its BSDF (normals, direction to its camera, diffuse + translucency and f0 +
+// alpha as 8-bit values): the primary surface the reservoir belongs to, so the next frame can evaluate this pixel's
+// target for other samples (pairwise MIS of spatio-temporal reuse). The walk pass writes the frame's own candidate in
+// the same layout (W = 1 / its area density, M = 1).
+struct ReservoirGI {
+    float x, y, z, W;        // x2, contribution weight
+    unsigned dt0, dt1;       // Dt (three halves) and the confidence M (half)
+    unsigned ng, ns;         // x2 normals (octahedral)
+    float x1, y1, z1;        // x1 (its direction to the camera: the previous camera position)
+    unsigned n1g, n1s;       // x1 normals (octahedral)
+    float target;            // x1's target of the kept sample (MIS weight of this input)
+    unsigned diffuse1, f01;  // x1: diffuse RGB8 + translucency8, f0 RGB8 + alpha8
+};
 // Offline renderer (photo / cinema / reference): spectral tables, global light distribution, settings and
 // accumulation buffers. Params.offline points to it during offline launches (device memory on the GPU,
 // host memory for the CPU workers).
@@ -151,6 +177,9 @@ struct OfflineParams {
     // paths (surface vertex -> specular chain -> sun / moon / lamp) weight 0. causticOwned: such paths are merging's,
     // so photons of that kind do not train the camera-side radiance guide.
     unsigned int* causticHead; unsigned int* causticNext; unsigned int* causticCount;
+    // the same surface photons in a coarse grid (cell causticCell2 = 8 radius): merges whose radius is widened to the
+    // pixel footprint (up to 4 radius) at camera vertices far away (PtCaustics::merge)
+    unsigned int* causticHead2; unsigned int* causticNext2; float causticCell2;
     unsigned int* causticMedium; unsigned int* causticMediumCount; unsigned int causticMediumCapacity;   // medium ones (list)
     unsigned int* mediumHead;       // medium ones also in a grid of cell 2 mediumRadius (chained through causticNext):
     float mediumCell, mediumRadius; // volume merging at water vertices of PT tiles (PtCaustics::mergeVolume)
@@ -162,6 +191,10 @@ struct OfflineParams {
                                     // of the PT tiles' caustic estimators off (their paths go back to the path tracer)
     int waveSplit;                  // 1: a dispersive refraction splits the packet into single-wavelength branches (0: collapse
                                     // to the hero wavelength, SPECTRALGI_WAVE_SPLIT=0)
+    int waveCrn;                    // 1: wavelength branches of one split share their random numbers (SPECTRALGI_WAVE_CRN=0: off)
+    int laneCheap;                  // 1: a wavelength branch ending at its first vertex merges without connections (SPECTRALGI_LANE_CHEAP)
+    int dispDiag;                   // diagnostics only (SPECTRALGI_DISP_DIAG, biased): 1 camera paths, 2 light paths treat every
+                                    // interface as non-dispersive; 4 camera paths: only their first refraction is dispersive
     float* photonStats;             // Adaptive, per pixel (PHOTON_STATS): moments of the photon estimators' part of the PT
                                     // tiles' iteration estimates (sum P, sum N P^2, sum N P, sum N, count), N = light paths
     int equiangular;                // 1: lamps are also sampled along every path segment in a scattering medium (equiangular,
@@ -209,6 +242,10 @@ struct Params {
     unsigned long long dlssSurface[6];
     unsigned long long dlssOutput;
     int dlssOn;
+    // DLSS works in half precision internally: its colour input and output are pre-exposed (radiance x this, display
+    // units; NGX InPreExposure). In raw radiance a night scene (~1e-6) was subnormal there, quantised, with a floor of
+    // ~1.5e-7 that the dark-adapted eye model then showed as light in unlit rooms.
+    float dlssPreExposure;
     int meterOnly;              // Resolve only meters exposure (DLSS does the temporal work).
     int outWidth, outHeight;
     float jitter[2];            // Sample position inside the pixel in [0,1) for jittered real-time frames.
@@ -262,6 +299,20 @@ struct Params {
                                 // next frame, 4 1/Z normalisation (else 1/M), 8 temporal reuse, 16 spatial reuse
     int restirCandidates, restirNeighbours;   // initial candidates per pixel, spatial neighbours
     float restirRadius, restirCap;            // spatial radius (pixels), temporal M cap (x candidates)
+    // ReSTIR GI (flag RESTIR_GI): giCandidate = the walk's own sample of the frame (written at the primary vertex's
+    // continuation), giThroughput = throughput up to x1 (w: 1 the walk produced the pixel's candidate state, 0 not
+    // eligible); the GI pass (__raygen__restirGi, after the walk) combines it with the previous frame's reservoir
+    // (giPrev, reprojected), shades the survivor into accum and stores giCurrent for the next frame.
+    ReservoirGI* giCandidate;
+    ReservoirGI* giCurrent;
+    const ReservoirGI* giPrev;
+    F4* giThroughput;
+    int giPrevValid;
+    int giMode;                 // tests (SPECTRALGI_GI_MODE): 1 temporal reuse, 2 spatial reuse
+    float giCap;                // temporal M cap
+    int giNeighbours;           // spatial reuse: neighbours (giMode & 2)
+    float giRadius;             // spatial radius (pixels)
+    int foliageOff;             // tests (SPECTRALGI_FOLIAGE=0): leaf faces all tested by light rays (scene.cuh foliageTested)
 };
 // Floating-origin phase offsets of the procedural water waves (waterNormal in optics.cuh): with world = local + origin
 // the waves at a local point equal those at the world point if each sine gets the origin's phase, reduced mod 2 pi

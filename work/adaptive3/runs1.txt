@@ -1,0 +1,11 @@
+# batch 1: real noise cost of dispersion (twin seeds, 640x360, 60 s)
+coast-all-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|
+coast-all-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|
+coast-nowd-s1|nowd-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|
+coast-nowd-s2|nowd-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|
+aqua-all-s1|all-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|
+aqua-all-s2|all-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|
+aqua-nowd-s1|nowd-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|
+aqua-nowd-s2|nowd-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|
+aqua-nodisp-s1|nodisp-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|
+aqua-nodisp-s2|nodisp-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|

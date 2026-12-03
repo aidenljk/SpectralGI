@@ -26,7 +26,13 @@ final class Materials {
         }
     }
 
+    /** Leaf sprites: kind 4 with the FOLIAGE bit (native scene.cuh foliageTested) when the quad is a cutout (fancy
+     *  leaves); in the solid layer (fast leaves) they stay opaque. */
+    static final int FOLIAGE = 1 << 8;
+    private static final int LEAVES = -1;
+
     static int classify(String name) {
+        if (name.endsWith("_leaves")) return LEAVES;
         if (name.startsWith("water_")) return 3;
         if (name.equals("glass") || name.equals("glass_pane_top")) return 1;
         if (name.equals("tinted_glass")) return 0x53505e02;
@@ -67,6 +73,7 @@ final class Materials {
         int x = Math.clamp((int)(u * width), 0, width - 1);
         int y = Math.clamp((int)(v * height), 0, height - 1);
         int m = byPixel[y * width + x];
+        if (m == LEAVES) return defaultKind == 4 ? 4 | FOLIAGE : defaultKind;
         return m == 0 ? defaultKind : m;
     }
 }

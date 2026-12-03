@@ -3,6 +3,7 @@
 // Every resource is a CUDA texture object over a CUDA array, as the NGX CUDA interface expects.
 #include <cuda.h>
 #include <cstdio>
+#include <cstdlib>
 #include "nvsdk_ngx_helpers_dlssd_cuda.h"
 
 namespace {
@@ -85,6 +86,8 @@ __declspec(dllexport) int ngxb_create(unsigned width, unsigned height, unsigned 
     // Alpha (coverage over the vanilla frame) is upscaled with the colour so the two never disagree.
     create.Feature.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes |
                                           NVSDK_NGX_DLSS_Feature_Flags_AlphaUpscaling;
+    if (const char* e = std::getenv("SPECTRALGI_RR_AUTOEXP"); e && e[0] == '1')       // tests
+        create.Feature.InFeatureCreateFlags |= NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
     // Roughness travels in the normals texture's alpha channel.
     create.Feature.InRoughnessMode = NVSDK_NGX_DLSS_Roughness_Mode_Packed;
     create.Feature.InUseHWDepth = NVSDK_NGX_DLSS_Depth_Type_Linear;
@@ -96,7 +99,13 @@ __declspec(dllexport) int ngxb_create(unsigned width, unsigned height, unsigned 
                               NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_Performance,
                               NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraPerformance,
                               NVSDK_NGX_Parameter_RayReconstruction_Hint_Render_Preset_UltraQuality};
-    for (const char* p : presets) NVSDK_NGX_Parameter_SetUI(params, p, NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F);
+    // SPECTRALGI_RR_PRESET (tests): D, E or F
+    unsigned preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_F;
+    if (const char* e = std::getenv("SPECTRALGI_RR_PRESET")) {
+        if (e[0] == 'D' || e[0] == 'd') preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_D;
+        else if (e[0] == 'E' || e[0] == 'e') preset = NVSDK_NGX_RayReconstruction_Hint_Render_Preset_E;
+    }
+    for (const char* p : presets) NVSDK_NGX_Parameter_SetUI(params, p, preset);
     return ok(NGX_CUDA_CREATE_DLSSD_EXT(&feature, params, &create), "DLSS-RR create") ? 1 : 0;
 }
 

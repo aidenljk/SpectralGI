@@ -326,6 +326,8 @@ struct PathState {
     int band;             // 0: all wavelengths of the packet; 1..NW: a single-wavelength branch (wavelength splitting)
     int fresh;            // after a split, at the next scattering vertex: 1 stop there, 2 the one branch going on (x NW)
     int trailMark;        // guide training: trail entries this branch shares with the path it split from
+    float travel;         // camera path, before its first scattering vertex: distance travelled (pixel footprint)
+    unsigned crn;         // a wavelength branch: the random state its split left (common random numbers, bdpt.cuh rngSave)
 };
 constexpr unsigned PATH_BENT=1u, PATH_CAMERA=2u, PATH_LAST=4u, PATH_SPECULAR=8u;
 // Manifold sampling ownership: the last vertex was under water with manifold NEE on (16), and since then exactly
@@ -359,8 +361,8 @@ struct NoPtMerge {
     bool active=false; float rel=1.f;
     bool fixedWavelengths() const { return false; }
     Wavelengths wavelengths() const { return Wavelengths{}; }
-    V merge(V,const Scatter&,const SP&,const Wavelengths&,int) const { return gray(0.f); }
-    template<class T> V connect(const T&,V,const Scatter&,const SP&,const Wavelengths&,const Media&,unsigned&) const { return gray(0.f); }
+    V merge(V,const Scatter&,const SP&,const Wavelengths&,int,float,bool) const { return gray(0.f); }
+    template<class T> V connect(const T&,V,const Scatter&,const SP&,const Wavelengths&,const Media&,unsigned&,float) const { return gray(0.f); }
     V mergeVolume(V,const Scatter&,const SP&,const Wavelengths&,const Media&) const { return gray(0.f); }
     float sunWeight(V,V,float) const { return 1.f; }
     float emitterWeight(int,float,float) const { return 1.f; }
@@ -416,14 +418,14 @@ template<class T> SG unsigned mediumAt(const T& tracer,V p) {
 // Transmittance of a shadow segment (light sampling): media along the way, thin films pass, dielectrics
 // stop it (their light belongs to BSDF paths).
 template<class T>
-SG SP shadowSpectral(const T& tracer,V o,V d,float limit,Media media,const Wavelengths& w,unsigned& seed) {
+SG SP shadowSpectral(const T& tracer,V o,V d,float limit,Media media,const Wavelengths& w,unsigned& seed,bool look=false) {
     SP Tr=sp(1.f);
     const bool finite=limit<RAY_INFINITE;
     const V end=o+d*limit;                 // fixed end point: film offsets must not push it onto the light
     for(int i=0;;++i) {
         // no crossing cap: long chains of films end by compensated roulette (unbiased)
         if(i>=64) { if(random01(seed)>=.9f) return sp(0.f); Tr=Tr*(1.f/.9f); }
-        Hit h=tracer.closest(o,d,limit);
+        Hit h=tracer.closest(o,d,limit,look);
         const bool escaped=h.t<0.f;
         const float tEnd=escaped?(finite?limit:1e30f):h.t;
         float a,b; mediumSpan(media.current,o,d,tEnd,escaped && !finite,a,b);
@@ -721,7 +723,7 @@ SG V equiCamera(const T& tracer,V o,V d,const Media& media,const Wavelengths& w,
     if(!OFF.equiangular || !lights.emitters) return out;
     const bool water=kind(media.current)==3;
     if(!(water || (!media.current && (fogActive() || !key.sun)))) return out;
-    const Hit h0=tracer.closest(o,d,offlineFar());
+    const Hit h0=tracer.closest(o,d,offlineFar(),true);
     const bool hit=h0.t>=0.f;
     const MediumSpec ms=mediumSpectral(media.current,w);
     {
@@ -847,12 +849,13 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
     };
     while(top>0) {
         PathState s=stack[--top];
+        if(OFF.waveCrn && s.crn) { seed=s.crn; s.crn=0; }   // a wavelength branch: the same numbers as its siblings
         // a wavelength branch shares the trail up to its split; what the previous branch added after it is complete
         if(train && s.trailMark<trailN) { distribute(); recordTrail(s.trailMark); }
         for(int events=0;;++events) {
             // no deterministic event cap: very long chains end by compensated roulette (unbiased)
             if(events>=4096) { if(random01(seed)>=.95f) break; s.beta=s.beta*(1.f/.95f); }
-            Hit h=tracer.closest(s.o,s.d,offlineFar());
+            Hit h=tracer.closest(s.o,s.d,offlineFar(),s.depth==0);   // the camera chain looks (VIS_LOOK)
             const bool hit=h.t>=0.f;
             const MediumSpec ms=mediumSpectral(s.media.current,s.w);
             const SP beta0=s.beta;                   // throughput before this segment (free-flight pdf)
@@ -866,6 +869,7 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
             const float pdFlight=ff.medium && seg.q>0.f?flightPdf(ms,s.media.current,s.o,s.d,hit,h.t,beta0,s.w,ff.t,ff.fog):0.f;
             Scatter vertex;
             V p;
+            if(s.depth==0) s.travel+=ff.medium?ff.t:fmaxf(h.t,0.f);
             if(ff.medium) {
                 p=s.o+s.d*ff.t;
                 vertex.medium=true; vertex.wo=-s.d;
@@ -942,7 +946,9 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                         // decides; the normal is chosen reciprocally (interfaceSpectralN).
                         InterfaceSide side;
                         Interface f=interfaceSpectralN(s.d,sf.ng,sf.point,sf.material,b,laneWavelength(s.w,s.band),params.camera[C_TIME],side);
-                        const bool disp=dispersive(b.from,b.to);
+                        const bool disp=dispersive(b.from,b.to) && !(OFF.dispDiag&1) &&
+                                        !((OFF.dispDiag&4) && !(s.depth==0 && !(s.flags&PATH_BENT) && b.next.current && !s.media.current)) &&
+                                        !((OFF.dispDiag&8) && s.depth==0);
                         const bool packet=s.band==0 && !singleWavelength(s.w);     // four wavelengths still together
                         // VCM dVC through a specular vertex (caustic MIS of PT tiles): x |cos out| / |cos in| (geometric
                         // normal), for reflection AND refraction - with wave normals a reflection changes the angle too
@@ -969,7 +975,7 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                             const bool refract1=(s.flags&PATH_MNEE) && !(s.flags&PATH_REFRACT1) && kind(sf.material)==3 && kind(b.from)==3 && !b.to && fabsf(sf.ng.y)>.92f;
                             V outDir=f.refracted; float outEta=f.eta;
                             if(disp && packet) {
-                                if(OFF.waveSplit && s.depth==0 && b.next.current) {
+                                if(OFF.waveSplit==1 && s.depth==0 && b.next.current) {
                                     // The camera's first chain ENTERING a medium (a pool seen from above, a window): the hero
                                     // wavelength alone, x NW. Splitting here made every pixel behind the surface four full
                                     // paths - each merging against the photon map - and cost more than its colour noise (equal
@@ -989,7 +995,7 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                                         const Interface fi=interfaceOnNormal(s.d,sf.ng,b,s.w.l[i],side,ok);
                                         if(!ok) continue;                  // total reflection (or absorbed) for this wavelength
                                         PathState t=s;
-                                        t.band=i+1; t.trailMark=trailN; t.fresh=i==go?2:1;
+                                        t.band=i+1; t.trailMark=trailN; t.fresh=i==go?2:1; t.crn=seed;
                                         t.beta=bandOnly(s.beta,i)*((1.f-fi.fresnel)/fmaxf(1.f-f.fresnel,1e-6f)*fi.eta*fi.eta);
                                         dvc(t,fi.refracted);
                                         t.d=fi.refracted; t.media=b.next;
@@ -1037,8 +1043,14 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                                 ((s.flags&PATH_BENT) || (s.depth>0 && !(s.flags&PATH_SURF)));
             if(causticOwned) {                  // pure caustic photons: merged at surfaces and in water, connected to
                 V photons=gray(0.f);
-                if(!vertex.medium && !(OFF.ptcOff&4)) photons=photons+cm->merge(p,vertex,s.beta,s.w,s.depth);
-                if(!(OFF.ptcOff&2)) photons=photons+cm->connect(tracer,p,vertex,s.beta,s.w,s.media,seed);
+                // pixel footprint at the camera's first scattering vertex (two pixels wide; 0 deeper: the set radius)
+                const float foot=s.depth==0?s.travel*(4.f*params.camera[12]/float(params.height)):0.f;
+                // a wavelength branch that ends at this vertex (fresh 1): merging alone (weight 1) estimates the light of
+                // photons that scattered once after their caustic chain - no medium-photon connections and their
+                // visibility rays for it (they cost a branch ~40% of a whole path)
+                const bool alone=OFF.laneCheap && s.fresh==1;
+                if(!vertex.medium && !(OFF.ptcOff&4)) photons=photons+cm->merge(p,vertex,s.beta,s.w,s.depth,foot,alone);
+                if(!(OFF.ptcOff&2) && !alone) photons=photons+cm->connect(tracer,p,vertex,s.beta,s.w,s.media,seed,foot);
                 if(volOwned) photons=photons+cm->mergeVolume(p,vertex,s.beta,s.w,s.media);
                 rgb=rgb+photons;
                 cm->note(photons);

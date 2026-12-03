@@ -9,7 +9,9 @@ import java.nio.ByteOrder;
  * The native side gives that instance VIS_SECONDARY only: camera rays pass through it (vanilla rasterizes the entities
  * on top, sharp and without motion-vector ghosting), while shadow rays, reflections, refractions and indirect bounces
  * see it, and its emissive faces (a held torch or lantern) go into the light table: a moving light. The first-person
- * player's body is included (invisible to the camera): its shadow and its image in water and glass.
+ * player's body is left out (vanilla does not draw it either: its shadow and occlusion showed as dark patches around an
+ * invisible player), except its emissive faces (a held torch still lights); -Dspectralgi.selfShadow=true (or selfShadow
+ * in the settings file / F7) keeps it: its shadow and its image in water and glass. Third person always includes it.
  * Entity textures are appended below the block atlas (RESERVE rows) the first time they are needed; identical frames
  * are not uploaded again (the native section hash). -Dspectralgi.liveEntities=false turns it off,
  * -Dspectralgi.liveEntityRange (blocks, default 32).
@@ -18,6 +20,7 @@ final class LiveEntities {
     private LiveEntities() {}
     static boolean enabled = Settings.flag("liveEntities", true);
     private static final int RANGE = Settings.integer("liveEntityRange", 32, 4, 96);
+    static boolean selfShadow = Settings.flag("selfShadow", false);
     private static final int RESERVE = 512;
     private static EntityCapture.Region region;
     private static int[] key;
@@ -36,7 +39,7 @@ final class LiveEntities {
         }
         if (atlas == null) return;
         if (region == null || region.width != w || region.top != h) { region = new EntityCapture.Region(w, h, RESERVE); atlasExtended = false; }
-        EntityCapture.Frame f = EntityCapture.capture(region, RANGE, true);
+        EntityCapture.Frame f = EntityCapture.capture(region, RANGE, selfShadow);
         if (f == null) return;
         if (!region.patches.isEmpty() || (!atlasExtended && f.section() != null)) uploadAtlas(atlas, spec, normal, w, h);
         int[] next = {f.keyX(), f.keyY(), f.keyZ()};

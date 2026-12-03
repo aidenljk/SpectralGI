@@ -37,6 +37,7 @@ public final class RenderQueue {
         public volatile Preview preview;            // live image of a running photo job (worker thread)
         public int order;                           // queue position (lower renders first)
         volatile float exposure = 1;                // the snapshot's exposure (preview display curve)
+        volatile float[] camera;                    // the snapshot's camera block (preview: eye model, field of view)
         Path output() { return RENDERS.resolve(id); }
     }
     /** Tone-mapped live image (ABGR, top row first) and its version (screens re-upload when it changes). */
@@ -292,6 +293,7 @@ public final class RenderQueue {
         int w = s.width > 0 ? s.width : scene.width, h = s.height > 0 ? s.height : scene.height;
         scene.camera[13] = (float)w / h;
         job.exposure = scene.exposure;
+        job.camera = scene.camera.clone();
         scene.upload();
         NativeBridge.offlineWarmAdaptive(0);                // a photo always starts cold (a cinema job may have stopped mid-way)
         NativeBridge.offlineBegin(w, h, s.toNative(scene.cameraMedium), scene.camera, null, true);
@@ -323,7 +325,7 @@ public final class RenderQueue {
         /** Settings that do not change the estimate (stop conditions, outputs, denoiser) are not part of it: a new stop
          *  option once made every saved checkpoint unusable. */
         static final java.util.Set<String> NOT_IMAGE = java.util.Set.of("samples", "timeLimit", "noiseThreshold", "stopMetric",
-                "denoiser", "png", "exr", "fps", "devices");
+                "denoiser", "png", "exr", "fps", "devices", "eye", "shaderPack");
         static String signature(OfflineSettings s, int w, int h) {
             java.util.TreeMap<Object, Object> p = new java.util.TreeMap<>(s.save());
             NOT_IMAGE.forEach(p::remove);
@@ -438,7 +440,7 @@ public final class RenderQueue {
                 if (cpu) NativeBridge.offlineCpuRead(sum, sq, null, null);
                 metrics = metrics(sum.asFloatBuffer(), sq.asFloatBuffer(), w * h);
                 job.noise = metrics.noise(); job.relMse = metrics.relMse(); job.mape = metrics.mape(); job.rmse = metrics.rmse();
-                if (job.type.equals("photo")) job.preview = preview(sum.asFloatBuffer(), w, h, job.exposure, ++previewVersion);
+                if (job.type.equals("photo")) job.preview = preview(sum.asFloatBuffer(), w, h, job.exposure, ++previewVersion, job.camera, s.eye);
                 if (s.noiseThreshold > 0 && pass >= 16 && metrics.of(s.stopMetric) <= s.noiseThreshold) done = true;
             }
             // every 5 minutes a checkpoint as well (a crash or a closed game resumes from it, see Checkpoint)
@@ -468,7 +470,7 @@ public final class RenderQueue {
         Metrics last = metrics(sum.asFloatBuffer(), sq.asFloatBuffer(), w * h);           // the final image's estimates
         job.noise = last.noise(); job.relMse = last.relMse(); job.mape = last.mape(); job.rmse = last.rmse();
         job.seconds = (System.nanoTime() - start) * 1e-9;
-        if (job.type.equals("photo")) job.preview = preview(sum.asFloatBuffer(), w, h, job.exposure, ++previewVersion);
+        if (job.type.equals("photo")) job.preview = preview(sum.asFloatBuffer(), w, h, job.exposure, ++previewVersion, job.camera, s.eye);
         // paused: keep the state for a later resume (the outputs below are still written: the image so far)
         if (stopRequested && resumable(s) && job.type.equals("photo"))
             Checkpoint.write(job, s, w, h, pass, NativeBridge.offlineIteration(), (System.nanoTime() - start) * 1e-9, sum, sq, alb, nor);
@@ -534,19 +536,27 @@ public final class RenderQueue {
     }
 
     /** Live image for the queue screens: box-filtered down to at most 480 x 270, the PNG's display curve. */
-    static Preview preview(FloatBuffer sum, int w, int h, float exposure, long version) {
+    static Preview preview(FloatBuffer sum, int w, int h, float exposure, long version, float[] camera, boolean eye) {
         int f = Math.max(1, Math.max((w + 479) / 480, (h + 269) / 270)), pw = Math.max(1, w / f), ph = Math.max(1, h / f);
-        int[] out = new int[pw * ph];
+        // box-filtered linear means (renderer row order: bottom row first), then the PNG's display mapping at this size
+        float[] small = new float[3 * pw * ph];
         for (int y = 0; y < ph; ++y) for (int x = 0; x < pw; ++x) {
             double r = 0, g = 0, b = 0; int k = 0;
             for (int dy = 0; dy < f; ++dy) for (int dx = 0; dx < f; ++dx) {
-                int sx = x * f + dx, sy = h - 1 - (y * f + dy);       // the sums are bottom row first
-                if (sx >= w || sy < 0) continue;
+                int sx = x * f + dx, sy = y * f + dy;
+                if (sx >= w || sy >= h) continue;
                 int i = 4 * (sy * w + sx); float c = Math.max(1f, sum.get(i + 3));
                 r += sum.get(i) / c; g += sum.get(i + 1) / c; b += sum.get(i + 2) / c; ++k;
             }
             k = Math.max(1, k);
-            out[y * pw + x] = 0xFF000000 | display(b / k, exposure) << 16 | display(g / k, exposure) << 8 | display(r / k, exposure);
+            int o = 3 * (y * pw + x);
+            small[o] = (float)(r / k); small[o + 1] = (float)(g / k); small[o + 2] = (float)(b / k);
+        }
+        float[] shown = displayLinear(small, pw, ph, camera, exposure, eye && camera != null);
+        int[] out = new int[pw * ph];
+        for (int y = 0; y < ph; ++y) for (int x = 0; x < pw; ++x) {
+            int o = 3 * ((ph - 1 - y) * pw + x);
+            out[y * pw + x] = 0xFF000000 | display(shown[o + 2], 1f) << 16 | display(shown[o + 1], 1f) << 8 | display(shown[o], 1f);
         }
         return new Preview(pw, ph, out, version);
     }
@@ -594,7 +604,12 @@ public final class RenderQueue {
             ExrWriter.write(dir.resolve("denoised.exr"), w, h, out);
             shown = out;
         }
-        if (s.png) writePng(dir.resolve("final.png"), w, h, shown, scene.exposure);
+        if (s.png) {
+            float[] display = displayLinear(shown, w, h, scene.camera, scene.exposure, s.eye);
+            writePng(dir.resolve("final.png"), w, h, display, 1f);
+            PostHook hook = postHook;
+            if (hook != null && s.shaderPack) hook.apply(dir.resolve("final-post.png"), w, h, display, 1f);
+        }
         Files.writeString(dir.resolve("render.txt"), manifest(scene, acc, w, h, s));
     }
 
@@ -673,6 +688,34 @@ public final class RenderQueue {
         ByteBuffer b = ByteBuffer.allocateDirect(v.length * 4).order(ByteOrder.nativeOrder());
         b.asFloatBuffer().put(v);
         return b;
+    }
+
+    /** Set by the game (ShaderPost): the shader pack's post-processing of a finished photo -> final-post.png. Headless tools
+     *  leave it null (no game classes on this path). rgb: linear, renderer row order; exposure: the capture's. */
+    interface PostHook { void apply(Path file, int w, int h, float[] rgb, float exposure); }
+    static volatile PostHook postHook;
+
+    /** Display-relative linear image (1 = display white, renderer row order) for PNG outputs and the shader pack: as the
+     *  human eye would see the scene (eye: NativeBridge.eyeImage - steady adaptation to the image, rods at night, glare;
+     *  the camera block gives the field of view and the exposure compensation) or at the capture's exposure. */
+    static float[] displayLinear(float[] rgb, int w, int h, float[] camera, float exposure, boolean eye) {
+        return displayLinear(rgb, w, h, camera, exposure, eye, null, 0);
+    }
+    /** eyeState / dt: the eye's state carried across the frames of a video (null for a still). */
+    static float[] displayLinear(float[] rgb, int w, int h, float[] camera, float exposure, boolean eye, float[] eyeState, float dt) {
+        float[] out = new float[3 * w * h];
+        if (eye) {
+            float tanY = camera != null && camera.length > 26 && camera[12] > 0 ? camera[12] : .7f;
+            float ev = camera != null && camera.length > 26 ? camera[26] : 0;
+            try {
+                NativeBridge.eyeImage(rgb, w, h, (float)Math.toDegrees(2 * Math.atan(tanY) / h), ev, out, eyeState, dt);
+                return out;
+            } catch (RuntimeException | LinkageError e) {
+                System.err.println("[SpectralGI] eye model unavailable for the PNG, using the capture's exposure: " + e);
+            }
+        }
+        for (int i = 0; i < out.length; ++i) out[i] = Math.max(0, rgb[i]) * exposure;
+        return out;
     }
 
     /** The real-time display curve (filmic shoulder, sRGB) at the exposure of the capture. */

@@ -254,6 +254,7 @@ final class Cinema {
         float[] previous = null;
         double previousOx = 0, previousOz = 0;
         float[] previousDenoised = null;
+        float[] eyeState = new float[32];                  // human eye model state across the clip (NativeBridge.eyeImage)
         RenderQueue.Accumulation last = null;
         int applied = 0, rendered = 0;
         Path out = job.output();
@@ -319,7 +320,14 @@ final class Cinema {
             } else if (s.denoiser == OfflineSettings.Denoiser.OIDN) {
                 shown = RenderQueue.denoise(w, h, acc.beauty(), acc.albedo(), acc.normal());
             }
-            if (s.png) RenderQueue.writePng(out.resolve(name + ".png"), w, h, shown, cameraFrame != null ? cameraFrame.exposure() : base.exposure);
+            if (s.png) {
+                // the eye adapts across the clip as it would in real time (1/fps per frame; the first frame starts adapted)
+                float[] display = RenderQueue.displayLinear(shown, w, h, camera, cameraFrame != null ? cameraFrame.exposure() : base.exposure,
+                        s.eye, eyeState, 1f / Math.max(1, s.fps));
+                RenderQueue.writePng(out.resolve(name + ".png"), w, h, display, 1f);
+                RenderQueue.PostHook hook = RenderQueue.postHook;
+                if (hook != null && s.shaderPack) hook.apply(out.resolve(name + "-post.png"), w, h, display, 1f);
+            }
             // without PNGs the denoised frames are delivered as EXR (they existed only inside the PNGs before)
             else if (s.denoiser != OfflineSettings.Denoiser.NONE) ExrWriter.write(out.resolve(name + "-denoised.exr"), w, h, shown);
             previous = camera; previousOx = ox; previousOz = oz;

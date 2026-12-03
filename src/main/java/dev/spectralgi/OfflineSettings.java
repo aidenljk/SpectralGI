@@ -53,6 +53,11 @@ public final class OfflineSettings {
     int giRange = 8;                    // chunks of scene captured around the camera
     int seed = 1;
     boolean exr = true, png = true;
+    // Display of the PNGs (never the EXRs, which stay physical radiance): eye = as the human eye would see the scene
+    // (adaptation to the image, rod vision at night, glare of light the display cannot show; NativeBridge.eyeImage),
+    // off (default: physically exact pixels, the look of existing jobs) = the capture's camera exposure. shaderPack = also
+    // write <name>-post.png through the active shader pack's post-processing tail (when a pack is active).
+    boolean eye = false, shaderPack = true;
     int fps = 30;                       // cinema
 
     static OfflineSettings defaults() { return new OfflineSettings(); }
@@ -122,6 +127,7 @@ public final class OfflineSettings {
         p.setProperty("mergeRadius", "" + mergeRadius); p.setProperty("mergeAlpha", "" + mergeAlpha); p.setProperty("largeStep", "" + largeStep);
         p.setProperty("width", "" + width); p.setProperty("height", "" + height); p.setProperty("giRange", "" + giRange);
         p.setProperty("seed", "" + seed); p.setProperty("exr", "" + exr); p.setProperty("png", "" + png); p.setProperty("fps", "" + fps);
+        p.setProperty("eye", "" + eye); p.setProperty("shaderPack", "" + shaderPack);
         return p;
     }
 
@@ -152,6 +158,7 @@ public final class OfflineSettings {
         s.mergeRadius = f(p, "mergeRadius", s.mergeRadius); s.mergeAlpha = f(p, "mergeAlpha", s.mergeAlpha); s.largeStep = f(p, "largeStep", s.largeStep);
         s.width = i(p, "width", s.width); s.height = i(p, "height", s.height); s.giRange = i(p, "giRange", s.giRange);
         s.seed = i(p, "seed", s.seed); s.exr = b(p, "exr", s.exr); s.png = b(p, "png", s.png); s.fps = i(p, "fps", s.fps);
+        s.eye = b(p, "eye", s.eye); s.shaderPack = b(p, "shaderPack", s.shaderPack);
         return s;
     }
 

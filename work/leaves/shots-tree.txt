@@ -1,0 +1,5 @@
+# leaf sun flecks: floating grass platform with a fancy oak (tall canopy) and an oak, sun at ~60 degrees (coast world)
+go|4500|tp @s 1969 200 1254 0 30|15
+tree|4500|fill 1958 189 1243 1980 215 1265 minecraft:air;fill 1958 190 1243 1980 190 1265 minecraft:grass_block;place feature minecraft:fancy_oak 1966 191 1251;place feature minecraft:oak 1974 191 1259;tp @s 1970.5 192.6 1255.5 135 45|20
+treeb|4500|tp @s 1962.5 192.6 1247.5 -45 50|8
+treec|4500|tp @s 1977.5 193.6 1262.5 135 40|8

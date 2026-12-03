@@ -163,6 +163,8 @@ final class OfflineSettingsScreen extends GameOptionsScreen {
         out.add(option("fps", e -> "" + e.fps, e -> e.fps = next(e.fps, new int[]{24, 25, 30, 48, 60})));
         out.add(option("exr", e -> on(e.exr), e -> e.exr = !e.exr));
         out.add(option("png", e -> on(e.png), e -> e.png = !e.png));
+        out.add(option("eye", e -> on(e.eye), e -> e.eye = !e.eye));
+        out.add(option("shader_pack", e -> on(e.shaderPack), e -> e.shaderPack = !e.shaderPack));
         out.add(option("seed", e -> "" + e.seed, e -> e.seed = e.seed % 16 + 1));
         section("output", out);
 

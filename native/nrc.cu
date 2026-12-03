@@ -9,7 +9,10 @@ __device__ __forceinline__ float warpSum(float v) {
     return v;
 }
 
-extern "C" __global__ void nrcTrain(const float* P, float* G, const NrcRecord* records, const unsigned* count, unsigned* valid) {
+// scale: the current exposure (display units per radiance unit). Targets and predictions are in display units, so
+// the relative loss's floor (.01) is 1% of display white at any light level (in raw radiance a night scene lay far
+// below it and the cache predicted moonlight in unlit rooms).
+extern "C" __global__ void nrcTrain(const float* P, float* G, const NrcRecord* records, const unsigned* count, unsigned* valid, float scale) {
     // The grid covers the record capacity; blocks past this frame's records leave at once.
     if (blockIdx.x * blockDim.x >= min(*count, NRC_CAPACITY)) return;
     __shared__ float g[NRC_MLP];
@@ -34,7 +37,7 @@ extern "C" __global__ void nrcTrain(const float* P, float* G, const NrcRecord* r
         nrcEncode(P, rec.p, rec.n, rec.w, in);
         nrcForward(P, in, h1, h2, out);
         // Relative L2 loss (o - y)^2 / (sg(o)^2 + .01), averaged over the batch.
-        for (int k = 0; k < 3; ++k) d[k] = 2.f * (out[k] - rec.target[k]) / ((out[k] * out[k] + .01f) * float(total));
+        for (int k = 0; k < 3; ++k) d[k] = 2.f * (out[k] - scale * rec.target[k]) / ((out[k] * out[k] + .01f) * float(total));
     } else {
         for (int k = 0; k < NRC_INPUTS; ++k) in[k] = 0.f;
         for (int k = 0; k < NRC_HIDDEN; ++k) { h1[k] = 0.f; h2[k] = 0.f; }
@@ -99,7 +102,7 @@ extern "C" __global__ void nrcTrain(const float* P, float* G, const NrcRecord* r
 // The camera pass queues at most one query per pixel, so no two threads touch the same pixel.
 struct Rgba { float x, y, z, w; };
 extern "C" __global__ void nrcInfer(const float* P, const NrcQuery* queries, const unsigned* count, Rgba* sample,
-                                    unsigned long long color, int width, int height, float limit) {
+                                    unsigned long long color, int width, int height, float limit, float scale) {
     const unsigned total = min(*count, NRC_QUERY_CAPACITY);
     if (blockIdx.x * blockDim.x >= total) return;
     __shared__ float m[NRC_MLP];
@@ -111,13 +114,15 @@ extern "C" __global__ void nrcInfer(const float* P, const NrcQuery* queries, con
     float in[NRC_INPUTS], h1[NRC_HIDDEN], h2[NRC_HIDDEN], out[3], c[3];
     nrcEncode(P, q.p, q.n, q.w, in);
     nrcForwardMlp(m, in, h1, h2, out);
-    for (int k = 0; k < 3; ++k) { float v = q.weight[k] * fmaxf(out[k], 0.f); c[k] = isfinite(v) ? v : 0.f; }
+    for (int k = 0; k < 3; ++k) { float v = q.weight[k] * fmaxf(out[k], 0.f) / scale; c[k] = isfinite(v) ? v : 0.f; }
     if (sample) { Rgba& s = sample[q.pixel]; s.x += c[0]; s.y += c[1]; s.z += c[2]; }
     if (color) {
         // The DLSS colour surface is stored top down (NGX convention).
         const int x = int(q.pixel % unsigned(width)), y = height - 1 - int(q.pixel / unsigned(width));
         float4 v = surf2Dread<float4>(color, x * 16, y);
-        v.x = fminf(v.x + c[0], limit); v.y = fminf(v.y + c[1], limit); v.z = fminf(v.z + c[2], limit);
+        // (the DLSS colour input is pre-exposed by the same scale: host.cpp dlssPreExposure)
+        v.x = fminf(v.x + c[0] * scale, limit * scale); v.y = fminf(v.y + c[1] * scale, limit * scale);
+        v.z = fminf(v.z + c[2] * scale, limit * scale);
         surf2Dwrite(v, color, x * 16, y);
     }
 }

@@ -48,6 +48,8 @@ struct CpuScene {
 void cpuStart(CpuScene&& scene,int threads,const std::string& dir);
 void cpuStop();
 void cpuRead(float* sum,float* sumSq,float* albedo,float* normal);
+void eyeGlareWeightsHost(float degPerPx,float* eta);   // optics.cuh eyeGlareWeights (glare pyramid level weights)
+float eyeImage(const float* rgb,int w,int h,float degPerPx,float ev,float* out,float* carried,float dt);   // eye model, CPU
 int cpuPasses();
 void cpuResumeAt(unsigned passes);
 void cpuOverflow(unsigned* out);
@@ -61,7 +63,7 @@ constexpr int ENTITY_KEY_Y = 8192;
 inline int keyY(const Key& k) { return k[1] >= ENTITY_KEY_Y/2 ? k[1]-ENTITY_KEY_Y : k[1]; }
 constexpr unsigned photonCapacity = 1u << 20;
 constexpr std::size_t maxEmitters = 192;
-enum Program { Photons, Camera, Resolve, Display, EnvBake, EnvRows, EnvMarginal, Exposure, LightGrid, Walk, Finish, Restir, Miss, Hit, ProgramCount };
+enum Program { Photons, Camera, Resolve, Display, EnvBake, EnvRows, EnvMarginal, Exposure, LightGrid, Walk, Finish, Restir, RestirGi, WalkGi, EyeKey, Miss, Hit, ProgramCount };
 using CameraBlock = std::array<float, CAMERA_FLOATS>;
 
 void checkCuda(CUresult result, const char* operation) {
@@ -350,6 +352,8 @@ static void cameraMatrices(const CameraBlock& c, float* view, float* clip) {
     std::copy(m,m+16,view);
     std::copy(q,q+16,clip);
 }
+// tests: SPECTRALGI_FOLIAGE=0 makes light rays test every leaf face again (scene.cuh foliageTested)
+static int foliageOff() { static const int off=std::getenv("SPECTRALGI_FOLIAGE") && std::getenv("SPECTRALGI_FOLIAGE")[0]=='0' ? 1 : 0; return off; }
 static float halton(unsigned i, unsigned base) {
     float f=1, r=0;
     for (; i; i/=base) { f/=base; r+=f*(i%base); }
@@ -405,6 +409,12 @@ public:
     unsigned mediumAt(float x, float y, float z);
     void setPbr(int w, int h, const unsigned char* spec, const unsigned char* normal);
     float exposure() { collectReadbacks(); return exposureCache[0]; }
+    // Display units per radiance unit for this frame (manual exposure, else the last read-back adapted one): the scale
+    // of the DLSS pre-exposure and of the radiance cache's training units (same value within a frame).
+    float displayScale(const CameraBlock& camera) const {
+        const float e=camera[27]>0 ? camera[27] : (exposureCache[0]>0 ? exposureCache[0] : .83f);
+        return std::clamp(e,1e-4f,1e8f);
+    }
     // DLSS keeps its own history (the classic resolve does not run): -1 = not applicable.
     float historyLength() { collectReadbacks(); return lastDlss ? -1.f : exposureCache[2]; }
     int lightCount() const { return emitterCount; }
@@ -454,6 +464,9 @@ public:
         CU(cuModuleLoadDataEx(&postModule,ptx,0,nullptr,nullptr));
         CU(cuModuleGetFunction(&postDisplay,postModule,"display"));
         CU(cuModuleGetFunction(&postExposure,postModule,"exposure"));
+        CU(cuModuleGetFunction(&postGlareSource,postModule,"glareSource"));
+        CU(cuModuleGetFunction(&postGlareDown,postModule,"glareDown"));
+        CU(cuModuleGetFunction(&postGlareUp,postModule,"glareUp"));
     }
     ~Renderer();
 private:
@@ -471,7 +484,12 @@ private:
     Buffer restirTemporal[2], restirFinal[2], restirGeom[2], restirNormal[2], restirHit;
     bool restirPrevOk{};        // last frame wrote final reservoirs for the current emitter table and size
     bool restirSpatial{};       // spatial reuse pass on (SPECTRALGI_RESTIR_MODE bit 16; off by default)
+    // ReSTIR GI (flag 512): the walk's candidates, reservoirs (ping-pong), throughput up to the primary vertex
+    Buffer giCandidate, giReservoir[2], giThroughput;
+    bool giPrevOk{};            // last frame wrote GI reservoirs at this size with the same bounce count
+    int giBounces{-1};
     CUevent ngxDone{};          // DLSS evaluation complete (recorded on the legacy stream, waited on by ours)
+    CUevent ngxInputs{};        // DLSS inputs written (recorded on our stream, waited on by the legacy stream)
     Buffer env, envCdf, histogram, exposureState, hdri, lightCells, specAtlas, normalAtlas;
     Buffer lighting, reflectance, lightingHistories[2], resolved;
     Dlss dlss;
@@ -479,8 +497,12 @@ private:
     CUmodule nrcModule{};
     // Display / exposure CUDA kernels (post.ptx); the OptiX raygen versions are the fallback.
     CUmodule postModule{};
-    CUfunction postDisplay{}, postExposure{};
+    CUfunction postDisplay{}, postExposure{}, postGlareSource{}, postGlareDown{}, postGlareUp{};
     void runDisplay(const Params& p,int outW,int outH,bool dlssPath);
+    // Eye model (camera[C_AMBIENT] < 0): glare pyramid levels and their coarse-to-fine sums (half display size down),
+    // and the clock of the adaptation step.
+    Buffer glareLevel[EYE_GLARE_LEVELS], glareSum[EYE_GLARE_LEVELS];
+    std::chrono::steady_clock::time_point eyeClock{};
     CUfunction nrcTrain{}, nrcAdam{}, nrcInfer{};
     Buffer nrcParams, nrcGrads, nrcMoment, nrcVariance, nrcRecords, nrcCount, nrcQueries, nrcQueryCount, nrcValid;
     int nrcSteps{};
@@ -533,7 +555,8 @@ private:
                           OMltBootstrap, OMltChain, OMltPublish, OMediumAt, OGuideBuild, OTilePT, OTileBidir, OTileStats, OTileFold };
     // Adaptive integrator (mode 7): guide tables, sun-disc histogram, candidate statistics and the schedule state.
     Buffer gKeys, gAccC, gAccL, gAccP, gProbC, gProbL, gAlphaC, gAlphaL, gImp, gDiscAcc, gDiscProb, gCand, gTileMom, gPhot,
-           gTileMode, gTileK, gTileList, gTileStats, gTileRel, bCausticHead, bCausticNext, bCausticCount, bCausticMedium, bCausticMediumCount, bMediumHead;
+           gTileMode, gTileK, gTileList, gTileStats, gTileRel, bCausticHead, bCausticNext, bCausticCount, bCausticMedium, bCausticMediumCount, bMediumHead,
+           bCausticHead2, bCausticNext2;
     unsigned lastCausticPhotons=0;   // pure caustic photons stored by the last light pass (Adaptive)
     // Tile-local Adaptive state (offline mode 7): per 16x16 tile the decided mode (0 PT, 1 bidirectional) and the
     // path-tracing samples per pixel; costs per sample from timed launches.
@@ -649,7 +672,8 @@ void Renderer::initialize(const char* ptx, std::size_t bytes) {
     std::array<OptixProgramGroupDesc, ProgramCount> desc{};
     const char* rays[] = {"__raygen__photons", "__raygen__camera", "__raygen__resolve", "__raygen__display",
                           "__raygen__envBake", "__raygen__envRows", "__raygen__envMarginal", "__raygen__exposure",
-                          "__raygen__lightGrid", "__raygen__walk", "__raygen__finish", "__raygen__restir"};
+                          "__raygen__lightGrid", "__raygen__walk", "__raygen__finish", "__raygen__restir", "__raygen__restirGi",
+                          "__raygen__walkGi", "__raygen__eyeKey"};
     static_assert(sizeof(rays)/sizeof(rays[0]) == Miss, "one entry point per raygen program");
     for (int i=0; i<Miss; ++i) {
         desc[i].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
@@ -700,8 +724,8 @@ void Renderer::initialize(const char* ptx, std::size_t bytes) {
     for (Timer& timer : timers) timer.init();
     env.reserve(gpu, sizeof(F4)*ENV_W*ENV_H);
     envCdf.reserve(gpu, sizeof(float)*ENV_CDF);
-    histogram.reserve(gpu, sizeof(unsigned)*(EXPOSURE_BINS+2));
-    exposureState.reserve(gpu, sizeof(float)*4);
+    histogram.reserve(gpu, sizeof(unsigned)*EXPOSURE_SLOTS);
+    exposureState.reserve(gpu, sizeof(float)*EYE_STATE_FLOATS);
     lightCells.reserve(gpu, sizeof(LightSlot)*LIGHT_SLOTS*LIGHT_GRID*LIGHT_GRID*LIGHT_GRID);
     CU(cuMemsetD8Async(histogram.get(), 0, histogram.size(), gpu.stream));
     CU(cuMemsetD8Async(exposureState.get(), 0, exposureState.size(), gpu.stream));
@@ -725,6 +749,8 @@ Renderer::~Renderer() {
     for (TexArray* a : {&dlss.color,&dlss.diffuse,&dlss.specular,&dlss.normals,&dlss.depth,&dlss.motion,&dlss.output}) a->destroy();
     if (dlss.ready && dlss.shutdown) dlss.shutdown();
     if (dlss.dll) FreeLibrary(dlss.dll);
+    if (ngxDone) cuEventDestroy(ngxDone);
+    if (ngxInputs) cuEventDestroy(ngxInputs);
     for (Readback& slot : exposureSlots) {
         if (slot.host) cuMemFreeHost(slot.host);
         if (slot.done) cuEventDestroy(slot.done);
@@ -1377,7 +1403,7 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) {
             p.specAtlas=specAtlas.as<unsigned>(); p.normalAtlas=normalAtlas.as<unsigned>();
         }
-        wavePhases(originX,originZ,camera[18],p.wavePhase);   // waves: world position (floating origin) + time, in double
+        wavePhases(originX,originZ,camera[18],p.wavePhase); p.foliageOff=foliageOff();   // waves: world position (floating origin) + time, in double
         // Static = same camera block, resolution and scene as last frame. Real time ignores the wave
         // phase (animated water keeps its own short history); reference accumulation must restart.
         bool still=historyValid && !sceneChanged && prevWidth==w && prevHeight==h;
@@ -1437,7 +1463,8 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
             const TexArray* in[6]={&dlss.color,&dlss.diffuse,&dlss.specular,&dlss.normals,&dlss.depth,&dlss.motion};
             for (int i=0;i<6;++i) p.dlssSurface[i]=in[i]->surf;
             p.dlssOutput=dlss.output.tex; p.outWidth=dlss.outW; p.outHeight=dlss.outH;
-        }
+            p.dlssPreExposure=displayScale(camera);
+        } else p.dlssPreExposure=1.f;
         p.guide=guides[next].as<F4>(); p.prevGuide=guides[prev].as<F4>();
         p.motion=motion.as<F4>();
         // Flow and world normals are only consumed by the temporal denoiser model.
@@ -1473,6 +1500,37 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         // ReSTIR DI buffers (real time only); the previous frame's reservoirs count if they were written at this size,
         // for this emitter table, with a valid history
         const bool useRestir=(flags&256) && !(flags&32);
+        // ReSTIR GI needs GI with at least two scattering vertices (x2 does light sampling)
+        const bool useGi=(flags&512) && !(flags&32) && (flags&1) && bounces>=2;
+        if (!useGi) p.flags&=~512;
+        if (useRestir || useGi) {
+            const size_t px=size_t(w)*h;
+            restirHit.reserve(gpu,px*16);
+            for (int i=0;i<2;++i) { restirGeom[i].reserve(gpu,px*sizeof(F4)); restirNormal[i].reserve(gpu,px*sizeof(F4)); }
+            p.restirHit=restirHit.as<unsigned>();
+            p.restirGeom=restirGeom[next].as<F4>(); p.restirPrevGeom=restirGeom[prev].as<F4>();
+            p.restirNormal=restirNormal[next].as<F4>(); p.restirPrevNormal=restirNormal[prev].as<F4>();
+        }
+        if (useGi) {
+            const size_t px=size_t(w)*h;
+            giCandidate.reserve(gpu,px*sizeof(ReservoirGI));
+            for (int i=0;i<2;++i) giReservoir[i].reserve(gpu,px*sizeof(ReservoirGI));
+            giThroughput.reserve(gpu,px*sizeof(F4));
+            CU(cuMemsetD8Async(giThroughput.get(),0,px*sizeof(F4),gpu.stream));
+            p.giCandidate=giCandidate.as<ReservoirGI>(); p.giThroughput=giThroughput.as<F4>();
+            p.giCurrent=giReservoir[next].as<ReservoirGI>(); p.giPrev=giReservoir[prev].as<ReservoirGI>();
+            // a changed bounce count changes x2's radiance: the previous reservoirs do not carry over
+            p.giPrevValid=giPrevOk && historyValid && prevWidth==w && prevHeight==h && giBounces==bounces ? 1 : 0;
+            auto envf=[](const char* n,double d) { const char* v=std::getenv(n); return v?std::atof(v):d; };
+            // default 3: temporal + spatial reuse of previous-frame reservoirs (pairwise MIS), 1 neighbour within 16 px,
+            // confidence cap 20. GPU at 853x533 (gallery): GI pass .38 ms without reuse, .89 temporal, 1.28 + 1 neighbour,
+            // 1.70 + 2, 2.18 + 3; the walk +.1 ms. Per-frame error (GiCheck room) .82 temporal, .51 + 1, .45 + 2, .43 + 3.
+            static const int giMode=int(envf("SPECTRALGI_GI_MODE",3));
+            static const float giCap=float(envf("SPECTRALGI_GI_CAP",20)), giRadius=float(envf("SPECTRALGI_GI_RADIUS",16));
+            static const int giNeigh=int(envf("SPECTRALGI_GI_NEIGH",1));
+            p.giMode=giMode; p.giCap=giCap; p.giRadius=giRadius; p.giNeighbours=std::clamp(giNeigh,0,8);
+            giBounces=bounces;
+        }
         if (useRestir) {
             const size_t px=size_t(w)*h;
             // default 12: temporal reuse with the unbiased 1/Z normalisation. Measured (RestirCheck, night floor, 32 lamps,
@@ -1480,16 +1538,13 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
             // .402 / .294 open; adding spatial reuse made it worse in both (.392 / .330, also with the temporal input
             // taken before it), visibility reuse darkened the image 5-12%. Both stay available as test bits (16, 1|2).
             static const int restirMode=std::getenv("SPECTRALGI_RESTIR_MODE")?std::atoi(std::getenv("SPECTRALGI_RESTIR_MODE")):12;
-            restirHit.reserve(gpu,px*16);
-            for (int i=0;i<2;++i) { restirTemporal[i].reserve(gpu,px*sizeof(ReservoirDI)); restirFinal[i].reserve(gpu,px*sizeof(ReservoirDI)); restirGeom[i].reserve(gpu,px*sizeof(F4)); restirNormal[i].reserve(gpu,px*sizeof(F4)); }
-            p.restirTemporal=restirTemporal[next].as<ReservoirDI>(); p.restirHit=restirHit.as<unsigned>();
+            for (int i=0;i<2;++i) { restirTemporal[i].reserve(gpu,px*sizeof(ReservoirDI)); restirFinal[i].reserve(gpu,px*sizeof(ReservoirDI)); }
+            p.restirTemporal=restirTemporal[next].as<ReservoirDI>();
             // without spatial reuse the temporal reservoirs are the final ones (no spatial pass)
             restirSpatial=(restirMode&16)!=0;
             p.restirFinal=(restirSpatial?restirFinal[next]:restirTemporal[next]).as<ReservoirDI>();
             // the next frame's temporal reuse reads this frame's temporal reservoirs (mode 32) or its final ones
             p.restirPrev=((restirMode&32) || !restirSpatial?restirTemporal[prev]:restirFinal[prev]).as<ReservoirDI>();
-            p.restirGeom=restirGeom[next].as<F4>(); p.restirPrevGeom=restirGeom[prev].as<F4>();
-            p.restirNormal=restirNormal[next].as<F4>(); p.restirPrevNormal=restirNormal[prev].as<F4>();
             p.restirPrevValid=restirPrevOk && historyValid && prevWidth==w && prevHeight==h ? 1 : 0;
             p.restirMode=restirMode;
             auto envf=[](const char* n,double d) { const char* v=std::getenv(n); return v?std::atof(v):d; };
@@ -1524,19 +1579,25 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         profile.mark(gpu.stream,"camera");
         if (useRestir) { if (restirSpatial) launch(Restir,w,h); restirPrevOk=true; profile.mark(gpu.stream,"restir"); }
         else restirPrevOk=false;
-        launch(Walk,startCapacity,1);
+        // Two builds of the walk: the ReSTIR GI bookkeeping in every path cost 0.8 ms (water view, 853x533) with GI off.
+        launch(useGi?WalkGi:Walk,startCapacity,1);
         profile.mark(gpu.stream,"walk");
+        if (useGi) { launch(RestirGi,w,h); giPrevOk=true; profile.mark(gpu.stream,"restir-gi"); }
+        else giPrevOk=false;
         launch(Finish,w,h);
         profile.mark(gpu.stream,"finish");
+        // The cache learns and predicts radiance in display units (x the current exposure): its relative loss has an
+        // absolute floor (.01), so in raw units every night scene (radiance ~1e-6) sat far below it - the cache could not
+        // tell moonlight from no light, and the dark-adapted eye showed its error as light in a sealed room.
+        float nrcScale=displayScale(camera);
         if (useNrc && nrcInfer) {
             // Paths that ended into the cache get its prediction added before resolve / DLSS.
             // With DLSS the prediction goes only into its colour surface; the classic buffers are idle.
             CUdeviceptr P=nrcParams.get(), Q=nrcQueries.get(), QC=nrcQueryCount.get(), S=useDlss ? 0 : sample.get();
             unsigned long long color=useDlss ? dlss.color.surf : 0;
             int width=w, height=h;
-            const float e=camera[27]>0 ? camera[27] : (exposureCache[0]>0 ? exposureCache[0] : .83f);
-            float limit=64.f/e;
-            void* args[]={&P,&Q,&QC,&S,&color,&width,&height,&limit};
+            float limit=64.f/nrcScale;
+            void* args[]={&P,&Q,&QC,&S,&color,&width,&height,&limit,&nrcScale};
             const unsigned queries=std::min<unsigned>(unsigned(w)*unsigned(h),NRC_QUERY_CAPACITY);
             CU(cuLaunchKernel(nrcInfer,(queries+127)/128,1,1,128,1,1,0,gpu.stream,args,nullptr));
             profile.mark(gpu.stream,"nrc-infer");
@@ -1545,7 +1606,7 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
             // Train on this frame's records, then one Adam step (bias-corrected).
             CUdeviceptr P=nrcParams.get(), G=nrcGrads.get(), M=nrcMoment.get(), Vv=nrcVariance.get();
             CUdeviceptr R=nrcRecords.get(), C=nrcCount.get(), Vd=nrcValid.get();
-            void* train[]={&P,&G,&R,&C,&Vd};
+            void* train[]={&P,&G,&R,&C,&Vd,&nrcScale};
             CU(cuLaunchKernel(nrcTrain,NRC_CAPACITY/128,1,1,128,1,1,0,gpu.stream,train,nullptr));
             ++nrcSteps;
             float rate=.005f, bias1=1-std::pow(.9f,float(nrcSteps)), bias2=1-std::pow(.99f,float(nrcSteps));
@@ -1553,6 +1614,7 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
             CU(cuLaunchKernel(nrcAdam,(NRC_PARAMS+255)/256,1,1,256,1,1,0,gpu.stream,adam,nullptr));
             profile.mark(gpu.stream,"nrc-train");
         }
+        if (camera[28]<0) launch(EyeKey,EYE_KEY_RAYS,1);   // eye model: visible share of the sun / moon disc (glare)
         if (!useDlss) { launch(Resolve,w,h); linearFrame=rendered; }   // DLSS meters exposure in Display
         profile.mark(gpu.stream,"resolve");
         if (useDlss) {
@@ -1565,15 +1627,36 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
             // (Measured: static-image frame-to-frame change 0.70 vs 11.5 with the opposite sign.)
             // Inputs are stored top down (NGX convention), so the vertical jitter changes sign.
             in.jitterX=.5f-p.jitter[0]; in.jitterY=p.jitter[1]-.5f;
+            static const int jitterFlip=std::getenv("SPECTRALGI_JITTER_FLIP")?std::atoi(std::getenv("SPECTRALGI_JITTER_FLIP")):0;   // tests
+            if (jitterFlip&1) in.jitterX=-in.jitterX;
+            if (jitterFlip&2) in.jitterY=-in.jitterY;
             // Real time between frames (not the CUDA time of an earlier frame).
             const auto now=std::chrono::steady_clock::now();
             const float delta=lastFrameClock.time_since_epoch().count()
                 ? std::chrono::duration<float,std::milli>(now-lastFrameClock).count() : 16.f;
             lastFrameClock=now;
-            in.frameMs=std::clamp(delta,1.f,200.f); in.preExposure=1;
+            in.frameMs=std::clamp(delta,1.f,200.f); in.preExposure=p.dlssPreExposure;
             in.reset=(dlss.reset || !historyValid) ? 1 : 0;
             in.renderWidth=unsigned(w); in.renderHeight=unsigned(h);
             cameraMatrices(camera,in.worldToView,in.viewToClip);
+            static const bool dlssLog=std::getenv("SPECTRALGI_DLSS_LOG")!=nullptr;   // tests: per-frame DLSS inputs
+            if (dlssLog) {
+                int at=-1; float most=0.f;
+                for (int i=0;i<CAMERA_FLOATS;++i) if (i!=18 && std::abs(camera[i]-previous[i])>most) { most=std::abs(camera[i]-previous[i]); at=i; }
+                std::fprintf(stderr,"[dlss] frame %llu %dx%d jitter %.3f %.3f reset %d ms %.1f camera delta %g at %d pos %.5f %.5f %.5f\n",
+                             (unsigned long long)rendered,w,h,in.jitterX,in.jitterY,in.reset,in.frameMs,most,at,camera[0],camera[1],camera[2]);
+            }
+            // NGX evaluates on the legacy default stream, which does not wait for our non-blocking stream: without this
+            // it read the colour / guides while the camera and finish passes of this frame were still writing them, i.e.
+            // partly the previous frame's samples with this frame's jitter. Preset F (RR2) then followed the jitter in
+            // a still view (in game, under load: walls shifted ~1 px back and forth, correlation -0.97 with the jitter;
+            // headless, with an idle GPU, the race rarely hit). SPECTRALGI_NGX_PRE=0 turns the wait off (tests).
+            static const bool ngxPre=!std::getenv("SPECTRALGI_NGX_PRE") || std::atoi(std::getenv("SPECTRALGI_NGX_PRE"))!=0;
+            if (ngxPre) {
+                if (!ngxInputs) CU(cuEventCreate(&ngxInputs,CU_EVENT_DISABLE_TIMING));
+                CU(cuEventRecord(ngxInputs,gpu.stream));
+                CU(cuStreamWaitEvent(CU_STREAM_LEGACY,ngxInputs,0));
+            }
             const bool evaluated=dlss.evaluate(&in)!=0;
             dlss.reset=false;
             // NGX's CUDA evaluation is not ordered with our (non-blocking) stream: the display pass read its output
@@ -1606,9 +1689,23 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         if (postExposure) {
             CUdeviceptr bins=histogram.get(), state=exposureState.get();
             float ev=camera[26];   // C_EV
-            void* args[]={&bins,&state,&ev};
+            // The eye adapts in real time: wall time since the previous adaptation step (frames can be uneven).
+            const auto now=std::chrono::steady_clock::now();
+            float dt=eyeClock.time_since_epoch().count() ? std::chrono::duration<float>(now-eyeClock).count() : 1.f/60.f;
+            eyeClock=now;
+            dt=std::clamp(dt,1e-3f,.5f);
+            int eye=camera[28]<0 ? 1 : 0;   // C_AMBIENT < 0: eye model
+            void* args[]={&bins,&state,&ev,&dt,&eye};
             CU(cuLaunchKernel(postExposure,1,1,1,32,1,1,0,gpu.stream,args,nullptr));
         } else launch(Exposure,1,1);
+        static const bool eyeLog=std::getenv("SPECTRALGI_EYE_LOG")!=nullptr;   // measurement only (synchronises)
+        if (eyeLog && rendered%60==0) {
+            float s[EYE_STATE_FLOATS];
+            CU(cuStreamSynchronize(gpu.stream));
+            CU(cuMemcpyDtoH(s,exposureState.get(),sizeof s));
+            std::fprintf(stderr,"[SpectralGI] eye scale %.4g mean %.3f x %.3f Ac %.4g Ar %.4g Bc %.3f Br %.3f sp %.4g ss %.4g S/P %.3f E %.3g %.3g %.3g\n",
+                s[0],s[1],s[4],s[5],s[6],s[7],s[8],s[9],s[3],s[10],s[12],s[13],s[14]);
+        }
         collectReadbacks();
         Readback& slot=exposureSlots[rendered&1];
         if (!slot.pending) {
@@ -1664,7 +1761,7 @@ void Renderer::fillShared(Params& p) const {
 Params Renderer::offlineLaunch(int w,int h,const CameraBlock& camera) const {
     Params p{};
     fillShared(p);
-    wavePhases(originX,originZ,camera[18],p.wavePhase);
+    wavePhases(originX,originZ,camera[18],p.wavePhase); p.foliageOff=foliageOff();
     p.width=w; p.height=h; p.flags=1|(offline.strict?32:0); p.bounces=12;
     std::copy(camera.begin(),camera.end(),p.camera);
     std::copy(camera.begin(),camera.end(),p.previous);
@@ -1856,6 +1953,7 @@ void Renderer::bidirIteration() {
     };
     if (it==0) aovPass(false);
     if (mode!=7) { offline.ptCaustics=0; offline.causticOwned=0; offline.causticHead=nullptr; offline.causticNext=nullptr; offline.causticCount=nullptr; offline.tileRel=nullptr;
+                   offline.causticHead2=nullptr; offline.causticNext2=nullptr;
                    offline.mediumHead=nullptr; offline.mediumRadius=0.f;
                    offline.causticMedium=nullptr; offline.causticMediumCount=nullptr; offline.causticMediumCapacity=0; }
     if (mode==2 || mode==3 || mode==4) {
@@ -1998,6 +2096,14 @@ void Renderer::vcmPass(float radius,int lightPaths,bool camera) {
             bCausticHead.reserve(gpu,size_t(size)*4); CU(cuMemsetD32Async(bCausticHead.get(),0xffffffffu,size,gpu.stream));
             bCausticNext.reserve(gpu,size_t(entries)*4); bCausticCount.reserve(gpu,4); CU(cuMemsetD32Async(bCausticCount.get(),0,1,gpu.stream));
             offline.causticHead=bCausticHead.as<unsigned>(); offline.causticNext=bCausticNext.as<unsigned>(); offline.causticCount=bCausticCount.as<unsigned>();
+            // the coarse grid of the same photons (cell 8 radius: merges widened to the pixel footprint, up to 4 radius)
+            static const bool footprint=!std::getenv("SPECTRALGI_FOOTPRINT") || std::atoi(std::getenv("SPECTRALGI_FOOTPRINT"))!=0;
+            if (footprint) {
+                bCausticHead2.reserve(gpu,size_t(size)*4); CU(cuMemsetD32Async(bCausticHead2.get(),0xffffffffu,size,gpu.stream));
+                bCausticNext2.reserve(gpu,size_t(entries)*4);
+                offline.causticHead2=bCausticHead2.as<unsigned>(); offline.causticNext2=bCausticNext2.as<unsigned>();
+                offline.causticCell2=8.f*offline.radius;
+            } else { offline.causticHead2=nullptr; offline.causticNext2=nullptr; }
             // medium ones in a list as long as the vertex store (none is ever dropped while the store holds them)
             bCausticMedium.reserve(gpu,size_t(entries)*4); bCausticMediumCount.reserve(gpu,4); CU(cuMemsetD32Async(bCausticMediumCount.get(),0,1,gpu.stream));
             offline.causticMedium=bCausticMedium.as<unsigned>(); offline.causticMediumCount=bCausticMediumCount.as<unsigned>(); offline.causticMediumCapacity=entries;
@@ -2006,7 +2112,8 @@ void Renderer::vcmPass(float radius,int lightPaths,bool camera) {
                 bMediumHead.reserve(gpu,size_t(size)*4); CU(cuMemsetD32Async(bMediumHead.get(),0xffffffffu,size,gpu.stream));
                 offline.mediumHead=bMediumHead.as<unsigned>(); offline.mediumCell=2.f*offline.mediumRadius;
             } else offline.mediumHead=nullptr;
-        } else { offline.causticHead=nullptr; offline.causticNext=nullptr; offline.causticCount=nullptr; offline.causticMedium=nullptr; offline.causticMediumCount=nullptr; offline.causticMediumCapacity=0; offline.mediumHead=nullptr; }
+        } else { offline.causticHead=nullptr; offline.causticNext=nullptr; offline.causticCount=nullptr; offline.causticMedium=nullptr; offline.causticMediumCount=nullptr; offline.causticMediumCapacity=0; offline.mediumHead=nullptr;
+                 offline.causticHead2=nullptr; offline.causticNext2=nullptr; }
     };
     // caustic-only passes (bidirMode 4) store a few vertices per path at most
     const unsigned capacity=std::max(offline.vertexCapacity,unsigned(lightPaths)*(offline.bidirMode==4?2u:12u));
@@ -2224,7 +2331,9 @@ void Renderer::adaptiveIteration() {
         offline.bidirMode=listBD.empty()?4:offline.adaptiveMerging==0 || offline.adaptiveMerging==3?3:1;
         const float radius=offline.mergeRadius*std::pow(float(A.vcmIterations+1),.5f*(offline.mergeAlpha-1.f));
         // volume merging (water vertices of PT tiles): 3x the surface radius, shrinking as a 3D kernel (r^3 ~ i^(alpha-1))
-        static const float volScale=std::getenv("SPECTRALGI_VOL_SCALE")?float(std::atof(std::getenv("SPECTRALGI_VOL_SCALE"))):3.f;   // tests
+        // 6 (2026-11-29; was 3): coast view at 60 s, twin relMSE 3: .0365, 4: .0273, 6: .0213, 12: .0161 with the same
+        // regional means; larger radii shrink slowly (i^((alpha-1)/3)) and keep shafts of light blurred longer
+        static const float volScale=std::getenv("SPECTRALGI_VOL_SCALE")?float(std::atof(std::getenv("SPECTRALGI_VOL_SCALE"))):6.f;   // tests
         offline.mediumRadius=ptCaustics?std::max(volScale*offline.mergeRadius*std::pow(float(A.vcmIterations+1),(offline.mergeAlpha-1.f)/3.f),1e-4f):0.f;
         const int lightPaths=passPaths;
         lastCausticPhotons=0;
@@ -2681,14 +2790,61 @@ offline::CpuScene Renderer::exportCpuScene() {
     return c;
 }
 // The display-size pass as a plain CUDA kernel (16x16 blocks); falls back to the OptiX raygen.
+// Same layout as post.cu's EyeArgs / DisplayArgs.
+struct EyeArgs {
+    int on; float ev; unsigned long long glare; int gw,gh;
+    float fwd[3],right[3],up[3],tanY,aspect; float sunY;
+};
 struct DisplayArgs {
     unsigned long long dlssTex; const F4* denoised; const F4* albedo; unsigned* histogram; const float* exposureState;
     float manual; unsigned* output; float* outputDepth; const float* compositeDepth; int width,height,outW,outH;
+    EyeArgs eye;
+    float dlssScale;
 };
 void Renderer::runDisplay(const Params& p,int outW,int outH,bool dlssPath) {
     if (!postDisplay) { launch(Display,unsigned(outW),unsigned(outH)); return; }
     DisplayArgs a{dlssPath ? p.dlssOutput : 0ull,p.denoised,p.albedo,p.histogram,p.exposure,p.camera[27],
-                  p.output,p.outputDepth,p.compositeDepth,p.width,p.height,outW,outH};
+                  p.output,p.outputDepth,p.compositeDepth,p.width,p.height,outW,outH,{},dlssPath ? p.dlssPreExposure : 1.f};
+    const float* c=p.camera;
+    a.eye.on=c[28]<0 && c[27]<=0 ? 1 : 0;
+    a.eye.ev=std::exp2(c[26]);
+    for (int i=0;i<3;++i) { a.eye.fwd[i]=c[3+i]; a.eye.right[i]=c[6+i]; a.eye.up[i]=c[9+i]; }
+    a.eye.tanY=c[12]; a.eye.aspect=c[13];
+    const float sl=std::sqrt(c[14]*c[14]+c[15]*c[15]+c[16]*c[16]);
+    a.eye.sunY=sl>0 ? c[15]/sl : 0.f;
+    if (a.eye.on && postGlareSource) {
+        // Glare of the light above display white: pyramid down from half display size, then the PSF-weighted sum of the
+        // levels back up (eta per level from the CIE glare function at this field of view).
+        int dw[EYE_GLARE_LEVELS], dh[EYE_GLARE_LEVELS];
+        for (int k=0;k<EYE_GLARE_LEVELS;++k) {
+            dw[k]=std::max(1,((k ? dw[k-1] : outW)+1)/2); dh[k]=std::max(1,((k ? dh[k-1] : outH)+1)/2);
+            glareLevel[k].reserve(gpu,sizeof(float)*3*size_t(dw[k])*dh[k]);
+            glareSum[k].reserve(gpu,sizeof(float)*3*size_t(dw[k])*dh[k]);
+        }
+        auto grid=[](int n) { return unsigned(n+15)/16; };
+        {
+            CUdeviceptr dst=glareLevel[0].get(); int w0=dw[0], h0=dh[0];
+            void* args[]={&a,&dst,&w0,&h0};
+            CU(cuLaunchKernel(postGlareSource,grid(w0),grid(h0),1,16,16,1,0,gpu.stream,args,nullptr));
+        }
+        for (int k=1;k<EYE_GLARE_LEVELS;++k) {
+            CUdeviceptr src=glareLevel[k-1].get(), dst=glareLevel[k].get();
+            int sw=dw[k-1], sh=dh[k-1], w1=dw[k], h1=dh[k];
+            void* args[]={&src,&sw,&sh,&dst,&w1,&h1};
+            CU(cuLaunchKernel(postGlareDown,grid(w1),grid(h1),1,16,16,1,0,gpu.stream,args,nullptr));
+        }
+        float eta[EYE_GLARE_LEVELS];
+        const float degPerPx=float(2.0*std::atan(double(c[12]))/outH*180.0/3.14159265358979);
+        offline::eyeGlareWeightsHost(degPerPx,eta);
+        for (int k=EYE_GLARE_LEVELS-1;k>=0;--k) {
+            CUdeviceptr level=glareLevel[k].get(), coarse=k+1<EYE_GLARE_LEVELS ? glareSum[k+1].get() : 0, dst=glareSum[k].get();
+            int cw=k+1<EYE_GLARE_LEVELS ? dw[k+1] : 1, ch=k+1<EYE_GLARE_LEVELS ? dh[k+1] : 1, w1=dw[k], h1=dh[k];
+            float e=eta[k];
+            void* args[]={&level,&coarse,&cw,&ch,&e,&dst,&w1,&h1};
+            CU(cuLaunchKernel(postGlareUp,grid(w1),grid(h1),1,16,16,1,0,gpu.stream,args,nullptr));
+        }
+        a.eye.glare=glareSum[0].get(); a.eye.gw=dw[0]; a.eye.gh=dh[0];
+    }
     void* args[]={&a};
     CU(cuLaunchKernel(postDisplay,unsigned(outW+15)/16,unsigned(outH+15)/16,1,16,16,1,0,gpu.stream,args,nullptr));
 }
@@ -3007,6 +3163,34 @@ JNIEXPORT jfloat JNICALL Java_dev_spectralgi_NativeBridge_exposure(JNIEnv* env,j
     withRenderer(env,[&](Renderer& r) { value=r.exposure(); });
     return value;
 }
+// Eye model for photos and cinema frames: linear radiance (3 floats per pixel) -> display-relative linear colour (the
+// eye's adaptation to the image, rod vision, glare). state: null for a still (steady state), or EYE_STATE_FLOATS kept
+// across video frames (advanced by dt). CPU only; needs no renderer. Returns the exposure.
+JNIEXPORT jfloat JNICALL Java_dev_spectralgi_NativeBridge_eyeImage(JNIEnv* env,jclass,jfloatArray rgb,jint w,jint h,
+                                                                   jfloat degPerPx,jfloat ev,jfloatArray out,
+                                                                   jfloatArray state,jfloat dt) {
+    const jsize n=rgb ? env->GetArrayLength(rgb) : 0;
+    if (w<=0 || h<=0 || uint64_t(w)*h*3>uint64_t(n) || !out || env->GetArrayLength(out)<jsize(uint64_t(w)*h*3) || !(degPerPx>0)
+        || (state && env->GetArrayLength(state)<EYE_STATE_FLOATS)) {
+        jclass type=env->FindClass("java/lang/IllegalArgumentException");
+        if (type) env->ThrowNew(type,"eyeImage: invalid size");
+        return 0;
+    }
+    std::vector<float> in(size_t(w)*h*3), result(size_t(w)*h*3);
+    float carried[EYE_STATE_FLOATS]{};
+    env->GetFloatArrayRegion(rgb,0,jsize(in.size()),in.data());
+    if (state) env->GetFloatArrayRegion(state,0,EYE_STATE_FLOATS,carried);
+    float exposure=0;
+    try { exposure=offline::eyeImage(in.data(),w,h,degPerPx,ev,result.data(),state ? carried : nullptr,dt); }
+    catch (const std::exception& e) {
+        jclass type=env->FindClass("java/lang/IllegalStateException");
+        if (type) env->ThrowNew(type,e.what());
+        return 0;
+    }
+    env->SetFloatArrayRegion(out,0,jsize(result.size()),result.data());
+    if (state) env->SetFloatArrayRegion(state,0,EYE_STATE_FLOATS,carried);
+    return exposure;
+}
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_readback(JNIEnv* env,jclass,jobject buffer) {
     withRenderer(env,[&](Renderer& r) {
         void* data=direct(env,buffer,1);
@@ -3132,11 +3316,21 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineBegin(JNIEnv* env
         o.waterTurbidity=s[14]; o.filterRadius=s[15]; o.clampRadiance=s[16]; o.seed=unsigned(s[17]);
         o.integrator=int(s[18]); o.mergeRadius=s[19]>0?s[19]:.05f; o.mergeAlpha=s[20]>0?s[20]:.75f;
         o.largeStep=s[21]>0?s[21]:.3f; o.manifold=s[22]!=0;
+        // Adaptive (7) never uses manifold sampling: its caustic paths belong to the photon estimators (consistent) or to
+        // connections / light tracing (unbiased), and manifold sampling still has an unexplained regional bias on a real
+        // under-water scene (AGENTS.md, 2026-11-27); it stays an opt-in of the PATH / BRANCHED integrators.
+        if (o.integrator==7) o.manifold=0;
         o.cameraMedium=unsigned(s[23])|(unsigned(s[24])<<16);
         o.adaptiveMerging=int(s[25]); o.candidate=-1;
         // wavelength splitting at dispersive refractions (offline.cuh bandOnly); SPECTRALGI_WAVE_SPLIT=0: the old collapse
         static const int waveSplit=std::getenv("SPECTRALGI_WAVE_SPLIT")?std::atoi(std::getenv("SPECTRALGI_WAVE_SPLIT")):1;
         o.waveSplit=waveSplit;
+        static const int dispDiag=std::getenv("SPECTRALGI_DISP_DIAG")?std::atoi(std::getenv("SPECTRALGI_DISP_DIAG")):0;
+        o.dispDiag=dispDiag;
+        static const int waveCrn=std::getenv("SPECTRALGI_WAVE_CRN")?std::atoi(std::getenv("SPECTRALGI_WAVE_CRN")):1;
+        o.waveCrn=waveCrn;
+        static const int laneCheap=std::getenv("SPECTRALGI_LANE_CHEAP")?std::atoi(std::getenv("SPECTRALGI_LANE_CHEAP")):1;
+        o.laneCheap=laneCheap;
         // equiangular lamp sampling in scattering media (offline.cuh equiNee); SPECTRALGI_EQUI=0: off (A/B tests)
         static const int equi=std::getenv("SPECTRALGI_EQUI")?std::atoi(std::getenv("SPECTRALGI_EQUI")):1;
         o.equiangular=equi;

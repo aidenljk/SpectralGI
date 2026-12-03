@@ -33,6 +33,166 @@ SG float luminance(V a) { return dot3(a,vec(.2126f,.7152f,.0722f)); }
 SG float srgbToLinear(float x) { return x*(x*(x*.305306f+.682171f)+.0125229f); }
 SG V linear(V c) { return vec(srgbToLinear(c.x),srgbToLinear(c.y),srgbToLinear(c.z)); }
 SG V rgb24(unsigned c) { return vec((c>>16)&255,(c>>8)&255,c&255)*(1.f/255.f); }
+
+// ---------------------------------------------------------------- Human eye model (display)
+// Calibration: our zenith sun irradiance (green 12.6) stands for 105 klx (bright sunlight 100-110 klx), so 1 radiance
+// unit = 8333 cd/m^2 (the clear sky then comes out at ~5-6 kcd/m^2, measured 3-10 kcd/m^2; an 18% grey card in full sun
+// at ~6 kcd/m^2, measured ~5 kcd/m^2).
+constexpr float EYE_CD_PER_UNIT=8333.f;
+// Display: adapted to 25 cd/m^2 (a 100-200 cd/m^2 screen in a dim room), diffuse white at 100 cd/m^2 = 1.0 before the
+// filmic shoulder (the old exposure put the scene's adaptation level at .25: the same place at moderate light levels).
+constexpr float EYE_DISPLAY_ADAPT=25.f, EYE_DISPLAY_WHITE=100.f;
+// Cone semi-saturation (cd/m^2) at a photopic adaptation level A: Hunt's luminance adaptation as used by Pattanaik,
+// Tumblin, Yee & Greenberg 2000 ("Time-dependent visual adaptation for fast realistic image display"): k = 1/(5A+1),
+// sigma = 12.9223 A / (k^4 A + .171 (1-k^4)^2 A^(1/3)). sigma ~ 75.6 A^(2/3) in daylight: adaptation is PARTIAL there
+// (a scene of 10x the luminance gives the adapted eye ~2.15x the signal - why noon looks brighter than an office
+// even after adaptation, the Stevens/Hunt effects), and it flattens to 12.9 cd/m^2 below ~.1 cd/m^2 (cones cannot
+// adapt further: they stop seeing).
+SG float eyeSigmaCone(float A) {
+    A=fmaxf(A,1e-9f);
+    const float k=1.f/(5.f*A+1.f), k4=k*k*k*k, c=1.f-k4;
+    return 12.9223f*A/fmaxf(k4*A+.171f*c*c*cbrtf(A),1e-30f);
+}
+// Rod detection threshold against an adapting scotopic luminance (log10 scotopic cd/m^2 in and out): Ferwerda,
+// Pattanaik, Shirley & Greenberg 1996 ("A model of visual adaptation for realistic image synthesis", fit to Aguilar &
+// Stiles' rod increment thresholds). Constant (absolute threshold, no further gain) below 10^-3.94, Weber above 10^-1.44.
+// The cone version (Blackwell's data) is kept for diagnostics; the display uses eyeSigmaCone for cones.
+SG float eyeTviCone(float logLa) {
+    if(logLa<=-2.6f) return -.72f;
+    if(logLa>=1.9f) return logLa-1.255f;
+    return powf(.249f*logLa+.65f,2.7f)-.72f;
+}
+SG float eyeTviRod(float logLa) {
+    if(logLa<=-3.94f) return -2.86f;
+    if(logLa>=-1.44f) return logLa-.395f;
+    return powf(.405f*logLa+1.6f,2.18f)-2.86f;
+}
+// Share of cone (photopic) vision at a photopic adapting luminance: the mesopic weighting x of ISO/CIE 23539:2023
+// (MOVE model, average of the blue- and red-rich source rows: .065 at .01 cd/m^2, .38 at .1, .69 at 1, .98 at 10),
+// 0 at the scotopic limit 10^-3 cd/m^2 and 1 from 10^1.5.
+SG float eyePhotopicShare(float logLa) {
+    const float xs[6]={-3.f,-2.f,-1.f,0.f,1.f,1.5f}, ys[6]={0.f,.065f,.38f,.69f,.98f,1.f};
+    if(logLa<=xs[0]) return 0.f;
+    for(int i=1;i<6;++i) if(logLa<=xs[i]) return ys[i-1]+(ys[i]-ys[i-1])*(logLa-xs[i-1])/(xs[i]-xs[i-1]);
+    return 1.f;
+}
+// Scotopic luminance of linear sRGB (same units): Larson, Rushmeier & Piatko 1997, V = Y (1.33 (1 + (Y+Z)/X) - 1.68).
+SG float eyeScotopic(V c) {
+    const float X=.4124f*c.x+.3576f*c.y+.1805f*c.z, Y=.2126f*c.x+.7152f*c.y+.0722f*c.z, Z=.0193f*c.x+.1192f*c.y+.9505f*c.z;
+    if(!(X>1e-12f) || !(Y>0.f)) return 0.f;
+    return fmaxf(Y*(1.33f*(1.f+(Y+Z)/X)-1.68f),0.f);
+}
+// Rod vision has no colour and reads bluish: the scotopic image takes chromaticity (x, y) = (.25, .25) (Thompson,
+// Shirley & Ferwerda 2002, "A spatial post-processing algorithm for images of night scenes"), as linear sRGB at Y = 1.
+SG V eyeNightTint() { return vec(.7062f,.9899f,1.9657f); }
+// Exposure state written by the exposure pass (EYE_STATE_FLOATS floats): [0] the effective scale (display-relative per
+// radiance unit: what every other user calls "the exposure"), [1] metered mean, [2] diagnostics, [3] scotopic scale (per
+// scotopic radiance unit), [4] photopic share x, [5] cone adaptation (cd/m^2), [6] rod adaptation (scotopic cd/m^2),
+// [7] cone pigment B, [8] rod pigment B, [9] photopic scale, [10] S/P ratio of the metered light, [11] eye model on (1);
+// EYE_STATE_FLOATS (shared.h) in all.
+// Mean display level (display white 1) of a scene the eye has adapted to is limited softly to this: a display cannot
+// show daylight's brightness, so brighter scenes are offset down to its range (Pattanaik et al. 2000, display rule 3),
+// but only above a high-key level, leaving sunlit whites clipped and the excess to the glare.
+constexpr float EYE_MEAN_CAP=.45f;
+// Display-relative linear colour of scene radiance c for the eye state: cones keep colour, rods (scotopic luminance)
+// are seen without colour in the bluish night tint, mixed by the mesopic share x.
+SG V eyeDisplayLinear(V c,const float* state) {
+    const float sp=state[9], ss=state[3], x=state[4];
+    V out=c*(sp*x);
+    if(x<1.f) out=out+eyeNightTint()*(eyeScotopic(c)*ss*(1.f-x));
+    return out;
+}
+// One step of adaptation (dt seconds) towards the metered scene: robust mean of log2 photopic luminance (radiance
+// units) and the S/P ratio of the metered light (scotopic / photopic luminance; ~2.5 daylight and moonlight, ~1.3 a torch).
+// Neural adaptation (Pattanaik et al. 2000): exponential filters of the adapting level, t0 = 80 ms (cones), 150 ms (rods).
+// Photopigment (Rushton's bleaching kinetics with Hunt's constants, as in Pattanaik et al. 2000): dB/dt = (1-B)/tau -
+// B G/(Gh tau), steady state B = Gh/(Gh+G), Gh = 2e6 cd/m^2 (cones) / .04 scotopic cd/m^2 (rods), regeneration tau 110 s /
+// 400 s. The display scales use B relative to the steady state of the current level (the steady-state scales come from
+// sigma / threshold models that already include it): rods bleached by daylight need minutes in the dark before they
+// see again (dark adaptation), stepping into light after the dark briefly over-responds (dazzle).
+// Cones: response matching L/sigma (eyeSigmaCone) between the scene and a display viewer adapted to 25 cd/m^2 (white
+// 100), with the soft cap on the adapted mean. Rods: threshold matching (Ferwerda et al. 1996) against the display's cone
+// threshold. Both have physiological floors, so there is no gain without limit: an unlit place stays black.
+SG void eyeUpdate(float* s,float meanLog2,float sp,float dt) {
+    const float Gp=fmaxf(EYE_CD_PER_UNIT*exp2f(meanLog2),1e-9f);
+    const float ratio=clampf(sp==sp && sp>0.f?sp:2.5f,.3f,4.f), Gs=fmaxf(ratio*Gp,1e-9f);
+    const bool fresh=!(s[5]>0.f) || !(s[6]>0.f) || !(s[7]>0.f) || !(s[8]>0.f) || !(s[11]>.5f);
+    float Ac=fresh?Gp:s[5], Ar=fresh?Gs:s[6];
+    const float bc=2e6f/(2e6f+Gp), br=.04f/(.04f+Gs);
+    float Bc=fresh?bc:s[7], Br=fresh?br:s[8];
+    const float kc=1.f-expf(-dt/.08f), kr=1.f-expf(-dt/.15f);
+    Ac=expf(logf(Ac)+(logf(Gp)-logf(Ac))*kc);
+    Ar=expf(logf(Ar)+(logf(Gs)-logf(Ar))*kr);
+    Bc=bc+(Bc-bc)*expf(-dt*(1.f+Gp/2e6f)/110.f);
+    Br=br+(Br-br)*expf(-dt*(1.f+Gs/.04f)/400.f);
+    const float rc=Bc/(2e6f/(2e6f+Ac)), rr=Br/(.04f/(.04f+Ar));
+    // Cones: adapted mean m = Ac sigma_d / sigma(Ac) / white, softly capped.
+    const float sigmaD=eyeSigmaCone(EYE_DISPLAY_ADAPT), gain=sigmaD/eyeSigmaCone(Ac)/EYE_DISPLAY_WHITE;
+    const float m=Ac*gain, q=m/EYE_MEAN_CAP, cap=1.f/sqrtf(sqrtf(1.f+q*q*q*q));
+    const float spScale=gain*cap*rc*EYE_CD_PER_UNIT;
+    const float td=eyeTviCone(log10f(EYE_DISPLAY_ADAPT));
+    const float ssScale=powf(10.f,td-eyeTviRod(log10f(Ar)))*rr*(EYE_CD_PER_UNIT/EYE_DISPLAY_WHITE);
+    const float x=eyePhotopicShare(log10f(Ac));
+    s[0]=x*spScale+(1.f-x)*ratio*ssScale; s[3]=ssScale; s[4]=x; s[5]=Ac; s[6]=Ar; s[7]=Bc; s[8]=Br; s[9]=spScale;
+    s[10]=ratio; s[11]=1.f;
+}
+// The stray light of the human eye (veiling glare, sr^-1 for theta in degrees, .1 to 100 degrees): the CIE general
+// disability glare equation (CIE 135/1999, Vos & van den Berg) for a 25-year-old with pigmentation factor .5:
+// L_veil / E = 10/theta^3 + (5/theta^2 + .1 p / theta)(1 + (age/62.5)^4) + .0025 p.
+SG float eyeGlarePsf(float thetaDeg) {
+    const float t=clampf(thetaDeg,.1f,100.f), p=.5f, ageTerm=1.f+powf(25.f/62.5f,4.f);
+    return 10.f/(t*t*t)+(5.f/(t*t)+.1f*p/t)*ageTerm+.0025f*p;
+}
+// Share of the light of a source that the glare PSF scatters into the annulus a glare pyramid level stands for: level k
+// has pixels of 2^(k+1) display pixels (degPerPx degrees each) and covers [size/sqrt2, size*sqrt2] (the last level out
+// to 100 degrees); light within ~1.4 pixels stays in the pixel. Integral of psf 2 pi sin(theta) dtheta. Sum ~.3: a young
+// eye scatters ~30% of the light beyond a tenth of a degree.
+SG void eyeGlareWeights(float degPerPx,float* eta) {
+    for(int k=0;k<EYE_GLARE_LEVELS;++k) {
+        const float size=degPerPx*float(2<<k);
+        const float lo=fminf(size*.70710678f,100.f), hi=k==EYE_GLARE_LEVELS-1?100.f:fminf(size*1.41421356f,100.f);
+        float sum=0.f;
+        if(hi>lo) {
+            const int n=48;
+            const float a=logf(lo), du=(logf(hi)-a)/n;
+            for(int i=0;i<n;++i) {
+                const float t=expf(a+(i+.5f)*du), r=t*(PI/180.f);
+                sum+=eyeGlarePsf(t)*2.f*PI*sinf(r)*r*du;
+            }
+        }
+        eta[k]=sum;
+    }
+}
+// Histogram helpers (shared by the GPU passes and the CPU photo path): bin of a log2 luminance, a bin's level, and the
+// robust mean of the 45..97th percentile (counts may be centre-weighted). bright: level of the 99th percentile.
+SG int exposureBin(float ev) {
+    const int b=int((ev-EXPOSURE_EV_MIN)*(EXPOSURE_BINS/EXPOSURE_EV_SPAN));
+    return b<0?0:(b>EXPOSURE_BINS-1?EXPOSURE_BINS-1:b);
+}
+SG float exposureLevel(int i) { return EXPOSURE_EV_MIN+(i+.5f)*(EXPOSURE_EV_SPAN/EXPOSURE_BINS); }
+SG bool exposureMean(const unsigned* bins,float& average,float& bright) {
+    float total=0.f;
+    for(int i=0;i<EXPOSURE_BINS;++i) total+=float(bins[i]);
+    if(total<1.f) return false;
+    const float lo=.45f*total,hi=.97f*total,top=.99f*total;
+    float acc=0.f,sum=0.f,weight=0.f;
+    bright=EXPOSURE_EV_MIN;
+    for(int i=0;i<EXPOSURE_BINS;++i) {
+        const float c=float(bins[i]), a=fmaxf(acc,lo), b=fminf(acc+c,hi), level=exposureLevel(i);
+        if(b>a) { sum+=level*(b-a); weight+=b-a; }
+        if(acc<top) bright=level;
+        acc+=c;
+    }
+    if(weight<=0.f) return false;
+    average=sum/weight;
+    return true;
+}
+// Filmic shoulder (neutral white point) and sRGB encoding of a display-relative linear value.
+SG float filmEncode(float x) {
+    x=fmaxf(0.f,x);
+    const float film=sat((x*(2.51f*x+.03f))/(x*(2.43f*x+.59f)+.14f));
+    return sat(film<=.0031308f?12.92f*film:1.055f*powf(film,1.f/2.4f)-.055f);
+}
 SG V rgbaVertex(unsigned c) { return vec(c&255,(c>>8)&255,(c>>16)&255)*(1.f/255.f); }
 SG unsigned hash32(unsigned x) {
     x^=x>>16; x*=0x7feb352dU; x^=x>>15; x*=0x846ca68bU; return x^(x>>16);

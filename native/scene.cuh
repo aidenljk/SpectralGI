@@ -5,7 +5,7 @@
 #include "bsdf.cuh"
 // SUN_ONLY: analytic optics tests. REFERENCE: progressive unbiased accumulation.
 // NO_NEE: emitters and sky reached by BSDF sampling only (MIS consistency test).
-constexpr int GI=1, CAUSTICS=2, DISPERSION=4, DENOISE=8, SUN_ONLY=16, REFERENCE=32, NO_NEE=64, NRC=128, RESTIR=256;
+constexpr int GI=1, CAUSTICS=2, DISPERSION=4, DENOISE=8, SUN_ONLY=16, REFERENCE=32, NO_NEE=64, NRC=128, RESTIR=256, RESTIR_GI=512;
 constexpr float FAR_RAY=320.f;
 constexpr float PHOTON_SPAN=36.f;
 constexpr float ALBEDO_CAP=.90f;
@@ -32,10 +32,55 @@ struct Surface {
 // Instance visibility: terrain has every bit; entity sections (real time: animated mobs, players, held items) only
 // VIS_SECONDARY, so the real-time camera rays (mask VIS_PRIMARY) pass through them (vanilla rasterizes entities on
 // top) while shadows, reflections, indirect light and held lights see them. Offline rays use 255 (all visible).
-constexpr unsigned VIS_PRIMARY=1u, VIS_SECONDARY=2u;
+// VIS_LOOK (a ray-mask bit only, every terrain instance has it): rays that LOOK at the scene - the camera ray and its
+// chain through dielectrics before the first scattering vertex, and connections to the camera. They see foliage as
+// vanilla draws it; every other ray (light transport: shadows, bounces, light paths) sees the foliage light model
+// (foliageTested). RAY_LIGHT is the mask of those.
+constexpr unsigned VIS_PRIMARY=1u, VIS_SECONDARY=2u, VIS_LOOK=4u, RAY_LIGHT=255u&~VIS_LOOK;
+// Material bit of kind-4 cutouts: leaf blocks (fancy leaves; Materials.java). kind() is unchanged (low byte).
+constexpr unsigned FOLIAGE=1u<<8;
+// Foliage light model. A fancy leaf block is drawn as a cube whose six faces each carry the leaf texture; a light ray
+// through it crossed two of them, so a canopy n blocks deep let through h^(2n) of the light (h ~ .35, the texture's hole
+// fraction): 2 blocks deep ~1.5%, practically no sun flecks, near-black tree shadows. Light rays now test ONE face per
+// block crossing - one layer of foliage per block (h^n: ~12% through 2 blocks) - so the holes of that face are the gaps
+// the sun shines through: flecks, rounded by the sun disc's penumbra where the canopy is high. The face is chosen by a
+// rule that does not depend on the ray's direction (the lower id of the entry and exit faces of the line through the
+// cube), so visibility stays symmetric (bidirectional integrators connect from either end). Camera rays (VIS_LOOK) keep
+// testing every face: the leaves look exactly as before. o, d: the ray in the quad's (section-local) space; t: the hit;
+// limit: the segment's full length (>= 1e18: unbounded).
+// A segment that starts or ends INSIDE the block (a light sample or bounce leaving a leaf face through its own block,
+// translucency) crosses exactly one face of it, and that face counts: the block is still one layer of foliage. Without
+// this the block a ray started in was free, and the underside of every one-layer canopy got almost the full sun through
+// translucency - brighter than the sunlit top (white leaf undersides). Both ends of such a connection see the same face.
+SG bool foliageTested(const Quad& q,V o,V d,float t,float limit) {
+    const V a=vec(q.v[0].x,q.v[0].y,q.v[0].z), b=vec(q.v[1].x,q.v[1].y,q.v[1].z), c=vec(q.v[2].x,q.v[2].y,q.v[2].z);
+    const V n=cross3(b-a,c-a);
+    const float an[3]={fabsf(n.x),fabsf(n.y),fabsf(n.z)}, nn[3]={n.x,n.y,n.z};
+    const int axis=an[0]>=an[1]&&an[0]>=an[2]?0:an[1]>=an[2]?1:2;
+    const V p=o+d*t;
+    const float pc[3]={p.x,p.y,p.z}, oc[3]={o.x,o.y,o.z}, dc[3]={d.x,d.y,d.z};
+    // the leaf block behind the face (the winding normal points out of it); faces of non-cube foliage are always tested
+    float lo[3];
+    for(int k=0;k<3;++k) lo[k]=floorf(k==axis?pc[k]-(nn[k]>0.f?.5f:-.5f):pc[k]);
+    if(fabsf(pc[axis]-roundf(pc[axis]))>1e-3f) return true;
+    auto inside=[&](V x) { return x.x>lo[0]-1e-6f && x.x<lo[0]+1.f+1e-6f && x.y>lo[1]-1e-6f && x.y<lo[1]+1.f+1e-6f &&
+                                  x.z>lo[2]-1e-6f && x.z<lo[2]+1.f+1e-6f; };
+    if(inside(o) || (limit<1e18f && inside(o+d*limit))) return true;
+    int inId=-1, outId=-1; float tIn=-1e30f, tOut=1e30f;
+    for(int k=0;k<3;++k) {
+        if(fabsf(dc[k])<1e-12f) { if(oc[k]<lo[k] || oc[k]>lo[k]+1.f) return true; continue; }
+        const float inv=1.f/dc[k], t0=(lo[k]-oc[k])*inv, t1=(lo[k]+1.f-oc[k])*inv;
+        const float tn=fminf(t0,t1), tf=fmaxf(t0,t1);
+        if(tn>tIn) { tIn=tn; inId=2*k+(dc[k]>0.f?0:1); }
+        if(tf<tOut) { tOut=tf; outId=2*k+(dc[k]>0.f?1:0); }
+    }
+    if(inId<0 || outId<0) return true;
+    const int here=2*axis+(nn[axis]>0.f?1:0);
+    return here==min(inId,outId);
+}
 #ifdef SPECTRALGI_OPTIX
-SG Hit trace(V o,V d,float limit=FAR_RAY,unsigned flags=OPTIX_RAY_FLAG_NONE,unsigned mask=255u) {
-    unsigned t=__float_as_uint(-1.f),prim=0,inst=0,uv=0;
+SG Hit trace(V o,V d,float limit=FAR_RAY,unsigned flags=OPTIX_RAY_FLAG_NONE,unsigned mask=RAY_LIGHT) {
+    unsigned t=__float_as_uint(-1.f),prim=0,inst=0,uv=__float_as_uint(limit);   // uv carries the length to the any-hit
     if(params.scene) optixTrace(params.scene,o,d,.00015f,limit,0.f,mask,flags,0,1,0,t,prim,inst,uv);
     return {__uint_as_float(t),prim,inst,uv};
 }
@@ -75,6 +120,10 @@ extern "C" __global__ void __anyhit__trace() {
     unsigned i=optixGetPrimitiveIndex();
     const Quad& q=params.sections[optixGetInstanceId()][i>>1];
     if(kind(q.material)!=4 && !maskedEmitter(q.material)) return;
+    if(kind(q.material)==4 && (q.material&FOLIAGE) && !params.foliageOff && !(optixGetRayVisibilityMask()&VIS_LOOK)) {
+        const float3 o=optixGetObjectRayOrigin(), d=optixGetObjectRayDirection();
+        if(!foliageTested(q,vec(o.x,o.y,o.z),vec(d.x,d.y,d.z),optixGetRayTmax(),__uint_as_float(optixGetPayload_3()))) { optixIgnoreIntersection(); return; }
+    }
     float2 b=optixGetTriangleBarycentrics();
     if((textureAt(q,i&1,b.x,b.y)>>24)<96) optixIgnoreIntersection();
 }
@@ -189,7 +238,25 @@ SG V sunIrradiance() { return vec(13.5f,SUN_ZENITH_G,11.4f)*sunTransmittance(sun
 // Sky brightness with the sun's elevation (on top of daylight()): the clear sky keeps brightening until the sun is
 // ~30 degrees up instead of reaching full brightness at 11 degrees, so dawn and dusk are dim and noon is bright.
 SG float skyLevel(float sunY) { const float t=sat(sunY*2.f); return .3f+.7f*t*t*(3.f-2.f*t); }
-SG V moonIrradiance() { return vec(.70f,.82f,1.10f)*(.022f*params.camera[C_MOON]); }
+// Eye model (camera[C_AMBIENT] < 0, CameraFrame.java): the display follows the human eye's adaptation, so the night is
+// lit at its physical level (with a camera-like exposure a moonless night was given a 700x moon and a sky 1e5 too bright
+// so that something could be seen). Calibration: 1 radiance unit = 8333 cd/m^2 (sun at the zenith 105 klx).
+SG bool eyeModel() { return params.camera[C_AMBIENT]<0.f; }
+// Full moon: .25 lx at the ground (Kyba et al. 2017; .05-.3 lx measured) = 3.0e-5 units; the old moon gave .022.
+SG float moonScale() { return eyeModel()?3.0e-5f/.022f:1.f; }
+SG V moonIrradiance() { return vec(.70f,.82f,1.10f)*(.022f*params.camera[C_MOON]*moonScale()); }
+// Twilight: the sky's brightness floor follows the measured horizontal illuminance after sunset (clear sky): ~700 lx
+// at sunset, ~3 lx at the end of civil twilight (-6 deg), ~.008 lx at -12 deg, ~6e-4 lx at -18 deg (then starlight and
+// airglow, nightSky). Log-linear between these; relative to the sunset value the floor of daySky was made for.
+SG float twilightFloor(float sunY) {
+    if(!eyeModel() || sunY>=0.f) return 1.f;
+    const float deg=asinf(fmaxf(sunY,-1.f))*(180.f/PI);
+    const float e[4]={log10f(700.f),log10f(3.f),log10f(.008f),log10f(6e-4f)};
+    const float t=fminf(-deg/6.f,3.f);
+    const int i=min(int(t),2);
+    const float l=e[i]+(e[i+1]-e[i])*(t-i);
+    return powf(10.f,l)/700.f*sat(1.f+(deg+18.f)*.5f);   // gone 2 degrees below astronomical twilight
+}
 // The sun (or the moon at night) is a small cone light: E = perpendicular irradiance,
 // radiance E/solid over the cone. `bend` is the air-side direction when the cone was
 // refracted into water through a flat surface (zero otherwise).
@@ -219,9 +286,10 @@ SG KeyLight keyLightIn(Media media) {
 }
 SG V nightSky(V d) {
     float up=sat(d.y), rain=sat(params.camera[C_RAIN]);
-    V base=vec(.0030f,.0042f,.0080f)*((.35f+.65f*sqrtf(up))*(1.f-.6f*rain));
+    // Eye model: a moonless clear night sky ~2e-4 cd/m^2 at the zenith (natural sky brightness ~22 mag/arcsec^2).
+    V base=vec(.0030f,.0042f,.0080f)*((.35f+.65f*sqrtf(up))*(1.f-.6f*rain)*(eyeModel()?6e-6f:1.f));
     float mu=sat(dot3(d,-sun()));
-    V halo=vec(.60f,.70f,.90f)*(params.camera[C_MOON]*(.004f*powf(mu,12.f)+.02f*powf(mu,180.f)));
+    V halo=vec(.60f,.70f,.90f)*(params.camera[C_MOON]*moonScale()*(.004f*powf(mu,12.f)+.02f*powf(mu,180.f)));
     return (base+halo)*(1.f-daylight());
 }
 SG V daySky(V d) {
@@ -235,7 +303,7 @@ SG V daySky(V d) {
     V horizon=mix3(vec(.66f,.76f,.92f),T*(1.f/fmaxf(T.x,1e-3f))*.95f,glow);
     V base=mix3(horizon,world*.90f+gray(.10f),sqrtf(altitude));
     if(d.y<0.f) base=base*mix3(gray(1.f),gray(.35f),sat(-d.y*4.f)).x;
-    V radiance=base*(.030f+.94f*day*skyLevel(s.y));
+    V radiance=base*(.030f*twilightFloor(s.y)+.94f*day*skyLevel(s.y));
     float mu=sat(dot3(d,s));
     if(d.y>-.015f && day>0.f)
         radiance=radiance+vec(1.f,.83f,.62f)*T*((.12f*powf(mu,52.f)+.025f*powf(mu,6.f))*day);

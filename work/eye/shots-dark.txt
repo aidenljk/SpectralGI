@@ -1,0 +1,5 @@
+# dark-box debug: load the area first, then a sealed box at night and at noon, then an opening at noon
+go|18000|tp @s 2145.5 175 1303.5 0 20|15
+dark|18000|fill 2140 158 1298 2150 166 1308 minecraft:stone_bricks hollow;tp @s 2145.5 160 1303.5 0 10|15
+sealed-noon|6000|tp @s 2145.5 160 1303.5 0 10|15
+cave|6000|fill 2150 160 1302 2150 163 1305 minecraft:air;tp @s 2142.5 160 1303.5 270 0|25

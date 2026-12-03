@@ -1,0 +1,7 @@
+# old jar
+lake-old-s1|all-s1.job|..\promo2\capture4\lake2.sgscene|60|640|360|
+cherry-old-s1|all-s1.job|..\promo2\capture3\cherry.sgscene|60|640|360|
+cellar-old-s1|cellar-s1.job|..\promo2\capture7\cellar.sgscene|60|640|360|
+lake-old-s2|all-s2.job|..\promo2\capture4\lake2.sgscene|60|640|360|
+cherry-old-s2|all-s2.job|..\promo2\capture3\cherry.sgscene|60|640|360|
+cellar-old-s2|cellar-s2.job|..\promo2\capture7\cellar.sgscene|60|640|360|

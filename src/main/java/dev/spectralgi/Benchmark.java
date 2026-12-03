@@ -30,6 +30,7 @@ final class Benchmark {
     private final float pan = Settings.number("qaPan", 0, -360, 360);
     // QA: the last N measured frames are also saved as burst-NNN.png (frame-to-frame stability of a still view)
     private final int burst = Settings.integer("qaBurst", 0, 0, 240);
+    private final java.util.List<NativeImage> bursts = new java.util.ArrayList<>();
     private boolean flying;
     private double initialZ;
     private int peakQuads;
@@ -86,15 +87,9 @@ final class Benchmark {
         wall[samples] = (now - previous) * 1e-6;
         minWidth=Math.min(width,minWidth); maxWidth=Math.max(width,maxWidth);
         gpu[samples] = gpuMs;
-        if (burst > 0 && samples >= length - burst) {
-            try {
-                Path target = suite ? directory.resolve(SHOTS[shotIndex].label()) : directory;
-                Files.createDirectories(target);
-                try (NativeImage image = ScreenshotRecorder.takeScreenshot(client.getFramebuffer())) {
-                    image.writeTo(target.resolve(String.format(Locale.ROOT, "burst-%03d.png", samples - (length - burst))));
-                }
-            } catch (IOException e) { SpectralClient.LOG.error("QA burst capture failed", e); }
-        }
+        // Kept in memory and written after the last frame: writing each PNG at once stalled every burst frame ~500 ms,
+        // so animated water advanced half a second per captured frame (not what is seen at play frame rates).
+        if (burst > 0 && samples >= length - burst) bursts.add(ScreenshotRecorder.takeScreenshot(client.getFramebuffer()));
         if (++samples < length) return;
         complete = true;
         Path target=suite?directory.resolve(SHOTS[shotIndex].label()):directory;
@@ -104,6 +99,9 @@ final class Benchmark {
             try (NativeImage image = ScreenshotRecorder.takeScreenshot(client.getFramebuffer())) {
                 image.writeTo(target.resolve("minecraft.png"));
             }
+            for (int i = 0; i < bursts.size(); ++i)
+                try (NativeImage image = bursts.get(i)) { image.writeTo(target.resolve(String.format(Locale.ROOT, "burst-%03d.png", i))); }
+            bursts.clear();
             StringBuilder csv = new StringBuilder("frame,wall_ms,optix_ms\n");
             for (int i = 0; i < samples; ++i)
                 csv.append(String.format(Locale.ROOT, "%d,%.4f,%.4f%n", i+1, wall[i], gpu[i]));
