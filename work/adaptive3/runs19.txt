@@ -1,0 +1,7 @@
+# batch 19: recon9 (colour-aware Adaptive statistics, parity within, per-sample launches), coast 60 s
+coast-c1-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=1
+coast-c1-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=1
+coast-c1k1-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=1;SPECTRALGI_ADAPT_KMAX=1
+coast-c1k1-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=1;SPECTRALGI_ADAPT_KMAX=1
+coast-c0-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=0
+coast-c0-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=0

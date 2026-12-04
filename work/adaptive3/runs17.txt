@@ -1,0 +1,5 @@
+# batch 17: k = 1 with and without reconnection at 60 s (compare coast-q0 = R0 free k)
+coast-k0-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=0;SPECTRALGI_ADAPT_KMAX=1
+coast-k0-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=0;SPECTRALGI_ADAPT_KMAX=1
+coast-k1l-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=1;SPECTRALGI_ADAPT_KMAX=1
+coast-k1l-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=1;SPECTRALGI_ADAPT_KMAX=1

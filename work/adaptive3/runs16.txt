@@ -1,0 +1,5 @@
+# batch 16: Adaptive + reconnection at 30 s, k free / k = 1
+coast-a1-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|30|640|360|SPECTRALGI_RECONNECT=1
+coast-a1-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|30|640|360|SPECTRALGI_RECONNECT=1
+coast-k1-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|30|640|360|SPECTRALGI_RECONNECT=1;SPECTRALGI_ADAPT_KMAX=1
+coast-k1-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|30|640|360|SPECTRALGI_RECONNECT=1;SPECTRALGI_ADAPT_KMAX=1

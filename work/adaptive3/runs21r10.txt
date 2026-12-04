@@ -1,0 +1,5 @@
+# batch 21r10
+aqua-r10-s3|all-s3.job|..\promo2\capture10\aqua.sgscene|60|640|360|
+aqua-r10-s4|all-s4.job|..\promo2\capture10\aqua.sgscene|60|640|360|
+cherry-r10-s3|all-s3.job|..\promo2\capture3\cherry.sgscene|60|640|360|
+cherry-r10-s4|all-s4.job|..\promo2\capture3\cherry.sgscene|60|640|360|

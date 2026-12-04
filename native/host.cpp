@@ -550,12 +550,17 @@ private:
     double originX{}, originZ{};     // Floating origin (blocks): device coordinates are world - origin.
     OptixPipeline offlinePipeline{};
     // Offline module (offline.ptx): path tracing and the GPU bidirectional integrators.
-    static constexpr int OfflinePrograms=18;
+    static constexpr int OfflinePrograms=20;
     enum OfflineProgram { OPath, OBdpt, OAccumulate, OVcmLight, OVcmCamera, OSppmCamera, OSppmGrid, OSppmPhoton, OSppmUpdate,
-                          OMltBootstrap, OMltChain, OMltPublish, OMediumAt, OGuideBuild, OTilePT, OTileBidir, OTileStats, OTileFold };
+                          OMltBootstrap, OMltChain, OMltPublish, OMediumAt, OGuideBuild, OTilePT, OTileBidir, OTileStats, OTileFold,
+                          OReconFold, OTilePTRecon };
+    Buffer bReconImage, bReconOwn;      // wavelength reconnection: splats and own estimates of path-traced pixels
+    Buffer bReconStats;                 // its diagnostics counters (SPECTRALGI_RECON_STATS)
+    Buffer bReconTile, bReconTileCount; // per tile: runs the reconnection / reconnected samples while deciding that
+    unsigned reconStatsIter=0;
     // Adaptive integrator (mode 7): guide tables, sun-disc histogram, candidate statistics and the schedule state.
     Buffer gKeys, gAccC, gAccL, gAccP, gProbC, gProbL, gAlphaC, gAlphaL, gImp, gDiscAcc, gDiscProb, gCand, gTileMom, gPhot,
-           gTileMode, gTileK, gTileList, gTileStats, gTileRel, bCausticHead, bCausticNext, bCausticCount, bCausticMedium, bCausticMediumCount, bMediumHead,
+           gTileMode, gTileK, gTileList, gTileStats, gTileRel, gPtScratch, bCausticHead, bCausticNext, bCausticCount, bCausticMedium, bCausticMediumCount, bMediumHead,
            bCausticHead2, bCausticNext2;
     unsigned lastCausticPhotons=0;   // pure caustic photons stored by the last light pass (Adaptive)
     // Tile-local Adaptive state (offline mode 7): per 16x16 tile the decided mode (0 PT, 1 bidirectional) and the
@@ -581,10 +586,15 @@ private:
         float discAlpha=1.f;           // uniform share of the sun-disc mixture (1 = no disc table yet)
         // time accounting for the summary (render.txt): GPU ms of light passes, PT and bidirectional launches, the rest
         // of the GPU work, host overhead; image and measuring iterations separately
-        double sumLight=0, sumPT=0, sumBD=0, sumGpu=0, sumMeasureGpu=0, sumOverhead=0; int timedImage=0, timedMeasure=0;
+        double sumLight=0, sumPT=0, sumBD=0, sumGpu=0, sumMeasureGpu=0, sumOverhead=0, sumRecon=0; int timedImage=0, timedMeasure=0;
         // light paths per pass (0: one per merging pixel, the start), chosen jointly with the tiles (adaptiveDecide);
         // mean of 65536 / N over the path-traced iterations the statistics hold (their photon variance ~ 1 / N)
         int lightPaths=0; double invNSum=0; int invNCount=0;
+        // camera-chain wavelength reconnection: the job's setting, path-traced samples counted with it, the share of them
+        // that reconnected (checked once after 4 per pixel) and whether it was switched off for the rest of the job
+        int reconSetting=-1; double reconPT=0, reconShare=-1; bool reconOff=false, reconCounting=false;
+        // ... and per tile (decided at the same time): 1 = its path-traced pixels run the reconnection (empty: all do)
+        std::vector<unsigned char> reconTile; std::vector<double> reconTileSamples; int reconTiles=0; bool listsDirty=false;
         std::vector<unsigned char> mode, k, lastMode, lastK;
         std::string log;
     } adaptive;
@@ -1786,7 +1796,7 @@ void Renderer::initializeOffline() {
     const char* names[OfflinePrograms]={"__raygen__offline","__raygen__bdpt","__raygen__accumulate","__raygen__vcmLight",
         "__raygen__vcmCamera","__raygen__sppmCamera","__raygen__sppmGrid","__raygen__sppmPhoton","__raygen__sppmUpdate",
         "__raygen__mltBootstrap","__raygen__mltChain","__raygen__mltPublish","__raygen__mediumAt","__raygen__guideBuild",
-        "__raygen__tilePT","__raygen__tileBidir","__raygen__tileStats","__raygen__tileFold"};
+        "__raygen__tilePT","__raygen__tileBidir","__raygen__tileStats","__raygen__tileFold","__raygen__reconFold","__raygen__tilePTRecon"};
     OptixProgramGroupDesc desc[OfflinePrograms+2]{};
     for (int k=0;k<OfflinePrograms;++k) { desc[k].kind=OPTIX_PROGRAM_GROUP_KIND_RAYGEN; desc[k].raygen.module=offlineModule; desc[k].raygen.entryFunctionName=names[k]; }
     desc[OfflinePrograms].kind=OPTIX_PROGRAM_GROUP_KIND_MISS;
@@ -2232,6 +2242,7 @@ void Renderer::adaptiveIteration() {
         gTileMom.reserve(gpu,size_t(T)*2*ADAPT_MOMENTS*4); CU(cuMemsetD32Async(gTileMom.get(),0,size_t(T)*2*ADAPT_MOMENTS,gpu.stream));
         gTileMode.reserve(gpu,size_t(T)); gTileK.reserve(gpu,size_t(T)); gTileList.reserve(gpu,size_t(T)*4); gTileStats.reserve(gpu,size_t(T)*ADAPT_STATS*4);
         gTileRel.reserve(gpu,size_t(T)*4);
+        gPtScratch.reserve(gpu,4*f4);        // per pixel: running sums of the path tracer's k samples (__raygen__tilePT)
         bImage.reserve(gpu,f4); CU(cuMemsetD8Async(bImage.get(),0,f4,gpu.stream));
         A.discAlpha=keepGuides?keptDisc:1.f;
     }
@@ -2243,7 +2254,7 @@ void Renderer::adaptiveIteration() {
     offline.guideAlphaC=gAlphaC.as<float>(); offline.guideAlphaL=gAlphaL.as<float>(); offline.guideImp=gImp.as<float>();
     offline.discAcc=gDiscAcc.as<float>(); offline.discProb=offline.discAlpha<1.f?gDiscProb.as<float>():nullptr;
     offline.candStats=gCand.as<float>(); offline.tileStats=gTileStats.as<float>(); offline.tileMoments=gTileMom.as<float>();
-    offline.photonStats=gPhot.as<float>();
+    offline.photonStats=gPhot.as<float>(); offline.ptScratch=gPtScratch.as<F4>();
     offline.tileRel=A.decisions>0?gTileRel.as<float>():nullptr;      // relMSE weights once tile brightness is known
     // diagnostics (SPECTRALGI_ADAPT_DIAG): 1 no directional guides, 2 no sun-disc guiding
     static const int adaptDiag=std::getenv("SPECTRALGI_ADAPT_DIAG")?std::atoi(std::getenv("SPECTRALGI_ADAPT_DIAG")):0;
@@ -2258,6 +2269,42 @@ void Renderer::adaptiveIteration() {
     offline.ptcOff=ptcOff;
     offline.image=bImage.as<F4>();
     offline.tilesX=A.tilesX; offline.tilesY=A.tilesY;
+    // camera-chain wavelength reconnection: per-pixel splat and own-estimate images (cleared by every fold). Its program
+    // costs ~13% per path-traced sample where nothing reconnects (fogged cellar), and the light paths' extra splitting
+    // serves nobody there: after 4 path-traced samples per pixel, a job whose samples reconnected less than 0.5% of the
+    // time runs without it (water seen from air with water dispersion is all it handles)
+    static const double reconPerTile=std::getenv("SPECTRALGI_RECON_TILE")?std::atof(std::getenv("SPECTRALGI_RECON_TILE")):-1.0;
+    if (A.reconSetting<0) A.reconSetting=offline.reconnect;
+    offline.reconnect=A.reconOff?0:A.reconSetting;
+    if (offline.reconnect) {
+        if (bReconImage.size()<2*f4) {        // splats of the even and of the odd samples (reconFold: within variance)
+            bReconImage.reserve(gpu,2*f4); bReconOwn.reserve(gpu,f4);
+            CU(cuMemsetD8Async(bReconImage.get(),0,2*f4,gpu.stream)); CU(cuMemsetD8Async(bReconOwn.get(),0,f4,gpu.stream));
+        }
+        offline.reconImage=bReconImage.as<F4>(); offline.reconOwn=bReconOwn.as<F4>();
+        // counters (recon.cuh reconStat): [1] reconnected samples decides the share; all of them with SPECTRALGI_RECON_STATS
+        if (bReconStats.size()<32) bReconStats.reserve(gpu,32);
+        if (!A.reconCounting) { CU(cuMemsetD8Async(bReconStats.get(),0,32,gpu.stream)); A.reconCounting=true; }
+        static const bool stats=std::getenv("SPECTRALGI_RECON_STATS")!=nullptr;
+        offline.reconStats=A.reconShare<0 || stats?bReconStats.as<unsigned>():nullptr;   // (atomics: only while needed)
+        // per tile (opt-in, SPECTRALGI_RECON_TILE): counted while deciding (every path-traced tile runs it then),
+        // afterwards only the flagged tiles
+        const int Tn=A.tilesX*A.tilesY;
+        if (reconPerTile<0) { offline.reconTileCount=nullptr; offline.tileRecon=nullptr; }
+        else if (A.reconShare<0) {
+            if (bReconTileCount.size()<size_t(Tn)*4) bReconTileCount.reserve(gpu,size_t(Tn)*4);
+            if (A.reconTileSamples.size()!=size_t(Tn)) { A.reconTileSamples.assign(size_t(Tn),0.0); CU(cuMemsetD8Async(bReconTileCount.get(),0,size_t(Tn)*4,gpu.stream)); }
+            offline.reconTileCount=bReconTileCount.as<unsigned>(); offline.tileRecon=nullptr;
+        } else {
+            offline.reconTileCount=nullptr;
+            offline.tileRecon=A.reconTile.size()==size_t(Tn)?bReconTile.as<unsigned char>():nullptr;
+        }
+        if (stats && (++reconStatsIter%64)==0) {
+            unsigned c[8]{}; CU(cuMemcpyDtoHAsync(c,bReconStats.get(),32,gpu.stream)); CU(cuStreamSynchronize(gpu.stream));
+            std::fprintf(stderr,"[SpectralGI] reconnection: %u starts, %u reconnected (%.1f%%); failed: hero root %u, roots %u, closure %u, hero lane %u; lanes rejected %u, invisible %u\n",
+                         c[0],c[1],c[0]?100.0*c[1]/c[0]:0.0,c[2],c[3],c[4],c[5],c[6],c[7]);
+        }
+    } else { offline.reconImage=nullptr; offline.reconOwn=nullptr; offline.reconStats=nullptr; offline.reconTileCount=nullptr; offline.tileRecon=nullptr; }
     // ---- this iteration's modes
     // Overhead per iteration outside the GPU launches (host work, the queue's reads and metrics): a fixed cost that more
     // path-traced samples per iteration amortise (adaptiveDecide)
@@ -2275,7 +2322,11 @@ void Renderer::adaptiveIteration() {
     // fixed number of image iterations however the schedule below adapts. Path tracing is measured with 2 samples per
     // pixel: their spread within the iteration separates the per-sample variance from the shared part (wavelengths,
     // photons), which decides how many samples per iteration pay off.
-    if (A.forced>=0) std::fill(mode.begin(),mode.end(),(unsigned char)A.forced);
+    if (A.forced>=0) {
+        std::fill(mode.begin(),mode.end(),(unsigned char)A.forced);
+        static const int kForce=std::getenv("SPECTRALGI_ADAPT_KFORCE")?std::clamp(std::atoi(std::getenv("SPECTRALGI_ADAPT_KFORCE")),1,ADAPT_MAX_K):1;   // tests
+        std::fill(k.begin(),k.end(),(unsigned char)kForce);
+    }
     else if (!A.warm && local<4) { std::fill(mode.begin(),mode.end(),(unsigned char)1); measuring=true; }
     else if (!A.warm && local<20) { std::fill(mode.begin(),mode.end(),(unsigned char)0); std::fill(k.begin(),k.end(),(unsigned char)2); measuring=true; decideAfter=local==19; }
     else if (!A.warm && local>=A.nextMeasure) {
@@ -2292,18 +2343,32 @@ void Renderer::adaptiveIteration() {
         if (mode[size_t(t)]!=0) k[size_t(t)]=1;
         else { A.ptIters[size_t(t)]+=1.0; A.ptInvK[size_t(t)]+=1.0/std::max(1,int(k[size_t(t)])); }
     }
+    auto tilePixels=[&](int t) { return double(std::min(16,W-16*(t%A.tilesX))*std::min(16,H-16*(t/A.tilesX))); };
     std::vector<unsigned> listPT, listBD;
     double ptSamples=0;
     for (int t=0;t<T;++t) {
-        if (mode[size_t(t)]==0) { listPT.push_back(unsigned(t)); ptSamples+=256.0*k[size_t(t)]; }
+        if (mode[size_t(t)]==0) {
+            listPT.push_back(unsigned(t)); ptSamples+=256.0*k[size_t(t)];
+            if (offline.reconTileCount) A.reconTileSamples[size_t(t)]+=double(k[size_t(t)])*tilePixels(t);
+        }
         else if (mode[size_t(t)]==1) listBD.push_back(unsigned(t));
+    }
+    // path-traced tiles: those that run the wavelength reconnection first, then the plain ones; each group by samples per
+    // pixel, most first (the launch of sample j covers the prefix of the group's tiles with k > j)
+    auto runsRecon=[&](unsigned t) { return offline.reconImage!=nullptr && (!offline.tileRecon || A.reconTile[t]!=0); };
+    std::stable_sort(listPT.begin(),listPT.end(),[&](unsigned a,unsigned b) { const bool ra=runsRecon(a), rb=runsRecon(b); return ra!=rb?ra:k[a]>k[b]; });
+    const size_t nRecon=size_t(std::count_if(listPT.begin(),listPT.end(),runsRecon));
+    std::vector<unsigned> listPTj[2];       // tiles per sample index: [0] with the reconnection, [1] plain
+    for (size_t i=0;i<listPT.size();++i) {
+        auto& v=listPTj[i<nRecon?0:1];
+        for (int j=0;j<int(k[listPT[i]]);++j) { if (int(v.size())<=j) v.push_back(0); ++v[size_t(j)]; }
     }
     std::vector<unsigned> lists(listPT); lists.insert(lists.end(),listBD.begin(),listBD.end());
     // upload only what changed (most image iterations repeat the previous tile setup)
-    if (mode!=A.lastMode || k!=A.lastK) {
+    if (mode!=A.lastMode || k!=A.lastK || A.listsDirty) {
         upload(gTileMode,mode.data(),mode.size()); upload(gTileK,k.data(),k.size());
         if (!lists.empty()) upload(gTileList,lists.data(),lists.size()*4);
-        A.lastMode=mode; A.lastK=k;
+        A.lastMode=mode; A.lastK=k; A.listsDirty=false;
     }
     offline.tileMode=gTileMode.as<unsigned char>(); offline.tileK=gTileK.as<unsigned char>();
     offline.measureOnly=measuring?1:0;
@@ -2315,8 +2380,9 @@ void Renderer::adaptiveIteration() {
     offline.ptCaustics=ptCaustics?1:0;
     offline.causticOwned=consistent?1:0;
     // ---- launches, timed: light pass (shared by bidirectional tiles and the PT tiles' caustic merging), PT, bidirectional
-    CUevent ev[5]{};
+    CUevent ev[5]{}, evGroup{};             // evGroup: after the path-traced tiles with the reconnection
     for (auto& e : ev) CU(cuEventCreate(&e,CU_EVENT_DEFAULT));
+    CU(cuEventCreate(&evGroup,CU_EVENT_DEFAULT));
     CU(cuEventRecord(ev[0],gpu.stream));
     const size_t mergePixels=256*(listBD.size()+(ptCaustics?listPT.size():0));
     // light paths per pass: one per merging pixel (at least 32768, at most 262144) until adaptiveDecide chose a count
@@ -2347,8 +2413,20 @@ void Renderer::adaptiveIteration() {
     }
     CU(cuEventRecord(ev[1],gpu.stream));
     if (!listPT.empty()) {
-        offline.tileList=gTileList.as<unsigned>();
-        launchOffline3(OTilePT,16,16,unsigned(listPT.size()));
+        // one launch per sample index (each thread takes ONE sample): with all k samples in one thread's loop, threads
+        // raced into their next sample while others were deep in the previous one, and the large reconnection block ran
+        // with few active lanes (coast, all tiles path-traced: per-sample cost x1.53 at k = 2, x1.95 at k = 4 with the
+        // reconnection, x1.18 at k = 2 without it). Group 0: tiles with the reconnection, 1: plain tiles.
+        for (int g=0;g<2;++g) {
+            offline.tileList=gTileList.as<unsigned>()+(g?nRecon:0);
+            for (size_t j=0;j<listPTj[g].size();++j) {
+                offline.ptSample=int(j);
+                launchOffline3(g==0?OTilePTRecon:OTilePT,16,16,listPTj[g][j]);
+            }
+            if (g==0) CU(cuEventRecord(evGroup,gpu.stream));
+        }
+        offline.ptSample=0;
+        if (offline.reconImage) launchOffline(OReconFold,unsigned(W),unsigned(H));   // reconnected lanes -> estimates
     }
     CU(cuEventRecord(ev[2],gpu.stream));
     if (!listBD.empty()) {
@@ -2362,11 +2440,19 @@ void Renderer::adaptiveIteration() {
     float msLight=0, msPT=0, msBD=0, msAll=0;
     CU(cuEventElapsedTime(&msLight,ev[0],ev[1])); CU(cuEventElapsedTime(&msPT,ev[1],ev[2])); CU(cuEventElapsedTime(&msBD,ev[2],ev[3]));
     CU(cuEventElapsedTime(&msAll,ev[0],ev[4]));
+    // the path-traced tiles with the reconnection separately (their launches and samples; the rest is the plain tiles
+    // and the fold)
+    float msRecon=0; double reconSamples=0;
+    if (!listPT.empty()) {
+        CU(cuEventElapsedTime(&msRecon,ev[1],evGroup));
+        for (size_t i=0;i<nRecon;++i) reconSamples+=256.0*k[listPT[i]];
+    }
     A.msGpu=msAll;
     if (measuring) { A.sumMeasureGpu+=msAll; ++A.timedMeasure; }
-    else { A.sumLight+=msLight; A.sumPT+=msPT; A.sumBD+=msBD; A.sumGpu+=msAll; ++A.timedImage; }
+    else { A.sumLight+=msLight; A.sumPT+=msPT; A.sumBD+=msBD; A.sumGpu+=msAll; A.sumRecon+=msRecon; ++A.timedImage; }
     A.sumOverhead+=A.cOverhead;
     for (auto& e : ev) cuEventDestroy(e);
+    cuEventDestroy(evGroup);
     offline.ptCaustics=0;
     auto ema=[](double& v,double x) { v=v>0?.8*v+.2*x:x; };
     // The light pass is charged to the pixels it serves, each mode at the cost of what it needs: path-traced tiles a
@@ -2383,6 +2469,42 @@ void Renderer::adaptiveIteration() {
     const size_t minTiles=std::min<size_t>(size_t(T),std::max<size_t>(8,size_t(T)/8));
     // (camera samples only: the caustic light pass is a per-iteration cost of the PT tiles, shared by their k samples)
     if (ptSamples>0 && listPT.size()>=minTiles) ema(A.cPT,msPT/ptSamples);
+    if (offline.reconImage && A.reconShare<0) {
+        A.reconPT+=ptSamples;
+        if (A.reconPT>=4.0*pixels) {
+            unsigned c[2]{}; std::vector<unsigned> cnt(size_t(T),0u);
+            CU(cuMemcpyDtoHAsync(c,bReconStats.get(),8,gpu.stream));
+            if (reconPerTile>=0) CU(cuMemcpyDtoHAsync(cnt.data(),bReconTileCount.get(),size_t(T)*4,gpu.stream));
+            CU(cuStreamSynchronize(gpu.stream));
+            A.reconShare=double(c[1])/A.reconPT;
+            if (reconPerTile<0) {               // default: the whole job, off below 0.5% reconnected samples
+                A.reconOff=A.reconShare<.005; A.reconTiles=A.reconOff?0:T;
+            } else {
+                // per tile (SPECTRALGI_RECON_TILE = the share of a tile's samples that must have reconnected): tiles not
+                // measured (bidirectional while counting: warm-started frames) keep it; off when no measured tile
+                // qualifies. Not the default: the extra launches over the few reconnecting tiles run the GPU half
+                // empty (lake, 130 of 920 tiles: 0.129 vs 0.123 us per sample with every tile reconnecting, error
+                // unchanged; coast likewise)
+                A.reconTile.assign(size_t(T),(unsigned char)1);
+                int qualified=0; A.reconTiles=0;
+                for (int t=0;t<T;++t) {
+                    const double n=A.reconTileSamples[size_t(t)];
+                    if (n>=2.0*tilePixels(t)) { A.reconTile[size_t(t)]=double(cnt[size_t(t)])>=reconPerTile*n && cnt[size_t(t)]>0?1:0; qualified+=A.reconTile[size_t(t)]; }
+                    A.reconTiles+=A.reconTile[size_t(t)];
+                }
+                A.reconOff=qualified==0;
+                if (A.reconOff) A.reconTiles=0;
+                else { upload(bReconTile,A.reconTile.data(),size_t(T)); A.listsDirty=true; }
+            }
+            std::fprintf(stderr,"[SpectralGI] adaptive: %.2f%% of the path-traced samples reconnected - wavelength reconnection %s %d of %d tiles\n",
+                         100.0*A.reconShare,A.reconOff?"off for this job:":"in",A.reconTiles,T);
+        }
+    }
+    static const bool debugIt=std::getenv("SPECTRALGI_ADAPT_DEBUG")!=nullptr;
+    if (debugIt && (measuring || A.imageIterations%32==0))
+        std::fprintf(stderr,"[SpectralGI] adaptive it %d%s: light %.2f ms (%d paths), PT %.2f ms (%zu tiles, %.0f samples, %.4g us each; reconnection %.2f ms, %zu tiles, %.0f samples, %.4g us each), BD %.2f ms (%zu tiles), all %.2f ms, cPT %.4g us\n",
+                     local,measuring?" (measuring)":"",msLight,passPaths,msPT,listPT.size(),ptSamples,ptSamples>0?1e3*msPT/ptSamples:0.0,
+                     msRecon,nRecon,reconSamples,reconSamples>0?1e3*msRecon/reconSamples:0.0,msBD,listBD.size(),msAll,A.cPT*1e3);
     if (!listBD.empty() && listBD.size()>=minTiles) { ema(A.cBD,(msBD+msLight*bdShare)/(256.0*listBD.size())); ema(A.cBDcam,msBD/(256.0*listBD.size())); }
     if (!listBD.empty() && msLight>0) { ema(A.msFullPass,msLight); A.fullPaths=passPaths; }
     offline.measureOnly=0; offline.tileList=nullptr;
@@ -2428,12 +2550,19 @@ std::string Renderer::adaptiveSummary() const {
     char times[300]="";
     if (A.timedImage>0) {
         const double n=A.timedImage, all=A.timedImage+A.timedMeasure;
-        std::snprintf(times,sizeof(times),"; per image iteration GPU %.1f ms (light pass %.1f, PT %.1f, bidirectional %.1f), host %.1f ms;"
+        std::snprintf(times,sizeof(times),"; per image iteration GPU %.1f ms (light pass %.1f, PT %.1f of which reconnection tiles %.1f, bidirectional %.1f), host %.1f ms;"
                       " %d measuring iterations, %.1f ms GPU each (%.1f%% of GPU time)",
-                      A.sumGpu/n,A.sumLight/n,A.sumPT/n,A.sumBD/n,all>0?A.sumOverhead/all:0.0,A.timedMeasure,
+                      A.sumGpu/n,A.sumLight/n,A.sumPT/n,A.sumRecon/n,A.sumBD/n,all>0?A.sumOverhead/all:0.0,A.timedMeasure,
                       A.timedMeasure?A.sumMeasureGpu/A.timedMeasure:0.0,100.0*A.sumMeasureGpu/std::max(1e-9,A.sumMeasureGpu+A.sumGpu));
     }
-    return std::string(line)+(A.log.empty()?"no decision yet":A.log)+times;
+    char recon[160]="";
+    if (A.reconSetting>0) {
+        if (A.reconShare<0) std::snprintf(recon,sizeof(recon),"; wavelength reconnection on (share not measured yet)");
+        else if (A.reconOff) std::snprintf(recon,sizeof(recon),"; wavelength reconnection off (%.1f%% of path-traced samples reconnected)",100.0*A.reconShare);
+        else std::snprintf(recon,sizeof(recon),"; wavelength reconnection in %d of %d tiles (%.1f%% of path-traced samples reconnected)",
+                           A.reconTiles,A.tilesX*A.tilesY,100.0*A.reconShare);
+    }
+    return std::string(line)+(A.log.empty()?"no decision yet":A.log)+times+recon;
 }
 void Renderer::adaptiveDecide() {
     AdaptiveState& A=adaptive;
@@ -2496,7 +2625,15 @@ void Renderer::adaptiveDecide() {
         const double z=(double(v[6])-v[5])/std::sqrt(std::max(1e-30,double(v[7])+v[8]));
         // ... by more than 5% (a merging radius blurs light by a few percent, which is not missing light)
         const double gap=std::abs(double(v[6])-v[5]), scale=.05*std::max<double>(std::max(v[5],v[6]),1e-12);
-        if (z>3 && gap>scale) m.ptOk=false; else if (z<-3 && gap>scale) m.bdOk=false;
+        // "Path tracing darker" is evidence of missing light only against an unbiased bidirectional mode (the unbiased
+        // setting's BPT-style tiles) or while the PT tiles merge no caustic photons. With merging, bidirectional tiles are
+        // VCM, whose blur brightens dark tiles next to bright caustics, and the PT tiles own the caustic paths through
+        // their photon estimators: 240 s references (forced PT / BPT / VCM, cherry grove + aquarium, 2026-12-04) put the
+        // truth at the PT tile mean in all 8 tiles the test had flagged (VCM up to +33%), and each flagged tile cost a
+        // full VCM light pass per iteration (image error +5%).
+        const bool ptDarkTest=!(offline.adaptiveMerging==1 && A.caustics);
+        if (z>3 && gap>scale) { if (ptDarkTest) m.ptOk=false; }
+        else if (z<-3 && gap>scale) m.bdOk=false;
         // (v[9], v[10]: dominance of the largest sample in the second moment; measured, not used: it also flagged the
         // moderately heavy-tailed indirect light of a sunlit room, where path tracing is the best choice)
         // caustics: more than 10% of the tile's light merged from photons that passed a specular event since they were
@@ -2505,6 +2642,16 @@ void Renderer::adaptiveDecide() {
         if (offline.adaptiveMerging==1 && v[11]>.1f && !A.caustics) m.ptOk=false;
         // path tracing has to prove itself with at least 16 samples per pixel (its heavy tails hide in few samples)
         if (v[13]<16) m.ptOk=m.ptOk && A.mode[size_t(t)]==0;
+    }
+    static const bool debugModel=std::getenv("SPECTRALGI_ADAPT_DEBUG")!=nullptr;
+    if (debugModel) {
+        double sVZ=0, sVe=0, sA=0, sBD=0, sRel=0; int nv=0, nOkPT=0, nOkBD=0;
+        for (int t=0;t<T;++t) {
+            const Model& m=md[size_t(t)]; const float* v=s.data()+ADAPT_STATS*size_t(t);
+            sVZ+=m.VZ; sVe+=m.Ve; sA+=m.Aph; sBD+=m.RBD; sRel+=v[0]; nv+=m.valid; nOkPT+=m.ptOk; nOkBD+=m.bdOk;
+        }
+        std::fprintf(stderr,"[SpectralGI] adaptive model: sum relPT %.4g = VZ %.4g + Ve/k (Ve %.4g) + photon A %.4g / N; sum RBD %.4g; valid %d, PT ok %d, BD ok %d; cPT %.4g us, cBD %.4g us, overhead %.3g ms\n",
+                     sRel,sVZ,sVe,sA,sBD,nv,nOkPT,nOkBD,A.cPT*1e3,A.cBD*1e3,A.cOverhead);
     }
     std::vector<unsigned char> mode=A.mode; std::vector<double> kk(static_cast<size_t>(T),1.0);
     for (int t=0;t<T;++t) kk[size_t(t)]=std::max(1,int(A.k[size_t(t)]));
@@ -2551,7 +2698,8 @@ void Renderer::adaptiveDecide() {
         toBD=toPT=0;
         for (int t=0;t<T;++t) {
             const Model& m=md[size_t(t)];
-            const double k=std::clamp(std::sqrt(std::max(0.0,m.Ve)*C/(R*m.P*A.cPT)),1.0,double(ADAPT_MAX_K));
+            static const double kMax=std::getenv("SPECTRALGI_ADAPT_KMAX")?std::clamp(std::atof(std::getenv("SPECTRALGI_ADAPT_KMAX")),1.0,double(ADAPT_MAX_K)):double(ADAPT_MAX_K);   // tests
+            const double k=std::clamp(std::sqrt(std::max(0.0,m.Ve)*C/(R*m.P*A.cPT)),1.0,kMax);
             if (!m.valid) { if (mode[size_t(t)]==0) kk[size_t(t)]=k; continue; }
             const double sPT=m.ptOk?ptVar(t,k)/R+ptCost(t,k)/C:1e30, sBD=m.bdOk?m.RBD/R+m.P*cBD/C:1e30;
             // hysteresis against the decision in force: to path tracing at 1.25x, back to bidirectional at 1.1x
@@ -2572,6 +2720,14 @@ void Renderer::adaptiveDecide() {
         if (std::abs(kk[size_t(t)]-A.k[size_t(t)])<.5+1e-9 && A.k[size_t(t)]>=1) k=A.k[size_t(t)];
         A.k[size_t(t)]=(unsigned char)std::clamp(k,1,ADAPT_MAX_K);
         kMean+=A.k[size_t(t)]; ++nk;
+    }
+    if (debugModel && nk<T && T-nk<=8) {       // a few bidirectional tiles: why (cost model or a disqualified PT)
+        double R=0; for (int t=0;t<T;++t) R+=A.mode[size_t(t)]?md[size_t(t)].RBD:ptVar(t,std::max(1,int(A.k[size_t(t)])));
+        for (int t=0;t<T;++t) if (A.mode[size_t(t)]) {
+            const Model& m=md[size_t(t)]; const float* v=s.data()+ADAPT_STATS*size_t(t);
+            std::fprintf(stderr,"[SpectralGI] adaptive BD tile %d: valid %d ptOk %d bdOk %d, share of R: PT %.3g (VZ %.3g Ve %.3g) BD %.3g, means PT %.4g BD %.4g (se2 %.3g %.3g), PT spp %.0f\n",
+                         t,m.valid,m.ptOk,m.bdOk,ptVar(t,1.0)/R,m.VZ/R,m.Ve/R,m.RBD/R,v[5],v[6],v[7],v[8],v[13]);
+        }
     }
     ++A.decisions;
     const int lastPaths=A.lightPaths;
@@ -3334,6 +3490,11 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineBegin(JNIEnv* env
         // equiangular lamp sampling in scattering media (offline.cuh equiNee); SPECTRALGI_EQUI=0: off (A/B tests)
         static const int equi=std::getenv("SPECTRALGI_EQUI")?std::atoi(std::getenv("SPECTRALGI_EQUI")):1;
         o.equiangular=equi;
+        // camera-chain wavelength reconnection (recon.cuh) in the Adaptive integrator's path-traced tiles, with light
+        // paths split at every dispersive refraction; SPECTRALGI_RECONNECT=0 off (tests), higher bits: recon.cuh diagnostics
+        static const int reconnect=std::getenv("SPECTRALGI_RECONNECT")?std::atoi(std::getenv("SPECTRALGI_RECONNECT")):1;
+        // (only water seen from air starts it: nothing to reconnect without water dispersion)
+        o.reconnect=o.integrator==7 && o.waveSplit==1 && o.waterDispersion ? reconnect : 0;
         if (o.strict) o.maxDepth=0;            // strict: Russian roulette only, never a bounce cap
         const CameraBlock c=readCamera(env,camera), p=previous?readCamera(env,previous):c;
         r.prepareOffline(w,h,o,c,p,reset!=JNI_FALSE);

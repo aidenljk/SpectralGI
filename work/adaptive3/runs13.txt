@@ -1,0 +1,9 @@
+# batch 13: camera-chain wavelength reconnection (memory-state build), off / on
+coast-r0-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=0
+coast-r0-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=0
+coast-r1-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=1
+coast-r1-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=1
+aqua-r0-s1|all-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_RECONNECT=0
+aqua-r0-s2|all-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_RECONNECT=0
+aqua-r1-s1|all-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_RECONNECT=1
+aqua-r1-s2|all-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_RECONNECT=1

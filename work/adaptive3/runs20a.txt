@@ -1,0 +1,11 @@
+# batch 20: deployed v0.1 jar vs recon10 (defaults), 60 s
+coast-v01-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|
+coast-v01-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|
+aqua-v01-s1|all-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|
+aqua-v01-s2|all-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|
+lake-v01-s1|all-s1.job|..\promo2\capture4\lake2.sgscene|60|640|360|
+lake-v01-s2|all-s2.job|..\promo2\capture4\lake2.sgscene|60|640|360|
+cherry-v01-s1|all-s1.job|..\promo2\capture3\cherry.sgscene|60|640|360|
+cherry-v01-s2|all-s2.job|..\promo2\capture3\cherry.sgscene|60|640|360|
+cellar-v01-s1|cellar-s1.job|..\promo2\capture7\cellar.sgscene|60|640|360|
+cellar-v01-s2|cellar-s2.job|..\promo2\capture7\cellar.sgscene|60|640|360|

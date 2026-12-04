@@ -392,7 +392,9 @@ template<class S,class Split> bool specularEvent(State& st,const Hitinfo& hi,S& 
                     // offlineSample: splitting there multiplied the whole path, merges included, by four); the pdf form,
                     // as the light paths' collapse, so two collapsed ends compensate once (combined)
                     terminateSecondary(st.w);
-                } else if (Split::enabled && OFF.waveSplit && (!st.light || OFF.waveSplit==2 || sameMedium(hi.b.next.current,cameraMediumOf()))) {
+                } else if (Split::enabled && OFF.waveSplit && (!st.light || OFF.waveSplit==2 || (OFF.reconnect && !(OFF.reconnect&8)) || sameMedium(hi.b.next.current,cameraMediumOf()))) {
+                    // (with the reconnection, camera paths keep all four wavelengths behind the water too: photons there
+                    // split as well, so a merge is not single-wavelength from the light side)
                     // (light paths split only into the camera's own medium: a camera path meets photons in another medium
                     // through a dispersive interface too, collapsed to the hero (above), so only their hero lane would be
                     // used - the other three were light-pass cost for nothing: pool from above, relMSE x1.4)

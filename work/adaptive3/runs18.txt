@@ -1,0 +1,9 @@
+# batch 18: per-sample launches + throughput normalised by the hero film density (recon7.jar), Adaptive free k, 60 s
+coast-n0-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=0
+coast-n0-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=0
+coast-n1-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=1
+coast-n1-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=1
+aqua-n0-s1|all-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_RECONNECT=0
+aqua-n0-s2|all-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_RECONNECT=0
+aqua-n1-s1|all-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_RECONNECT=1
+aqua-n1-s2|all-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_RECONNECT=1

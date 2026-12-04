@@ -74,7 +74,12 @@ constexpr int GUIDE_BINS=64, GUIDE_STRIDE=66;   // directions per cell; training
 constexpr int GUIDE_DISC=64;                    // sun disc histogram: GUIDE_DISC^2 bins over [-1,1]^2
 // Tile-local Adaptive statistics: per pixel and mode CAND_STRIDE floats (candStats), per tile ADAPT_STATS floats
 // (tileStats), per tile and mode ADAPT_MOMENTS floats (tileMoments), at most ADAPT_MAX_K path-traced samples per pixel.
-constexpr int CAND_STRIDE=6, ADAPT_STATS=16, ADAPT_MOMENTS=5, ADAPT_MAX_K=8, PHOTON_STATS=5;
+constexpr int CAND_STRIDE=8, ADAPT_STATS=16, ADAPT_MOMENTS=5, ADAPT_MAX_K=8, PHOTON_STATS=9;
+// candStats per pixel and mode: sums of the iteration estimates per channel (CS_R..CS_B), sum of their luminance-
+// weighted squares sum_c Y_c c_c^2 (CS_Q: the error measure is sum_c Y_c Var_c like the queue's noise metrics - the
+// variance of the luminance alone cancels colour noise, which with dispersion is most of the error), count, largest
+// luminance, within-iteration sum of squares (PT) / caustic light (bidirectional), its degrees of freedom (PT)
+constexpr int CS_R=0, CS_G=1, CS_B=2, CS_Q=3, CS_N=4, CS_MAX=5, CS_W=6, CS_DOF=7;
 constexpr float GUIDE_FLOOR=.1f;                // uniform share inside a trained guide
 constexpr float GUIDE_MIN_RECORDS=32.f;         // records before a cell is guided
 constexpr int GUIDE_PHOTON=0, GUIDE_IMPORTON=1, GUIDE_RADIANCE=2, GUIDE_IMPORTANCE=3;   // record kinds (guide.cuh)
@@ -160,7 +165,7 @@ struct OfflineParams {
     float* discAcc;                 // sun-disc emission histogram, training [GUIDE_DISC^2]
     float* discProb;                // sampling table [GUIDE_DISC^2] (bin probabilities over the square)
     float discAlpha;                // uniform share of the disc mixture (1 = uniform disc)
-    float* candStats;               // Adaptive: per candidate and pixel (luminance sum, sum of squares)
+    float* candStats;               // Adaptive: per mode and pixel, CAND_STRIDE floats (CS_* above)
     int candidate;                  // Adaptive: candidate of this iteration (-1 = none)
     int ptImage;                    // __raygen__offline writes its samples to `image` (one per pixel) instead of sum
     float* techStats;               // Adaptive: luminance per technique group [64 slots x 4]
@@ -196,11 +201,21 @@ struct OfflineParams {
     int dispDiag;                   // diagnostics only (SPECTRALGI_DISP_DIAG, biased): 1 camera paths, 2 light paths treat every
                                     // interface as non-dispersive; 4 camera paths: only their first refraction is dispersive
     float* photonStats;             // Adaptive, per pixel (PHOTON_STATS): moments of the photon estimators' part of the PT
-                                    // tiles' iteration estimates (sum P, sum N P^2, sum N P, sum N, count), N = light paths
+                                    // tiles' iteration estimates P (RGB), N = light paths: sum P (3), sum N sum_c Y_c P_c^2,
+                                    // sum N P (3), sum N, count (colour-aware like the candidate statistics)
     int equiangular;                // 1: lamps are also sampled along every path segment in a scattering medium (equiangular,
                                     // offline.cuh equiNee) with three-way MIS; 0 off (SPECTRALGI_EQUI=0)
     float* tileMoments;            // Adaptive: per tile and mode (stride ADAPT_MOMENTS): this iteration's luminance sum and
                                     // pixel count, then the moments (sum, sum of squares, count) of the per-iteration tile means
+    int reconnect;                  // Adaptive: camera-chain wavelength reconnection in path-traced tiles (recon.cuh), and light
+                                    // paths split at every dispersive refraction (their lanes meet the reconnected camera paths)
+    F4* reconImage;                 // reconnected lanes splatted into path-traced pixels in this iteration (__raygen__reconFold)
+    F4* reconOwn;                   // each path-traced pixel's own iteration estimate (the fold completes its moments)
+    unsigned int* reconStats;       // diagnostics (SPECTRALGI_RECON_STATS): starts, reconnected, failure reasons (recon.cuh)
+    F4* ptScratch;                  // Adaptive, 4 per pixel: running sums of a path-traced pixel's samples in this iteration
+    int ptSample;                   // the sample index this __raygen__tilePT launch takes (its tiles have k > ptSample)
+    const unsigned char* tileRecon; // per tile: 1 = its path-traced pixels run the reconnection (null: every one does)
+    unsigned int* reconTileCount;   // per tile: reconnected samples while the host decides tileRecon (else null)
     float prevCamera[CAMERA_FLOATS];
     float probe[3];                 // mediumAt query point (__raygen__mediumAt)
     unsigned int* probeResult;

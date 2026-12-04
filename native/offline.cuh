@@ -341,6 +341,9 @@ constexpr unsigned PATH_SURF=64u, PATH_MSTRAIGHT=128u, PATH_MCAM=256u;
 constexpr unsigned PATH_MVOL=512u;
 // EQUI: the last vertex was the free-flight vertex of the camera segment, which also sampled a lamp equiangularly.
 constexpr unsigned PATH_EQUI=1024u;
+// RECON: the camera ray refracted dispersively into water; its next scattering vertex reconnects the other wavelengths
+// (recon.cuh) or, failing that, the path collapses to the hero there.
+constexpr unsigned PATH_RECON=2048u;
 // Caustic hook of offlineSample (Adaptive path-traced tiles, offline.cu PtCaustics). With `active`, the paths whose
 // last non-delta vertex y is followed by one or more specular events and then the sun / moon / a lamp belong to
 // estimators over pure caustic photons, weight 1, and the path tracer's own BSDF hit of them gets weight 0:
@@ -357,13 +360,31 @@ constexpr unsigned PATH_EQUI=1024u;
 // All other paths keep the path tracer's BSDF / light-sampling MIS. Every path has exactly one last non-delta vertex,
 // so the techniques partition the paths: no double counting, nothing left out. rel: 1 / reference brightness of the
 // pixel's tile (relMSE weight of the guide training).
+// Camera-chain wavelength reconnection (recon.cuh): where it starts, what one sample hands to the splatting raygen,
+// and the per-lane arrival directions at the reconnection vertex.
+struct ReconStart { V s0, face; unsigned material; Boundary b; float heroIn; };
+// Arrival direction of every lane at the reconnection vertex (BSDF / phase evaluated per lane there) and the surface's
+// shading normal before the ns -> ng fallback (applied per lane, as makeBsdf does for one direction).
+struct LaneWo { V wo[NW]; V nsRaw; SP d, f; };      // d, f: the surface's diffuse / f0 reflectance spectra
+// One sample's reconnection state: start, lanes' directions, lane accumulators (radiance / wavelength pdf per lane:
+// spectrumToRgb without the CIE weights), the lanes' film points and wavelengths. It lives in MEMORY (a local array the
+// caller indexes at run time), not in registers: values live across optixTrace are saved and restored at every trace,
+// and ~45 of them made every path-traced sample 1.8x slower even when no sample reconnected.
+struct ReconMem {
+    ReconStart rs; LaneWo lw; SP acc; float px[NW], py[NW], l[NW];
+    V sk[NW], x1; float dens[NW], Zp; int medium;     // roots, vertex, MIS densities for reconValidate (recon.cuh)
+    float qHero;                    // film density at the hero's film point: the path carries beta x qHero (recon.cuh)
+};
 struct NoPtMerge {
     bool active=false; float rel=1.f;
+    ReconMem* mem=nullptr; mutable int recOn=0;
     bool fixedWavelengths() const { return false; }
     Wavelengths wavelengths() const { return Wavelengths{}; }
-    V merge(V,const Scatter&,const SP&,const Wavelengths&,int,float,bool) const { return gray(0.f); }
-    template<class T> V connect(const T&,V,const Scatter&,const SP&,const Wavelengths&,const Media&,unsigned&,float) const { return gray(0.f); }
-    V mergeVolume(V,const Scatter&,const SP&,const Wavelengths&,const Media&) const { return gray(0.f); }
+    bool reconnect() const { return false; }
+    float filmDensity(float,float) const { return 0.f; }
+    V merge(V,const Scatter&,const SP&,const Wavelengths&,int,float,bool,const LaneWo* =nullptr,SP* =nullptr) const { return gray(0.f); }
+    template<class T> V connect(const T&,V,const Scatter&,const SP&,const Wavelengths&,const Media&,unsigned&,float,const LaneWo* =nullptr,SP* =nullptr) const { return gray(0.f); }
+    V mergeVolume(V,const Scatter&,const SP&,const Wavelengths&,const Media&,const LaneWo* =nullptr,SP* =nullptr) const { return gray(0.f); }
     float sunWeight(V,V,float) const { return 1.f; }
     float emitterWeight(int,float,float) const { return 1.f; }
     void note(V) const {}
@@ -798,6 +819,8 @@ SG V equiCamera(const T& tracer,V o,V d,const Media& media,const Wavelengths& w,
     return out;
 }
 
+#include "recon.cuh"
+
 // One camera sample: RGB estimate of the radiance arriving along (o, d).
 template<class T,class CM=NoPtMerge>
 SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov* aov,const CM* cm=nullptr) {
@@ -819,6 +842,16 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
         stack[top++]=first;
     }
     V rgb=gray(0.f);
+    // camera-chain wavelength reconnection (recon.cuh; Adaptive path-traced tiles): after it, every contribution of the
+    // sample goes to the lanes' accumulators (cm->mem, splatted at each lane's film point by the caller), reconLum =
+    // their luminance (guide training only)
+    const bool reconOn=cm && cm->reconnect();
+    bool reconLanes=false;
+    float reconLum=0.f;
+    auto addSpectrum=[&](const SP& x,const Wavelengths& w) {
+        if(reconLanes) { laneAdd(cm->mem->acc,x,w); reconLum+=luminance(spectrumToRgb(x,w)); }
+        else rgb=rgb+spectrumToRgb(x,w);
+    };
     // equiangular lamp sampling of the camera segment (see equiCamera); the loop's first segment is that segment
     EquiSeg eqCam;
     if(!bsdfOnly) rgb=equiCamera(tracer,o,d,media,stack[0].w,lights,nl,key,seed,eqCam);
@@ -837,7 +870,7 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
     const bool train=OFF.guideTrain && OFF.guide && OFF.bsdfSplits<=1 && OFF.splitDepth<=0;
     const float relWeight=cm?cm->rel:1.f;
     auto distribute=[&]() {
-        const float now=luminance(rgb), dl=now-trailLum; trailLum=now;
+        const float now=luminance(rgb)+reconLum, dl=now-trailLum; trailLum=now;
         if(dl!=0.f) for(int i=0;i<trailN;++i) trail[i].sum+=dl/trail[i].beta;
     };
     auto recordTrail=[&](int from) {        // complete entries -> radiance guide (second moment: variance-aware)
@@ -869,15 +902,25 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
             const float pdFlight=ff.medium && seg.q>0.f?flightPdf(ms,s.media.current,s.o,s.d,hit,h.t,beta0,s.w,ff.t,ff.fog):0.f;
             Scatter vertex;
             V p;
+            // the reconnection vertex (laneHere: every lane's arrival direction there, cm->mem->lw): a collision in the
+            // water or an opaque surface; an escape or a transmissive surface keeps the hero alone (the old collapse).
+            // It is resolved at ONE place below the branches (the validation rays inside are trace call sites); emission
+            // of the vertex itself waits for it (reconEmit).
+            bool laneHere=false, reconHere=false;
+            int preOpaque=-1;
+            V reconNs=gray(0.f), reconEmit=gray(0.f);
+            auto collapse=[&]() { s.flags&=~PATH_RECON; s.beta=bandOnly(s.beta,0)*cm->mem->rs.heroIn; terminateSecondary(s.w); };
             if(s.depth==0) s.travel+=ff.medium?ff.t:fmaxf(h.t,0.f);
             if(ff.medium) {
                 p=s.o+s.d*ff.t;
+                if(reconOn && (s.flags&PATH_RECON)) reconHere=true;
                 vertex.medium=true; vertex.wo=-s.d;
                 vertex.g=ff.fog?OFF.fogAnisotropy:ms.g;
                 vertex.cell=guideFind(p);
                 s.flags&=~PATH_SPECULAR;
             } else {
                 if(!hit) {
+                    if(reconOn && (s.flags&PATH_RECON)) collapse();
                     // escape: sky and sun, each weighted against its light-sampling strategy. From inside a medium
                     // (water beyond the traced geometry) neither light can be sampled (NEE skips them there), so
                     // these paths keep weight 1.
@@ -899,11 +942,17 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                     // not linear, so S(a)+S(b) != S(a+b)); light sampling does the same per light.
                     SP Ls=unboundedSpectrum(OFF.rgbTable,(params.flags&SUN_ONLY)&&!first?gray(0.f):sky,s.w)*wSky;
                     if(!s.media.current) Ls=Ls+unboundedSpectrum(OFF.rgbTable,keyRadiance(key,s.d),s.w)*wSun;
-                    rgb=rgb+spectrumToRgb(s.beta*Ls,s.w);
+                    addSpectrum(s.beta*Ls,s.w);
                     break;
                 }
                 Surface sf=unpack(h,s.o,s.d);
                 const bool front=dot3(s.d,sf.ng)<0.f;
+                if(reconOn && (s.flags&PATH_RECON)) {
+                    // the opaque choice first: it decides whether this is the reconnection vertex
+                    preOpaque=(!transmissive(sf.material) || (sf.coverage>0.f && random01(seed)<sf.coverage))?1:0;
+                    if(preOpaque) { reconHere=true; reconNs=sf.ns*(dot3(s.d,sf.ng)<=0.f?1.f:-1.f); }
+                    else collapse();
+                }
                 if(kind(sf.material)==5 && front) {
                     float wE=1.f;
                     if(s.depth>0 && !(s.flags&PATH_BENT) && lights.emitters) {
@@ -929,10 +978,11 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                         if(((s.flags&PATH_SURF) && !(OFF.ptcOff&4)) || ((s.flags&PATH_MSTRAIGHT) && !(OFF.ptcOff&2)) || (s.flags&PATH_MVOL)) wE=0.f;
                         else if((s.flags&PATH_MCAM) && !(OFF.ptcOff&1)) wE=cm->emitterWeight(emitterIndexOf(sf.instance,sf.quad),fabsf(dot3(s.d,sf.ng)),s.vcDVC);
                     }
-                    rgb=rgb+spectrumToRgb(s.beta*unboundedSpectrum(OFF.rgbTable,sf.emission*wE,s.w),s.w);
+                    if(reconHere) reconEmit=sf.emission*wE;   // with the lanes' weights after the reconnection below
+                    else addSpectrum(s.beta*unboundedSpectrum(OFF.rgbTable,sf.emission*wE,s.w),s.w);
                 }
                 if(s.flags&PATH_LAST) break;
-                const bool opaque=!transmissive(sf.material) || (sf.coverage>0.f && random01(seed)<sf.coverage);
+                const bool opaque=preOpaque>=0?preOpaque==1:(!transmissive(sf.material) || (sf.coverage>0.f && random01(seed)<sf.coverage));
                 if(!opaque) {
                     if(thinFilm(sf.material)) {
                         if(random01(seed)<filmInterface(s.d,sf.ng).fresnel) { s.d=s.d-sf.ng*(2.f*dot3(s.d,sf.ng)); s.flags|=PATH_BENT; s.flags&=~(PATH_MNEE|PATH_REFRACT1); }
@@ -985,7 +1035,17 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                                     // glints seen from under water) and deeper vertices keep splitting. (The collapse is the
                                     // pdf form, terminateSecondary, as for light paths, so a merge or connection of two
                                     // collapsed ends compensates once - bidir::combined.)
-                                    terminateSecondary(s.w);
+                                    // With the reconnection (recon.cuh) the camera's first hit, water seen from air, keeps
+                                    // all four wavelengths up to its next scattering vertex, where the other wavelengths are
+                                    // reconnected to the hero's vertex (or the path collapses there after all). The segment
+                                    // in between runs with a grey throughput: its free flight samples the uniform four-lane
+                                    // mixture, the same for every hero choice.
+                                    if(reconOn && events==0 && !s.media.current && kind(sf.material)==3 && !(s.flags&PATH_BENT)) {
+                                        ReconStart& rs=cm->mem->rs; rs.s0=sf.point; rs.face=sideFace(s.d,sf.ng); rs.material=sf.material; rs.b=b;
+                                        rs.heroIn=s.beta.v[0]*outEta*outEta;
+                                        s.beta=sp(1.f/(outEta*outEta));     // x eta^2 below: grey 1
+                                        s.flags|=PATH_RECON;
+                                    } else terminateSecondary(s.w);
                                 } else if(OFF.waveSplit && top+NW-1<=OFFLINE_STACK) {
                                     const int go=min(NW-1,int(random01(seed)*NW));   // the branch that goes on after its next vertex
                                     // wavelength splitting: the other wavelengths continue as branches of their own
@@ -1028,6 +1088,18 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                 }
                 if(vertex.bsdf.alpha>.0025f) s.flags&=~PATH_SPECULAR;
             }
+            if(reconHere) {
+                s.flags&=~PATH_RECON;
+                reconStat(0);
+                ReconMem& m=*cm->mem;
+                SP lb;
+                if(!(OFF.reconnect&64) &&               // diagnostics: 64 never reconnect, 128 resolve and drop the lanes
+                   reconResolve(tracer,*cm,m,o,p,vertex.medium,vertex.medium?gray(0.f):vertex.bsdf.ng,s.media.current,s.w,lb) && !(OFF.reconnect&128)) {
+                    s.beta=lb; reconLanes=true; laneHere=true; m.lw.nsRaw=reconNs; reconStat(1);
+                    if(!vertex.medium) { m.lw.d=albedoSpectrum(OFF.rgbTable,vertex.bsdf.diffuse,s.w); m.lw.f=albedoSpectrum(OFF.rgbTable,vertex.bsdf.f0,s.w); }
+                } else collapse();
+                if(maximum(reconEmit)>0.f) addSpectrum(s.beta*unboundedSpectrum(OFF.rgbTable,reconEmit,s.w),s.w);
+            }
             if(OFF.guideTrain && OFF.ptTrainLight) guideRecord(p,vertex.wo,guideWeight(s.beta),s.depth>0 || (s.flags&PATH_BENT)?GUIDE_IMPORTON:GUIDE_IMPORTANCE);   // importons (see bdpt.cuh)
             // merging vertices of path-traced tiles: their importance (cell totals only, no directions) steers the sun
             // disc's photons to where these tiles merge them, as the bidirectional tiles' camera vertices do
@@ -1049,10 +1121,13 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                 // photons that scattered once after their caustic chain - no medium-photon connections and their
                 // visibility rays for it (they cost a branch ~40% of a whole path)
                 const bool alone=OFF.laneCheap && s.fresh==1;
-                if(!vertex.medium && !(OFF.ptcOff&4)) photons=photons+cm->merge(p,vertex,s.beta,s.w,s.depth,foot,alone);
-                if(!(OFF.ptcOff&2) && !alone) photons=photons+cm->connect(tracer,p,vertex,s.beta,s.w,s.media,seed,foot);
-                if(volOwned) photons=photons+cm->mergeVolume(p,vertex,s.beta,s.w,s.media);
-                rgb=rgb+photons;
+                // (reconnected samples: per-lane BSDF at the reconnection vertex, results into the lane accumulators)
+                const LaneWo* lwp=laneHere?&cm->mem->lw:nullptr;
+                SP* lanes=reconLanes?&cm->mem->acc:nullptr;
+                if(!vertex.medium && !(OFF.ptcOff&4)) photons=photons+cm->merge(p,vertex,s.beta,s.w,s.depth,foot,alone,lwp,lanes);
+                if(!(OFF.ptcOff&2) && !alone) photons=photons+cm->connect(tracer,p,vertex,s.beta,s.w,s.media,seed,foot,lwp,lanes);
+                if(volOwned) photons=photons+cm->mergeVolume(p,vertex,s.beta,s.w,s.media,lwp,lanes);
+                if(reconLanes) reconLum+=luminance(photons); else rgb=rgb+photons;
                 cm->note(photons);
             }
             // (with the caustic estimators the sun through the water belongs to them: no manifold sampling then)
@@ -1073,7 +1148,7 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                         // refracted connection (these paths are then not counted by BSDF sampling, see PATH_MNEE).
                         if(manifold && !dropMnee) {
                             const SP c=mneeSun(tracer,p,vertex,ng,s.w,key,seed,s.media.current,plane);
-                            if(!spZero(c)) rgb=rgb+spectrumToRgb(s.beta*c*(1.f/(nl*lights.pSun)),s.w);
+                            if(!spZero(c)) addSpectrum(s.beta*c*(1.f/(nl*lights.pSun)),s.w);
                         }
                         continue;
                     }
@@ -1124,13 +1199,13 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                 } else continue;
                 if(!(pdfLight>0.f) || maximum(Le)<=0.f) continue;
                 if(!vertex.medium && limit>=RAY_INFINITE) origin=offsetPoint(p,ng,wi);
-                const SpecEval e=evalScatterSpectral(vertex,wi,s.w);
+                const SpecEval e=laneHere?evalLanes(vertex,cm->mem->lw,wi,s.w):evalScatterSpectral(vertex,wi,s.w);
                 if(spMax(e.value)<=0.f) continue;
                 const float w=lightOnly?1.f:misWeight3(nl*pdfLight,splitHere*guideMix(e.pdf,vertex,wi,true),eqRel);
                 const SP Tr=shadowSpectral(tracer,origin,limit<RAY_INFINITE?shadowDir:wi,limit,s.media,s.w,seed);
                 if(spZero(Tr)) continue;
                 const SP L=unboundedSpectrum(OFF.rgbTable,Le,s.w);
-                rgb=rgb+spectrumToRgb(s.beta*e.value*L*Tr*(w/(nl*pdfLight)),s.w);
+                addSpectrum(s.beta*e.value*L*Tr*(w/(nl*pdfLight)),s.w);
             }
             // ---- continuation: splitting x roulette, realised by stochastic rounding (unbiased)
             ++s.depth;
@@ -1159,11 +1234,11 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                     const float ph=henyeyGreenstein(dot3(base.d,wi),vertex.g);
                     pdf=guideMix(ph,vertex,wi,true);
                     if(!(pdf>0.f)) continue;
-                    fspec=sp(ph/pdf);
+                    fspec=laneHere?evalLanes(vertex,cm->mem->lw,wi,base.w).value*(1.f/pdf):sp(ph/pdf);
                 } else {
                     if(guided) { SeedRng gr{seed}; guideSample(vertex,true,gr,wi); }
                     else if(!sampleBsdf(vertex.bsdf,vertex.wo,seed,wi)) continue;
-                    const SpecEval e=evalScatterSpectral(vertex,wi,base.w);
+                    const SpecEval e=laneHere?evalLanes(vertex,cm->mem->lw,wi,base.w):evalScatterSpectral(vertex,wi,base.w);
                     pdf=guideMix(e.pdf,vertex,wi,true);
                     if(!(pdf>0.f) || spMax(e.value)<=0.f) continue;
                     fspec=e.value*(1.f/pdf);
@@ -1201,5 +1276,6 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
         }
     }
     if(train) { distribute(); recordTrail(0); }
+    if(reconLanes) cm->recOn=1;
     return rgb;
 }

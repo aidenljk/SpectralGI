@@ -1,0 +1,7 @@
+# batch 23: references for the darkness-guard tiles (forced PT / BPT / VCM, 240 s)
+cherry-ref-f3|f3-s7.job|..\promo2\capture3\cherry.sgscene|240|640|360|
+cherry-ref-f4|f4-s7.job|..\promo2\capture3\cherry.sgscene|240|640|360|
+cherry-ref-f2|f2-s7.job|..\promo2\capture3\cherry.sgscene|240|640|360|
+aqua-ref-f3|f3-s7.job|..\promo2\capture10\aqua.sgscene|240|640|360|
+aqua-ref-f4|f4-s7.job|..\promo2\capture10\aqua.sgscene|240|640|360|
+aqua-ref-f2|f2-s7.job|..\promo2\capture10\aqua.sgscene|240|640|360|
