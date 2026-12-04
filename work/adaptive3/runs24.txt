@@ -1,0 +1,18 @@
+# batch 24: recon12 (whole-job gate, no PT-darker guard with caustic merging, RGB photon statistics)
+warm-r12|all-s1.job|..\promo2\capture10\aqua.sgscene|5|160|90|
+aqua-r12-s1|all-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_ADAPT_DEBUG=1
+aqua-r12-s2|all-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_ADAPT_DEBUG=1
+aqua-r12-s3|all-s3.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_ADAPT_DEBUG=1
+aqua-r12-s4|all-s4.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_ADAPT_DEBUG=1
+cherry-r12-s1|all-s1.job|..\promo2\capture3\cherry.sgscene|60|640|360|SPECTRALGI_ADAPT_DEBUG=1
+cherry-r12-s2|all-s2.job|..\promo2\capture3\cherry.sgscene|60|640|360|SPECTRALGI_ADAPT_DEBUG=1
+cherry-r12-s3|all-s3.job|..\promo2\capture3\cherry.sgscene|60|640|360|SPECTRALGI_ADAPT_DEBUG=1
+cherry-r12-s4|all-s4.job|..\promo2\capture3\cherry.sgscene|60|640|360|SPECTRALGI_ADAPT_DEBUG=1
+lake-r12-s1|all-s1.job|..\promo2\capture4\lake2.sgscene|60|640|360|SPECTRALGI_ADAPT_DEBUG=1
+lake-r12-s2|all-s2.job|..\promo2\capture4\lake2.sgscene|60|640|360|SPECTRALGI_ADAPT_DEBUG=1
+coast-r12-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_ADAPT_DEBUG=1
+coast-r12-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_ADAPT_DEBUG=1
+cellar-r12-s1|cellar-s1.job|..\promo2\capture7\cellar.sgscene|60|640|360|SPECTRALGI_ADAPT_DEBUG=1
+cellar-r12-s2|cellar-s2.job|..\promo2\capture7\cellar.sgscene|60|640|360|SPECTRALGI_ADAPT_DEBUG=1
+aqua-r12L2-s1|all-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_ADAPT_DEBUG=1;SPECTRALGI_LIGHT_SCALE=2
+aqua-r12L2-s2|all-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_ADAPT_DEBUG=1;SPECTRALGI_LIGHT_SCALE=2

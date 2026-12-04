@@ -279,11 +279,8 @@ public final class ShaderPost {
         }
         if (active.offlineTail.isEmpty()) return null;
         int[] saved = active.saveState();
-        // client-memory uploads / readbacks: no pixel buffer may stay bound (the Presenter keeps a persistent unpack buffer;
-        // a bound one turns our pointers into buffer offsets), tightly packed rows
-        int unpack = glGetInteger(GL_PIXEL_UNPACK_BUFFER_BINDING), unpackAlign = glGetInteger(GL_UNPACK_ALIGNMENT), packAlign = glGetInteger(GL_PACK_ALIGNMENT);
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0); glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1); glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        int[] store = clientPixelStore();   // client-memory upload and readback below (see PIXEL_STORE)
+        SpectralClient.LOG.info("Shader pack {}: offline post-process {}x{} (GL pixel store found: {})", packName, w, h, java.util.Arrays.toString(store));
         int source = glGenTextures(), target = glGenTextures(), targetFbo = glGenFramebuffers();
         try {
             FloatBuffer data = MemoryUtil.memAllocFloat(w * h * 3);
@@ -311,9 +308,8 @@ public final class ShaderPost {
             return out;
         } finally {
             glDeleteFramebuffers(targetFbo); glDeleteTextures(source); glDeleteTextures(target);
-            glPixelStorei(GL_UNPACK_ALIGNMENT, unpackAlign); glPixelStorei(GL_PACK_ALIGNMENT, packAlign);
-            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpack);
             active.restoreState(saved);
+            restorePixelStore(store);   // after restoreState (it rebinds the pack buffer it saved: the same one)
         }
     }
 
@@ -528,19 +524,21 @@ public final class ShaderPost {
 
     /** Depth at the screen centre, read back one frame late (no stall), smoothed: DOF focus. */
     private void readCenterDepth(int mainFbo, int w, int h) {
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, depthPbo);
-        if (depthPending) {
-            ByteBuffer b = glMapBuffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY);
-            if (b != null) {
-                float d = b.getFloat(0);
-                glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
-                if (d > 0 && d <= 1) centerDepth += (d - centerDepth) * .1f;
+        int[] store = clientPixelStore();   // no skips: the pixel goes to offset 0 of our buffer
+        try {
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, depthPbo);
+            if (depthPending) {
+                ByteBuffer b = glMapBuffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY);
+                if (b != null) {
+                    float d = b.getFloat(0);
+                    glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                    if (d > 0 && d <= 1) centerDepth += (d - centerDepth) * .1f;
+                }
             }
-        }
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, mainFbo);
-        glReadPixels(w / 2, h / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, 0L);
-        glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-        depthPending = true;
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, mainFbo);
+            glReadPixels(w / 2, h / 2, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, 0L);
+            depthPending = true;
+        } finally { restorePixelStore(store); }
     }
 
     // ---- buffers
@@ -548,6 +546,13 @@ public final class ShaderPost {
         if (w == width && h == height && finalTexture != 0) return;
         destroyBuffers();
         width = w; height = h;
+        int[] store = clientPixelStore();   // null data must not read from a bound unpack buffer
+        try { allocate(w, h); } finally { restorePixelStore(store); }
+        // new buffers start cleared, persistent ones included
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        for (int b = 0; b < 16; ++b) for (int k = 0; k < 2; ++k) if (used[b]) { target(textures[b][k]); clearTo(b); }
+    }
+    private void allocate(int w, int h) {
         for (int b = 0; b < 16; ++b) for (int k = 0; k < 2; ++k) {
             if (!used[b]) continue;
             int t = glGenTextures();
@@ -564,9 +569,6 @@ public final class ShaderPost {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, (ByteBuffer) null);
         filter(GL_NEAREST);
         java.util.Arrays.fill(current, 0);
-        // new buffers start cleared, persistent ones included
-        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        for (int b = 0; b < 16; ++b) for (int k = 0; k < 2; ++k) if (used[b]) { target(textures[b][k]); clearTo(b); }
     }
 
     private void clearBuffers(boolean all, int frame) {
@@ -638,6 +640,32 @@ public final class ShaderPost {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
 
+    // Client-memory pixel transfers need: no pixel buffer bound (the Presenter keeps a persistent unpack buffer; a bound one
+    // turns our pointers into buffer offsets), tightly packed rows and no skips. Vanilla's texture uploads leave
+    // UNPACK_ROW_LENGTH / SKIP_PIXELS / SKIP_ROWS set: with a stale row length the driver reads far past our buffer (an
+    // access violation in nvoglv64.dll killed the game in the title-screen queue's first offline post-process).
+    private static final int[] PIXEL_STORE = {GL_PIXEL_UNPACK_BUFFER_BINDING, GL_PIXEL_PACK_BUFFER_BINDING,
+            GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SKIP_ROWS, GL_UNPACK_IMAGE_HEIGHT,
+            GL_UNPACK_SKIP_IMAGES, GL_UNPACK_SWAP_BYTES, GL_PACK_ALIGNMENT, GL_PACK_ROW_LENGTH, GL_PACK_SKIP_PIXELS,
+            GL_PACK_SKIP_ROWS, GL_PACK_SWAP_BYTES};
+    /** Sets the client-memory transfer state; returns the previous one for {@link #restorePixelStore}. */
+    static int[] clientPixelStore() {
+        int[] s = new int[PIXEL_STORE.length];
+        for (int i = 0; i < s.length; ++i) s[i] = glGetInteger(PIXEL_STORE[i]);
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0); glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+        for (int i = 2; i < s.length; ++i) glPixelStorei(PIXEL_STORE[i], PIXEL_STORE[i] == GL_UNPACK_ALIGNMENT || PIXEL_STORE[i] == GL_PACK_ALIGNMENT ? 1 : 0);
+        return s;
+    }
+    static void restorePixelStore(int[] s) {
+        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, s[0]); glBindBuffer(GL_PIXEL_PACK_BUFFER, s[1]);
+        for (int i = 2; i < s.length; ++i) glPixelStorei(PIXEL_STORE[i], s[i]);
+    }
+    private static void upload(int w, int h, ByteBuffer rgba) {
+        int[] store = clientPixelStore();
+        try { glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba); }
+        finally { restorePixelStore(store); }
+    }
+
     private static int makeNoise(byte[] png, int size) {
         if (png != null) { int t = image(png); if (t != 0) return t; }
         size = Math.max(16, Math.min(1024, size));
@@ -647,7 +675,7 @@ public final class ShaderPost {
         data.flip();
         int t = glGenTextures();
         glBindTexture(GL_TEXTURE_2D, t);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, size, size, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+        upload(size, size, data);
         MemoryUtil.memFree(data);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
@@ -667,7 +695,7 @@ public final class ShaderPost {
             data.flip();
             int t = glGenTextures();
             glBindTexture(GL_TEXTURE_2D, t);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
+            upload(w, h, data);
             MemoryUtil.memFree(data);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);

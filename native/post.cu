@@ -12,8 +12,9 @@ __device__ V finitePost(V v) {
 struct EyeArgs {
     int on;                              // eye model (camera[C_AMBIENT] < 0)
     float ev;                            // exposure compensation as a factor
-    const V* glare;                      // summed glare pyramid at half display size (display-relative), or null
+    const float4* glare;                 // summed glare pyramid at half display size (display-relative), or null
     int gw, gh;
+    const unsigned* glareAny;            // != 0: some pixel of this frame is above display white (else no glare at all)
     float fwd[3], right[3], up[3], tanY, aspect;   // camera (key-light veil)
     float sunY;                          // sun elevation (sine): vanilla sky modulation by day only
 };
@@ -50,11 +51,13 @@ __device__ V sourceColor(const DisplayArgs& a,int x,int y,float& alpha) {
     alpha=a.albedo[at].w;
     return finitePost(color3(a.denoised[at]));
 }
-__device__ V bilinear3(const V* img,int w,int h,float fx,float fy) {
+// Glare levels are float4 (16-byte loads; w unused).
+__device__ V texel4(const float4* img,int at) { const float4 v=img[at]; return vec(v.x,v.y,v.z); }
+__device__ V bilinear4(const float4* img,int w,int h,float fx,float fy) {
     fx=clampf(fx,0.f,w-1.f); fy=clampf(fy,0.f,h-1.f);
     const int x0=int(fx), y0=int(fy), x1=min(x0+1,w-1), y1=min(y0+1,h-1);
     const float ax=fx-x0, ay=fy-y0;
-    return mix3(mix3(img[y0*w+x0],img[y0*w+x1],ax),mix3(img[y1*w+x0],img[y1*w+x1],ax),ay);
+    return mix3(mix3(texel4(img,y0*w+x0),texel4(img,y0*w+x1),ax),mix3(texel4(img,y1*w+x0),texel4(img,y1*w+x1),ax),ay);
 }
 // Premultiplied RGBA8: rgb = a T + (1-a) S, alpha = a + (1-a) av; the composite then gives a T + (1-a)(S + dst (1-av)).
 __device__ unsigned packPremultiplied(V T,float a,V S,float av) {
@@ -65,29 +68,54 @@ __device__ unsigned packPremultiplied(V T,float a,V S,float av) {
 }
 __device__ V encode3(V d) { return vec(filmEncode(d.x),filmEncode(d.y),filmEncode(d.z)); }
 
+// Sum of v over the (16 x 16) block, valid in thread 0; every thread of the block must call it.
+__device__ float blockSum(float v,float* shared) {
+    for(int o=16;o>0;o>>=1) v+=__shfl_xor_sync(0xffffffffu,v,o);
+    const int t=threadIdx.y*blockDim.x+threadIdx.x;
+    if(!(t&31)) shared[t>>5]=v;
+    __syncthreads();
+    float s=0.f;
+    if(!t) for(int i=0;i<int(blockDim.x*blockDim.y)/32;++i) s+=shared[i];
+    return s;
+}
 extern "C" __global__ void display(DisplayArgs a) {
     const int x=blockIdx.x*blockDim.x+threadIdx.x, y=blockIdx.y*blockDim.y+threadIdx.y;
-    if(x>=a.outW || y>=a.outH) return;
-    const int at=y*a.outW+x;
-    float alpha;
-    const V c=sourceColor(a,x,y,alpha);
+    const bool inside=x<a.outW && y<a.outH;
+    float alpha=0.f;
+    const V c=inside?sourceColor(a,x,y,alpha):gray(0.f);
     // Exposure follows the reconstructed image (sparse 1/16 subset, centre weighted); the photopic and scotopic sums
-    // give the eye model the S/P ratio of the light.
-    if(a.histogram && !(x&3) && !(y&3)) {
+    // give the eye model the S/P ratio of the light. The sums go through a block reduction (one atomic per block: as
+    // per-pixel atomics on two addresses they cost ~.25 ms at 2560x1600) and only with the eye model (their only user).
+    const bool metered=inside && a.histogram && !(x&3) && !(y&3);
+    if(metered) {   // lanes of a warp that fall into the same bin add their weights with one atomic
         const float Y=luminance(c);
         const float cx=(x+.5f)/a.outW-.5f, cy=(y+.5f)/a.outH-.5f;
-        atomicAdd(a.histogram+exposureBin(log2f(fmaxf(Y,1e-12f))),cx*cx+cy*cy<.09f?2u:1u);
-        if(Y>0.f) {
-            atomicAdd(reinterpret_cast<float*>(a.histogram+EXPOSURE_BINS+2),Y);
-            atomicAdd(reinterpret_cast<float*>(a.histogram+EXPOSURE_BINS+3),eyeScotopic(c));
+        const int bin=exposureBin(log2f(fmaxf(Y,1e-12f)));
+        const unsigned active=__activemask(), group=__match_any_sync(active,bin);
+        const unsigned centre=__ballot_sync(active,cx*cx+cy*cy<.09f)&group;   // weight 2 in the centre, else 1
+        if(int((threadIdx.y*blockDim.x+threadIdx.x)&31u)==__ffs(group)-1) atomicAdd(a.histogram+bin,unsigned(__popc(group)+__popc(centre)));
+    }
+    // (with the glare pyramid its source pass, which reads the same pixels, adds these sums)
+    if(a.histogram && a.eye.on && !a.eye.glare) {   // uniform over the grid: every thread reaches the block reduction
+        __shared__ float partial[32];
+        const float Y=metered?luminance(c):0.f, P=Y>0.f?Y:0.f, S=Y>0.f?eyeScotopic(c):0.f;
+        const float sumP=blockSum(P,partial);
+        __syncthreads();
+        const float sumS=blockSum(S,partial);
+        if(!(threadIdx.x|threadIdx.y) && sumP>0.f) {
+            atomicAdd(reinterpret_cast<float*>(a.histogram+EXPOSURE_BINS+2),sumP);
+            atomicAdd(reinterpret_cast<float*>(a.histogram+EXPOSURE_BINS+3),sumS);
         }
     }
+    if(!inside) return;
+    const int at=y*a.outW+x;
     unsigned out;
     if(eyeActive(a)) {
         const float* s=a.exposureState;
         V d=eyeDisplayLinear(c,s)*a.eye.ev;
         V g=gray(0.f);
-        if(a.eye.glare) g=bilinear3(a.eye.glare,a.eye.gw,a.eye.gh,(x+.5f)*.5f-.5f,(y+.5f)*.5f-.5f);
+        if(a.eye.glare && (!a.eye.glareAny || *a.eye.glareAny))
+            g=bilinear4(a.eye.glare,a.eye.gw,a.eye.gh,(x+.5f)*.5f-.5f,(y+.5f)*.5f-.5f);
         // Veil of the sun / moon (not in the image: the real-time sky is vanilla's and the traced disc is clamped):
         // L_veil = E psf(theta) x the visible share of the disc.
         const V E=vec(s[12],s[13],s[14]);
@@ -142,42 +170,81 @@ extern "C" __global__ void display(DisplayArgs a) {
 // ---------------------------------------------------------------- Glare pyramid (eye model)
 // Level 0 (half display size): the part of each pixel above display white (display-relative, after the eye mapping),
 // i.e. the light the display cannot show and whose scattering in the eye it therefore cannot cause either (2x2 box).
-extern "C" __global__ void glareSource(DisplayArgs a,V* dst,int dw,int dh) {
+// any: set when some pixel is above white (warp-aggregated); the later passes do nothing without it.
+// It also adds the eye's photopic / scotopic metering sums of the display pass's 1/16 subset (display pixels with x, y
+// multiples of 4 = the first texel of the threads with even x, y): one atomic per block.
+extern "C" __global__ void glareSource(DisplayArgs a,float4* dst,int dw,int dh,unsigned* any) {
     const int x=blockIdx.x*blockDim.x+threadIdx.x, y=blockIdx.y*blockDim.y+threadIdx.y;
-    if(x>=dw || y>=dh) return;
+    const bool inside=x<dw && y<dh;
     const float* s=a.exposureState;
     V sum=gray(0.f);
-    for(int k=0;k<4;++k) {
-        const int sx=min(a.outW-1,2*x+(k&1)), sy=min(a.outH-1,2*y+(k>>1));
-        float alpha;
-        const V d=eyeDisplayLinear(sourceColor(a,sx,sy,alpha),s)*a.eye.ev;
-        const float l=luminance(d);
-        if(l>1.f) sum=sum+d*(1.f-1.f/l);
+    float P=0.f, S=0.f;
+    if(inside) {
+        for(int k=0;k<4;++k) {
+            const int sx=min(a.outW-1,2*x+(k&1)), sy=min(a.outH-1,2*y+(k>>1));
+            float alpha;
+            const V c=sourceColor(a,sx,sy,alpha);
+            if(!k && !(x&1) && !(y&1)) { const float Y=luminance(c); if(Y>0.f) { P=Y; S=eyeScotopic(c); } }
+            const V d=eyeDisplayLinear(c,s)*a.eye.ev;
+            const float l=luminance(d);
+            if(l>1.f) sum=sum+d*(1.f-1.f/l);
+        }
+        dst[y*dw+x]=make_float4(sum.x*.25f,sum.y*.25f,sum.z*.25f,0.f);
     }
-    dst[y*dw+x]=sum*.25f;
+    const unsigned above=__ballot_sync(0xffffffffu,maximum(sum)>0.f);
+    if(any && above && (threadIdx.x+threadIdx.y*blockDim.x)%32==unsigned(__ffs(above)-1)) atomicOr(any,1u);
+    if(a.histogram) {
+        __shared__ float partial[32];
+        const float sumP=blockSum(P,partial);
+        __syncthreads();
+        const float sumS=blockSum(S,partial);
+        if(!(threadIdx.x|threadIdx.y) && sumP>0.f) {
+            atomicAdd(reinterpret_cast<float*>(a.histogram+EXPOSURE_BINS+2),sumP);
+            atomicAdd(reinterpret_cast<float*>(a.histogram+EXPOSURE_BINS+3),sumS);
+        }
+    }
 }
-// Next level: average of 4 bilinear taps (4x4 tent) of the finer level.
-extern "C" __global__ void glareDown(const V* src,int sw,int sh,V* dst,int dw,int dh) {
+// Next level: average of 4 bilinear taps of the finer level at (2x+.5 +- 1, 2y+.5 +- 1), i.e. the 4x4 box over finer
+// texels 2x-1 .. 2x+2 (indices clamped like the taps' coordinates: identical results, 16 aligned loads).
+extern "C" __global__ void glareDown(const float4* src,int sw,int sh,float4* dst,int dw,int dh,const unsigned* any) {
     const int x=blockIdx.x*blockDim.x+threadIdx.x, y=blockIdx.y*blockDim.y+threadIdx.y;
-    if(x>=dw || y>=dh) return;
-    const float cx=2.f*x+.5f, cy=2.f*y+.5f;
-    V sum=bilinear3(src,sw,sh,cx-1.f,cy-1.f)+bilinear3(src,sw,sh,cx+1.f,cy-1.f)+
-          bilinear3(src,sw,sh,cx-1.f,cy+1.f)+bilinear3(src,sw,sh,cx+1.f,cy+1.f);
-    dst[y*dw+x]=sum*.25f;
+    if(x>=dw || y>=dh || (any && !*any)) return;
+    float4 sum=make_float4(0.f,0.f,0.f,0.f);
+    for(int j=-1;j<=2;++j) {
+        const int row=min(sh-1,max(0,2*y+j))*sw;
+        for(int i=-1;i<=2;++i) {
+            const float4 v=src[row+min(sw-1,max(0,2*x+i))];
+            sum.x+=v.x; sum.y+=v.y; sum.z+=v.z;
+        }
+    }
+    dst[y*dw+x]=make_float4(sum.x*(1.f/16.f),sum.y*(1.f/16.f),sum.z*(1.f/16.f),0.f);
 }
 // Summation from coarse to fine: dst = eta level + 3x3-tent upsample of the coarser sum (null at the coarsest level).
-extern "C" __global__ void glareUp(const V* level,const V* coarse,int cw,int ch,float eta,V* dst,int dw,int dh) {
+// The tent (weights 1 2 1 per axis on bilinear taps at fx + {-.5, 0, .5}, fx = (x+.5)/2 - .5) touches 3 coarse texels
+// per axis: weights (5, 10, 1)/16 on c-1, c, c+1 for even x = 2c, (1, 10, 5)/16 for odd x (clamped indices: identical
+// to the clamped taps), 9 loads instead of 36.
+extern "C" __global__ void glareUp(const float4* level,const float4* coarse,int cw,int ch,float eta,float4* dst,int dw,int dh,
+                                   const unsigned* any) {
     const int x=blockIdx.x*blockDim.x+threadIdx.x, y=blockIdx.y*blockDim.y+threadIdx.y;
-    if(x>=dw || y>=dh) return;
-    V v=level[y*dw+x]*eta;
+    if(x>=dw || y>=dh || (any && !*any)) return;
+    const float4 l=level[y*dw+x];
+    float vx=l.x*eta, vy=l.y*eta, vz=l.z*eta;
     if(coarse) {
-        const float fx=(x+.5f)*.5f-.5f, fy=(y+.5f)*.5f-.5f;
-        V u=gray(0.f);
-        for(int j=-1;j<=1;++j) for(int i=-1;i<=1;++i)
-            u=u+bilinear3(coarse,cw,ch,fx+i*.5f,fy+j*.5f)*((i?1.f:2.f)*(j?1.f:2.f));
-        v=v+u*(1.f/16.f);
+        const int cx=x>>1, cy=y>>1;
+        const float wx[3]={x&1?1.f:5.f,10.f,x&1?5.f:1.f}, wy[3]={y&1?1.f:5.f,10.f,y&1?5.f:1.f};
+        float ux=0.f, uy=0.f, uz=0.f;
+        for(int j=0;j<3;++j) {
+            const int row=min(ch-1,max(0,cy+j-1))*cw;
+            float rx=0.f, ry=0.f, rz=0.f;
+            for(int i=0;i<3;++i) {
+                const float4 v=coarse[row+min(cw-1,max(0,cx+i-1))];
+                rx+=wx[i]*v.x; ry+=wx[i]*v.y; rz+=wx[i]*v.z;
+            }
+            ux+=wy[j]*rx; uy+=wy[j]*ry; uz+=wy[j]*rz;
+        }
+        vx+=ux*(1.f/256.f); vy+=uy*(1.f/256.f); vz+=uz*(1.f/256.f);
     }
-    dst[y*dw+x]=v;
+    dst[y*dw+x]=make_float4(vx,vy,vz,0.f);
 }
 
 // Runs once per frame (one warp): robust mean of the 45..97th percentile in log2 space. Without the eye model: partial

@@ -501,7 +501,8 @@ private:
     void runDisplay(const Params& p,int outW,int outH,bool dlssPath);
     // Eye model (camera[C_AMBIENT] < 0): glare pyramid levels and their coarse-to-fine sums (half display size down),
     // and the clock of the adaptation step.
-    Buffer glareLevel[EYE_GLARE_LEVELS], glareSum[EYE_GLARE_LEVELS];
+    Buffer glareLevel[EYE_GLARE_LEVELS], glareSum[EYE_GLARE_LEVELS];   // float4 texels (aligned loads; w unused)
+    Buffer glareFlag;                                                  // != 0: some pixel above display white this frame
     std::chrono::steady_clock::time_point eyeClock{};
     CUfunction nrcTrain{}, nrcAdam{}, nrcInfer{};
     Buffer nrcParams, nrcGrads, nrcMoment, nrcVariance, nrcRecords, nrcCount, nrcQueries, nrcQueryCount, nrcValid;
@@ -2948,7 +2949,7 @@ offline::CpuScene Renderer::exportCpuScene() {
 // The display-size pass as a plain CUDA kernel (16x16 blocks); falls back to the OptiX raygen.
 // Same layout as post.cu's EyeArgs / DisplayArgs.
 struct EyeArgs {
-    int on; float ev; unsigned long long glare; int gw,gh;
+    int on; float ev; unsigned long long glare; int gw,gh; unsigned long long glareAny;
     float fwd[3],right[3],up[3],tanY,aspect; float sunY;
 };
 struct DisplayArgs {
@@ -2974,21 +2975,28 @@ void Renderer::runDisplay(const Params& p,int outW,int outH,bool dlssPath) {
         int dw[EYE_GLARE_LEVELS], dh[EYE_GLARE_LEVELS];
         for (int k=0;k<EYE_GLARE_LEVELS;++k) {
             dw[k]=std::max(1,((k ? dw[k-1] : outW)+1)/2); dh[k]=std::max(1,((k ? dh[k-1] : outH)+1)/2);
-            glareLevel[k].reserve(gpu,sizeof(float)*3*size_t(dw[k])*dh[k]);
-            glareSum[k].reserve(gpu,sizeof(float)*3*size_t(dw[k])*dh[k]);
+            glareLevel[k].reserve(gpu,sizeof(float)*4*size_t(dw[k])*dh[k]);
+            glareSum[k].reserve(gpu,sizeof(float)*4*size_t(dw[k])*dh[k]);
         }
         auto grid=[](int n) { return unsigned(n+15)/16; };
+        // Frames with nothing above display white (most dim / indoor views) skip the rest of the pyramid and the display
+        // pass reads no glare (the kernels test the flag the source pass sets).
+        glareFlag.reserve(gpu,sizeof(unsigned));
+        CUdeviceptr any=glareFlag.get();
+        CU(cuMemsetD32Async(any,0u,1,gpu.stream));
         {
             CUdeviceptr dst=glareLevel[0].get(); int w0=dw[0], h0=dh[0];
-            void* args[]={&a,&dst,&w0,&h0};
+            void* args[]={&a,&dst,&w0,&h0,&any};
             CU(cuLaunchKernel(postGlareSource,grid(w0),grid(h0),1,16,16,1,0,gpu.stream,args,nullptr));
         }
+        profile.mark(gpu.stream,"glare-src");
         for (int k=1;k<EYE_GLARE_LEVELS;++k) {
             CUdeviceptr src=glareLevel[k-1].get(), dst=glareLevel[k].get();
             int sw=dw[k-1], sh=dh[k-1], w1=dw[k], h1=dh[k];
-            void* args[]={&src,&sw,&sh,&dst,&w1,&h1};
+            void* args[]={&src,&sw,&sh,&dst,&w1,&h1,&any};
             CU(cuLaunchKernel(postGlareDown,grid(w1),grid(h1),1,16,16,1,0,gpu.stream,args,nullptr));
         }
+        profile.mark(gpu.stream,"glare-down");
         float eta[EYE_GLARE_LEVELS];
         const float degPerPx=float(2.0*std::atan(double(c[12]))/outH*180.0/3.14159265358979);
         offline::eyeGlareWeightsHost(degPerPx,eta);
@@ -2996,10 +3004,11 @@ void Renderer::runDisplay(const Params& p,int outW,int outH,bool dlssPath) {
             CUdeviceptr level=glareLevel[k].get(), coarse=k+1<EYE_GLARE_LEVELS ? glareSum[k+1].get() : 0, dst=glareSum[k].get();
             int cw=k+1<EYE_GLARE_LEVELS ? dw[k+1] : 1, ch=k+1<EYE_GLARE_LEVELS ? dh[k+1] : 1, w1=dw[k], h1=dh[k];
             float e=eta[k];
-            void* args[]={&level,&coarse,&cw,&ch,&e,&dst,&w1,&h1};
+            void* args[]={&level,&coarse,&cw,&ch,&e,&dst,&w1,&h1,&any};
             CU(cuLaunchKernel(postGlareUp,grid(w1),grid(h1),1,16,16,1,0,gpu.stream,args,nullptr));
         }
-        a.eye.glare=glareSum[0].get(); a.eye.gw=dw[0]; a.eye.gh=dh[0];
+        a.eye.glare=glareSum[0].get(); a.eye.gw=dw[0]; a.eye.gh=dh[0]; a.eye.glareAny=any;
+        profile.mark(gpu.stream,"glare-pyr");
     }
     void* args[]={&a};
     CU(cuLaunchKernel(postDisplay,unsigned(outW+15)/16,unsigned(outH+15)/16,1,16,16,1,0,gpu.stream,args,nullptr));

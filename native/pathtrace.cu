@@ -1555,7 +1555,7 @@ SG void meter(uint3 id,V c,int width,int height) {
     const float Y=luminance(c);
     float cx=(id.x+.5f)/width-.5f, cy=(id.y+.5f)/height-.5f;
     atomicAdd(params.histogram+exposureBin(log2f(fmaxf(Y,1e-12f))),cx*cx+cy*cy<.09f?3u:1u);
-    if(Y>0.f) {
+    if(Y>0.f && eyeModel()) {   // only the eye model reads them (same-address atomics are not free)
         atomicAdd(reinterpret_cast<float*>(params.histogram+EXPOSURE_BINS+2),Y);
         atomicAdd(reinterpret_cast<float*>(params.histogram+EXPOSURE_BINS+3),eyeScotopic(c));
     }
