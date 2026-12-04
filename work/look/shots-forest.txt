@@ -1,0 +1,3 @@
+lakenoon|6000|tp @s 988.5 116 835.5 270 18;locate biome minecraft:forest;locate biome minecraft:dark_forest;locate biome minecraft:birch_forest|30
+canopy|6000|spreadplayers 960 835 0 2 false @s;tp @s ~ ~ ~ 270 25|30
+leafup|6000|spreadplayers 960 835 0 2 false @s;tp @s ~ ~ ~ 90 -35|25

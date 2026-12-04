@@ -28,6 +28,7 @@ struct Surface {
     V point,ng,ns,albedo,f0,emission;
     float alpha,translucency,coverage,area;
     unsigned material,instance,quad,contact;
+    bool leaf;      // foliage texel: ns is the leaf's own plane (leafNormal), the BSDF sides follow it (bsdf.cuh)
 };
 // Instance visibility: terrain has every bit; entity sections (real time: animated mobs, players, held items) only
 // VIS_SECONDARY, so the real-time camera rays (mask VIS_PRIMARY) pass through them (vanilla rasterizes entities on
@@ -212,6 +213,29 @@ SG Surface unpack(Hit h,V origin,V dir) {
             }
         }
     }
+    if(k==4 && (m&FOLIAGE) && !params.leafOff) {
+        // Leaf orientation. A fancy leaf block stands for a volume of leaves, but it is drawn as six sheets whose texels
+        // all faced the cube's sides: a vertical side got no sun at noon (neither reflected nor through its translucency
+        // lobe, both around the face normal), the inside of a block - seen through every hole - only light that came in
+        // through another sheet, so canopies were near black wherever the sun did not hit a face head-on. Every texel
+        // now stands for one leaf with its own orientation, fixed per block, face and texel (no temporal noise): the
+        // leaves of a spherical leaf angle distribution as seen through the face, i.e. weighted by their projected area
+        // along the face normal (cosine-distributed around it; uniform orientations gave too many edge-on, near-black
+        // texels: speckle). Light reflects off the side of the leaf it reaches and is transmitted to the other side
+        // (Bsdf::leaf), so shaded faces show the sun through leaves and leaves catching it.
+        const V local=position(a)+e1*v+e2*w;
+        const int bx=int(floorf(local.x-n.x*.5f)), by=int(floorf(local.y-n.y*.5f)), bz=int(floorf(local.z-n.z*.5f));
+        const unsigned face=fabsf(n.x)>.5f?(n.x>0.f?0u:1u):fabsf(n.y)>.5f?(n.y>0.f?2u:3u):(n.z>0.f?4u:5u);
+        // one leaf per 2x2 texels (vanilla's leaf shapes are ~2 texels: per-texel orientations read as pixel noise)
+        const int at0=atlasIndex(u,t), tx=(at0%params.atlasWidth)>>1, ty=(at0/params.atlasWidth)>>1;
+        unsigned h=hash32((unsigned(ty)*65536u+unsigned(tx))*6u+face);
+        h=hash32(h^unsigned(bx)*73856093u^unsigned(by)*19349663u^unsigned(bz)*83492791u);
+        const float c=sqrtf((h&65535u)*(1.f/65536.f)+.5f/65536.f), phi=(h>>16)*(2.f*PI/65536.f);
+        const float r=sqrtf(fmaxf(0.f,1.f-c*c));
+        const Frame f=frameOf(n);
+        s.ns=unit(toWorld(f,vec(r*cosf(phi),r*sinf(phi),c)));
+        s.leaf=true;
+    }
     return s;
 }
 SG unsigned materialOf(Hit h) { return params.sections[h.instance][h.primitive>>1].material; }
@@ -238,25 +262,8 @@ SG V sunIrradiance() { return vec(13.5f,SUN_ZENITH_G,11.4f)*sunTransmittance(sun
 // Sky brightness with the sun's elevation (on top of daylight()): the clear sky keeps brightening until the sun is
 // ~30 degrees up instead of reaching full brightness at 11 degrees, so dawn and dusk are dim and noon is bright.
 SG float skyLevel(float sunY) { const float t=sat(sunY*2.f); return .3f+.7f*t*t*(3.f-2.f*t); }
-// Eye model (camera[C_AMBIENT] < 0, CameraFrame.java): the display follows the human eye's adaptation, so the night is
-// lit at its physical level (with a camera-like exposure a moonless night was given a 700x moon and a sky 1e5 too bright
-// so that something could be seen). Calibration: 1 radiance unit = 8333 cd/m^2 (sun at the zenith 105 klx).
-SG bool eyeModel() { return params.camera[C_AMBIENT]<0.f; }
-// Full moon: .25 lx at the ground (Kyba et al. 2017; .05-.3 lx measured) = 3.0e-5 units; the old moon gave .022.
-SG float moonScale() { return eyeModel()?3.0e-5f/.022f:1.f; }
-SG V moonIrradiance() { return vec(.70f,.82f,1.10f)*(.022f*params.camera[C_MOON]*moonScale()); }
-// Twilight: the sky's brightness floor follows the measured horizontal illuminance after sunset (clear sky): ~700 lx
-// at sunset, ~3 lx at the end of civil twilight (-6 deg), ~.008 lx at -12 deg, ~6e-4 lx at -18 deg (then starlight and
-// airglow, nightSky). Log-linear between these; relative to the sunset value the floor of daySky was made for.
-SG float twilightFloor(float sunY) {
-    if(!eyeModel() || sunY>=0.f) return 1.f;
-    const float deg=asinf(fmaxf(sunY,-1.f))*(180.f/PI);
-    const float e[4]={log10f(700.f),log10f(3.f),log10f(.008f),log10f(6e-4f)};
-    const float t=fminf(-deg/6.f,3.f);
-    const int i=min(int(t),2);
-    const float l=e[i]+(e[i+1]-e[i])*(t-i);
-    return powf(10.f,l)/700.f*sat(1.f+(deg+18.f)*.5f);   // gone 2 degrees below astronomical twilight
-}
+// Moonlight at a game level (a physical full moon, .25 lx, would be ~700x darker: nothing could be seen).
+SG V moonIrradiance() { return vec(.70f,.82f,1.10f)*(.022f*params.camera[C_MOON]); }
 // The sun (or the moon at night) is a small cone light: E = perpendicular irradiance,
 // radiance E/solid over the cone. `bend` is the air-side direction when the cone was
 // refracted into water through a flat surface (zero otherwise).
@@ -286,10 +293,9 @@ SG KeyLight keyLightIn(Media media) {
 }
 SG V nightSky(V d) {
     float up=sat(d.y), rain=sat(params.camera[C_RAIN]);
-    // Eye model: a moonless clear night sky ~2e-4 cd/m^2 at the zenith (natural sky brightness ~22 mag/arcsec^2).
-    V base=vec(.0030f,.0042f,.0080f)*((.35f+.65f*sqrtf(up))*(1.f-.6f*rain)*(eyeModel()?6e-6f:1.f));
+    V base=vec(.0030f,.0042f,.0080f)*((.35f+.65f*sqrtf(up))*(1.f-.6f*rain));
     float mu=sat(dot3(d,-sun()));
-    V halo=vec(.60f,.70f,.90f)*(params.camera[C_MOON]*moonScale()*(.004f*powf(mu,12.f)+.02f*powf(mu,180.f)));
+    V halo=vec(.60f,.70f,.90f)*(params.camera[C_MOON]*(.004f*powf(mu,12.f)+.02f*powf(mu,180.f)));
     return (base+halo)*(1.f-daylight());
 }
 SG V daySky(V d) {
@@ -303,7 +309,7 @@ SG V daySky(V d) {
     V horizon=mix3(vec(.66f,.76f,.92f),T*(1.f/fmaxf(T.x,1e-3f))*.95f,glow);
     V base=mix3(horizon,world*.90f+gray(.10f),sqrtf(altitude));
     if(d.y<0.f) base=base*mix3(gray(1.f),gray(.35f),sat(-d.y*4.f)).x;
-    V radiance=base*(.030f*twilightFloor(s.y)+.94f*day*skyLevel(s.y));
+    V radiance=base*(.030f+.94f*day*skyLevel(s.y));
     float mu=sat(dot3(d,s));
     if(d.y>-.015f && day>0.f)
         radiance=radiance+vec(1.f,.83f,.62f)*T*((.12f*powf(mu,52.f)+.025f*powf(mu,6.f))*day);
@@ -596,9 +602,11 @@ SG V waterNormalAt(V n,V p,float time) { return waterNormal(n,p,time,params.wave
 SG Bsdf makeBsdf(const Surface& s,V wo) {
     Bsdf m;
     float side=dot3(wo,s.ng)>=0.f?1.f:-1.f;
-    m.ng=s.ng*side; m.ns=s.ns*side;
-    // A shading normal facing away from the viewer would leak light: fall back to ng.
-    if(dot3(m.ns,wo)<=1e-4f) m.ns=m.ng;
+    m.ng=s.ng*side; m.ns=s.ns*side; m.leaf=s.leaf;
+    // A shading normal facing away from the viewer would leak light: fall back to ng. A leaf is two-sided: its
+    // normal is turned towards the viewer instead (Bsdf::leaf).
+    if(m.leaf) { if(dot3(m.ns,wo)<0.f) m.ns=-m.ns; }
+    else if(dot3(m.ns,wo)<=1e-4f) m.ns=m.ng;
     m.diffuse=s.albedo; m.f0=s.f0; m.alpha=s.alpha; m.translucency=s.translucency;
     m.pSpec=specularProbability(m.diffuse,m.f0,dot3(m.ns,wo));
     return m;

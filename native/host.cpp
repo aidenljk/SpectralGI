@@ -30,6 +30,7 @@
 
 static int optixUsers=0;
 static std::string offlinePtxCode;     // offline.ptx (offline programs, separate module)
+static float lookBloom=0, lookNight=0; // light look strengths (NativeBridge.look; 0 = off)
 namespace offline {
 void fitRgbTable(std::vector<float>& table);   // offline.cpp
 struct CpuScene {
@@ -48,8 +49,8 @@ struct CpuScene {
 void cpuStart(CpuScene&& scene,int threads,const std::string& dir);
 void cpuStop();
 void cpuRead(float* sum,float* sumSq,float* albedo,float* normal);
-void eyeGlareWeightsHost(float degPerPx,float* eta);   // optics.cuh eyeGlareWeights (glare pyramid level weights)
-float eyeImage(const float* rgb,int w,int h,float degPerPx,float ev,float* out,float* carried,float dt);   // eye model, CPU
+void lookImage(const float* rgb,int w,int h,float exposure,float bloom,float night,float* out);   // light look, CPU
+void lookBloomWeightsHost(float bloom,float* eta);   // optics.cuh lookBloomWeights (bloom pyramid level weights)
 int cpuPasses();
 void cpuResumeAt(unsigned passes);
 void cpuOverflow(unsigned* out);
@@ -63,7 +64,7 @@ constexpr int ENTITY_KEY_Y = 8192;
 inline int keyY(const Key& k) { return k[1] >= ENTITY_KEY_Y/2 ? k[1]-ENTITY_KEY_Y : k[1]; }
 constexpr unsigned photonCapacity = 1u << 20;
 constexpr std::size_t maxEmitters = 192;
-enum Program { Photons, Camera, Resolve, Display, EnvBake, EnvRows, EnvMarginal, Exposure, LightGrid, Walk, Finish, Restir, RestirGi, WalkGi, EyeKey, Miss, Hit, ProgramCount };
+enum Program { Photons, Camera, Resolve, Display, EnvBake, EnvRows, EnvMarginal, Exposure, LightGrid, Walk, Finish, Restir, RestirGi, WalkGi, Miss, Hit, ProgramCount };
 using CameraBlock = std::array<float, CAMERA_FLOATS>;
 
 void checkCuda(CUresult result, const char* operation) {
@@ -353,6 +354,8 @@ static void cameraMatrices(const CameraBlock& c, float* view, float* clip) {
     std::copy(q,q+16,clip);
 }
 // tests: SPECTRALGI_FOLIAGE=0 makes light rays test every leaf face again (scene.cuh foliageTested)
+// tests: SPECTRALGI_LEAF=0 drops the leaf orientation of foliage texels (scene.cuh unpack, Bsdf::leaf)
+static int leafOff() { static const int off=std::getenv("SPECTRALGI_LEAF") && std::getenv("SPECTRALGI_LEAF")[0]=='0' ? 1 : 0; return off; }
 static int foliageOff() { static const int off=std::getenv("SPECTRALGI_FOLIAGE") && std::getenv("SPECTRALGI_FOLIAGE")[0]=='0' ? 1 : 0; return off; }
 static float halton(unsigned i, unsigned base) {
     float f=1, r=0;
@@ -464,9 +467,9 @@ public:
         CU(cuModuleLoadDataEx(&postModule,ptx,0,nullptr,nullptr));
         CU(cuModuleGetFunction(&postDisplay,postModule,"display"));
         CU(cuModuleGetFunction(&postExposure,postModule,"exposure"));
-        CU(cuModuleGetFunction(&postGlareSource,postModule,"glareSource"));
-        CU(cuModuleGetFunction(&postGlareDown,postModule,"glareDown"));
-        CU(cuModuleGetFunction(&postGlareUp,postModule,"glareUp"));
+        CU(cuModuleGetFunction(&postBloomSource,postModule,"bloomSource"));
+        CU(cuModuleGetFunction(&postBloomDown,postModule,"bloomDown"));
+        CU(cuModuleGetFunction(&postBloomUp,postModule,"bloomUp"));
     }
     ~Renderer();
 private:
@@ -497,13 +500,11 @@ private:
     CUmodule nrcModule{};
     // Display / exposure CUDA kernels (post.ptx); the OptiX raygen versions are the fallback.
     CUmodule postModule{};
-    CUfunction postDisplay{}, postExposure{}, postGlareSource{}, postGlareDown{}, postGlareUp{};
+    CUfunction postDisplay{}, postExposure{}, postBloomSource{}, postBloomDown{}, postBloomUp{};
     void runDisplay(const Params& p,int outW,int outH,bool dlssPath);
-    // Eye model (camera[C_AMBIENT] < 0): glare pyramid levels and their coarse-to-fine sums (half display size down),
-    // and the clock of the adaptation step.
-    Buffer glareLevel[EYE_GLARE_LEVELS], glareSum[EYE_GLARE_LEVELS];   // float4 texels (aligned loads; w unused)
-    Buffer glareFlag;                                                  // != 0: some pixel above display white this frame
-    std::chrono::steady_clock::time_point eyeClock{};
+    // Light look: bloom pyramid levels and their coarse-to-fine sums (half display size down).
+    Buffer bloomLevel[LOOK_LEVELS], bloomSum[LOOK_LEVELS];   // float4 texels (aligned loads; w unused)
+    Buffer bloomFlag;                                        // != 0: some pixel above the bloom threshold this frame
     CUfunction nrcTrain{}, nrcAdam{}, nrcInfer{};
     Buffer nrcParams, nrcGrads, nrcMoment, nrcVariance, nrcRecords, nrcCount, nrcQueries, nrcQueryCount, nrcValid;
     int nrcSteps{};
@@ -684,7 +685,7 @@ void Renderer::initialize(const char* ptx, std::size_t bytes) {
     const char* rays[] = {"__raygen__photons", "__raygen__camera", "__raygen__resolve", "__raygen__display",
                           "__raygen__envBake", "__raygen__envRows", "__raygen__envMarginal", "__raygen__exposure",
                           "__raygen__lightGrid", "__raygen__walk", "__raygen__finish", "__raygen__restir", "__raygen__restirGi",
-                          "__raygen__walkGi", "__raygen__eyeKey"};
+                          "__raygen__walkGi"};
     static_assert(sizeof(rays)/sizeof(rays[0]) == Miss, "one entry point per raygen program");
     for (int i=0; i<Miss; ++i) {
         desc[i].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
@@ -736,7 +737,7 @@ void Renderer::initialize(const char* ptx, std::size_t bytes) {
     env.reserve(gpu, sizeof(F4)*ENV_W*ENV_H);
     envCdf.reserve(gpu, sizeof(float)*ENV_CDF);
     histogram.reserve(gpu, sizeof(unsigned)*EXPOSURE_SLOTS);
-    exposureState.reserve(gpu, sizeof(float)*EYE_STATE_FLOATS);
+    exposureState.reserve(gpu, sizeof(float)*EXPOSURE_STATE_FLOATS);
     lightCells.reserve(gpu, sizeof(LightSlot)*LIGHT_SLOTS*LIGHT_GRID*LIGHT_GRID*LIGHT_GRID);
     CU(cuMemsetD8Async(histogram.get(), 0, histogram.size(), gpu.stream));
     CU(cuMemsetD8Async(exposureState.get(), 0, exposureState.size(), gpu.stream));
@@ -1414,7 +1415,7 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) {
             p.specAtlas=specAtlas.as<unsigned>(); p.normalAtlas=normalAtlas.as<unsigned>();
         }
-        wavePhases(originX,originZ,camera[18],p.wavePhase); p.foliageOff=foliageOff();   // waves: world position (floating origin) + time, in double
+        wavePhases(originX,originZ,camera[18],p.wavePhase); p.foliageOff=foliageOff(); p.leafOff=leafOff();   // waves: world position (floating origin) + time, in double
         // Static = same camera block, resolution and scene as last frame. Real time ignores the wave
         // phase (animated water keeps its own short history); reference accumulation must restart.
         bool still=historyValid && !sceneChanged && prevWidth==w && prevHeight==h;
@@ -1625,7 +1626,6 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
             CU(cuLaunchKernel(nrcAdam,(NRC_PARAMS+255)/256,1,1,256,1,1,0,gpu.stream,adam,nullptr));
             profile.mark(gpu.stream,"nrc-train");
         }
-        if (camera[28]<0) launch(EyeKey,EYE_KEY_RAYS,1);   // eye model: visible share of the sun / moon disc (glare)
         if (!useDlss) { launch(Resolve,w,h); linearFrame=rendered; }   // DLSS meters exposure in Display
         profile.mark(gpu.stream,"resolve");
         if (useDlss) {
@@ -1700,22 +1700,15 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         if (postExposure) {
             CUdeviceptr bins=histogram.get(), state=exposureState.get();
             float ev=camera[26];   // C_EV
-            // The eye adapts in real time: wall time since the previous adaptation step (frames can be uneven).
-            const auto now=std::chrono::steady_clock::now();
-            float dt=eyeClock.time_since_epoch().count() ? std::chrono::duration<float>(now-eyeClock).count() : 1.f/60.f;
-            eyeClock=now;
-            dt=std::clamp(dt,1e-3f,.5f);
-            int eye=camera[28]<0 ? 1 : 0;   // C_AMBIENT < 0: eye model
-            void* args[]={&bins,&state,&ev,&dt,&eye};
+            void* args[]={&bins,&state,&ev};
             CU(cuLaunchKernel(postExposure,1,1,1,32,1,1,0,gpu.stream,args,nullptr));
         } else launch(Exposure,1,1);
-        static const bool eyeLog=std::getenv("SPECTRALGI_EYE_LOG")!=nullptr;   // measurement only (synchronises)
-        if (eyeLog && rendered%60==0) {
-            float s[EYE_STATE_FLOATS];
+        static const bool exposureLog=std::getenv("SPECTRALGI_EXPOSURE_LOG")!=nullptr;   // measurement only (synchronises)
+        if (exposureLog && rendered%60==0) {
+            float s[3];
             CU(cuStreamSynchronize(gpu.stream));
             CU(cuMemcpyDtoH(s,exposureState.get(),sizeof s));
-            std::fprintf(stderr,"[SpectralGI] eye scale %.4g mean %.3f x %.3f Ac %.4g Ar %.4g Bc %.3f Br %.3f sp %.4g ss %.4g S/P %.3f E %.3g %.3g %.3g\n",
-                s[0],s[1],s[4],s[5],s[6],s[7],s[8],s[9],s[3],s[10],s[12],s[13],s[14]);
+            std::fprintf(stderr,"[SpectralGI] exposure %.4g metered mean %.4g\n",s[0],s[1]);
         }
         collectReadbacks();
         Readback& slot=exposureSlots[rendered&1];
@@ -1772,7 +1765,7 @@ void Renderer::fillShared(Params& p) const {
 Params Renderer::offlineLaunch(int w,int h,const CameraBlock& camera) const {
     Params p{};
     fillShared(p);
-    wavePhases(originX,originZ,camera[18],p.wavePhase); p.foliageOff=foliageOff();
+    wavePhases(originX,originZ,camera[18],p.wavePhase); p.foliageOff=foliageOff(); p.leafOff=leafOff();
     p.width=w; p.height=h; p.flags=1|(offline.strict?32:0); p.bounces=12;
     std::copy(camera.begin(),camera.end(),p.camera);
     std::copy(camera.begin(),camera.end(),p.previous);
@@ -2947,68 +2940,58 @@ offline::CpuScene Renderer::exportCpuScene() {
     return c;
 }
 // The display-size pass as a plain CUDA kernel (16x16 blocks); falls back to the OptiX raygen.
-// Same layout as post.cu's EyeArgs / DisplayArgs.
-struct EyeArgs {
-    int on; float ev; unsigned long long glare; int gw,gh; unsigned long long glareAny;
-    float fwd[3],right[3],up[3],tanY,aspect; float sunY;
+// Same layout as post.cu's LookArgs / DisplayArgs.
+struct LookArgs {
+    float bloom,night; unsigned long long bloomSum; int gw,gh; unsigned long long bloomAny;
 };
 struct DisplayArgs {
     unsigned long long dlssTex; const F4* denoised; const F4* albedo; unsigned* histogram; const float* exposureState;
     float manual; unsigned* output; float* outputDepth; const float* compositeDepth; int width,height,outW,outH;
-    EyeArgs eye;
+    LookArgs look;
     float dlssScale;
 };
 void Renderer::runDisplay(const Params& p,int outW,int outH,bool dlssPath) {
     if (!postDisplay) { launch(Display,unsigned(outW),unsigned(outH)); return; }
     DisplayArgs a{dlssPath ? p.dlssOutput : 0ull,p.denoised,p.albedo,p.histogram,p.exposure,p.camera[27],
                   p.output,p.outputDepth,p.compositeDepth,p.width,p.height,outW,outH,{},dlssPath ? p.dlssPreExposure : 1.f};
-    const float* c=p.camera;
-    a.eye.on=c[28]<0 && c[27]<=0 ? 1 : 0;
-    a.eye.ev=std::exp2(c[26]);
-    for (int i=0;i<3;++i) { a.eye.fwd[i]=c[3+i]; a.eye.right[i]=c[6+i]; a.eye.up[i]=c[9+i]; }
-    a.eye.tanY=c[12]; a.eye.aspect=c[13];
-    const float sl=std::sqrt(c[14]*c[14]+c[15]*c[15]+c[16]*c[16]);
-    a.eye.sunY=sl>0 ? c[15]/sl : 0.f;
-    if (a.eye.on && postGlareSource) {
-        // Glare of the light above display white: pyramid down from half display size, then the PSF-weighted sum of the
-        // levels back up (eta per level from the CIE glare function at this field of view).
-        int dw[EYE_GLARE_LEVELS], dh[EYE_GLARE_LEVELS];
-        for (int k=0;k<EYE_GLARE_LEVELS;++k) {
+    a.look.bloom=lookBloom; a.look.night=lookNight;
+    if (lookBloom>0 && postBloomSource) {
+        // Bloom of the light above the threshold: pyramid down from half display size, then the weighted sum of the
+        // levels back up (optics.cuh lookBloomWeights).
+        int dw[LOOK_LEVELS], dh[LOOK_LEVELS];
+        for (int k=0;k<LOOK_LEVELS;++k) {
             dw[k]=std::max(1,((k ? dw[k-1] : outW)+1)/2); dh[k]=std::max(1,((k ? dh[k-1] : outH)+1)/2);
-            glareLevel[k].reserve(gpu,sizeof(float)*4*size_t(dw[k])*dh[k]);
-            glareSum[k].reserve(gpu,sizeof(float)*4*size_t(dw[k])*dh[k]);
+            bloomLevel[k].reserve(gpu,sizeof(float)*4*size_t(dw[k])*dh[k]);
+            bloomSum[k].reserve(gpu,sizeof(float)*4*size_t(dw[k])*dh[k]);
         }
         auto grid=[](int n) { return unsigned(n+15)/16; };
-        // Frames with nothing above display white (most dim / indoor views) skip the rest of the pyramid and the display
-        // pass reads no glare (the kernels test the flag the source pass sets).
-        glareFlag.reserve(gpu,sizeof(unsigned));
-        CUdeviceptr any=glareFlag.get();
+        // Frames with nothing above the threshold skip the rest of the pyramid and the display pass reads no bloom (the
+        // kernels test the flag the source pass sets).
+        bloomFlag.reserve(gpu,sizeof(unsigned));
+        CUdeviceptr any=bloomFlag.get();
         CU(cuMemsetD32Async(any,0u,1,gpu.stream));
         {
-            CUdeviceptr dst=glareLevel[0].get(); int w0=dw[0], h0=dh[0];
+            CUdeviceptr dst=bloomLevel[0].get(); int w0=dw[0], h0=dh[0];
             void* args[]={&a,&dst,&w0,&h0,&any};
-            CU(cuLaunchKernel(postGlareSource,grid(w0),grid(h0),1,16,16,1,0,gpu.stream,args,nullptr));
+            CU(cuLaunchKernel(postBloomSource,grid(w0),grid(h0),1,16,16,1,0,gpu.stream,args,nullptr));
         }
-        profile.mark(gpu.stream,"glare-src");
-        for (int k=1;k<EYE_GLARE_LEVELS;++k) {
-            CUdeviceptr src=glareLevel[k-1].get(), dst=glareLevel[k].get();
+        for (int k=1;k<LOOK_LEVELS;++k) {
+            CUdeviceptr src=bloomLevel[k-1].get(), dst=bloomLevel[k].get();
             int sw=dw[k-1], sh=dh[k-1], w1=dw[k], h1=dh[k];
             void* args[]={&src,&sw,&sh,&dst,&w1,&h1,&any};
-            CU(cuLaunchKernel(postGlareDown,grid(w1),grid(h1),1,16,16,1,0,gpu.stream,args,nullptr));
+            CU(cuLaunchKernel(postBloomDown,grid(w1),grid(h1),1,16,16,1,0,gpu.stream,args,nullptr));
         }
-        profile.mark(gpu.stream,"glare-down");
-        float eta[EYE_GLARE_LEVELS];
-        const float degPerPx=float(2.0*std::atan(double(c[12]))/outH*180.0/3.14159265358979);
-        offline::eyeGlareWeightsHost(degPerPx,eta);
-        for (int k=EYE_GLARE_LEVELS-1;k>=0;--k) {
-            CUdeviceptr level=glareLevel[k].get(), coarse=k+1<EYE_GLARE_LEVELS ? glareSum[k+1].get() : 0, dst=glareSum[k].get();
-            int cw=k+1<EYE_GLARE_LEVELS ? dw[k+1] : 1, ch=k+1<EYE_GLARE_LEVELS ? dh[k+1] : 1, w1=dw[k], h1=dh[k];
+        float eta[LOOK_LEVELS];
+        offline::lookBloomWeightsHost(lookBloom,eta);
+        for (int k=LOOK_LEVELS-1;k>=0;--k) {
+            CUdeviceptr level=bloomLevel[k].get(), coarse=k+1<LOOK_LEVELS ? bloomSum[k+1].get() : 0, dst=bloomSum[k].get();
+            int cw=k+1<LOOK_LEVELS ? dw[k+1] : 1, ch=k+1<LOOK_LEVELS ? dh[k+1] : 1, w1=dw[k], h1=dh[k];
             float e=eta[k];
             void* args[]={&level,&coarse,&cw,&ch,&e,&dst,&w1,&h1,&any};
-            CU(cuLaunchKernel(postGlareUp,grid(w1),grid(h1),1,16,16,1,0,gpu.stream,args,nullptr));
+            CU(cuLaunchKernel(postBloomUp,grid(w1),grid(h1),1,16,16,1,0,gpu.stream,args,nullptr));
         }
-        a.eye.glare=glareSum[0].get(); a.eye.gw=dw[0]; a.eye.gh=dh[0]; a.eye.glareAny=any;
-        profile.mark(gpu.stream,"glare-pyr");
+        a.look.bloomSum=bloomSum[0].get(); a.look.gw=dw[0]; a.look.gh=dh[0]; a.look.bloomAny=any;
+        profile.mark(gpu.stream,"bloom");
     }
     void* args[]={&a};
     CU(cuLaunchKernel(postDisplay,unsigned(outW+15)/16,unsigned(outH+15)/16,1,16,16,1,0,gpu.stream,args,nullptr));
@@ -3328,33 +3311,31 @@ JNIEXPORT jfloat JNICALL Java_dev_spectralgi_NativeBridge_exposure(JNIEnv* env,j
     withRenderer(env,[&](Renderer& r) { value=r.exposure(); });
     return value;
 }
-// Eye model for photos and cinema frames: linear radiance (3 floats per pixel) -> display-relative linear colour (the
-// eye's adaptation to the image, rod vision, glare). state: null for a still (steady state), or EYE_STATE_FLOATS kept
-// across video frames (advanced by dt). CPU only; needs no renderer. Returns the exposure.
-JNIEXPORT jfloat JNICALL Java_dev_spectralgi_NativeBridge_eyeImage(JNIEnv* env,jclass,jfloatArray rgb,jint w,jint h,
-                                                                   jfloat degPerPx,jfloat ev,jfloatArray out,
-                                                                   jfloatArray state,jfloat dt) {
+// Light look strengths (post.cu display): bloom of strong light and the night look of weak light, 0 = off. Global (no
+// renderer needed); read by every display pass.
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_look(JNIEnv*,jclass,jfloat bloom,jfloat night) {
+    lookBloom=std::isfinite(bloom) ? std::clamp(float(bloom),0.f,4.f) : 0.f;
+    lookNight=std::isfinite(night) ? std::clamp(float(night),0.f,1.f) : 0.f;
+}
+// Light look for photos and cinema frames (CPU, no renderer needed): linear radiance (3 floats per pixel) at an
+// exposure -> display-relative linear colour with the same bloom and night look as the real-time display.
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_lookImage(JNIEnv* env,jclass,jfloatArray rgb,jint w,jint h,
+                                                                  jfloat exposure,jfloat bloom,jfloat night,jfloatArray out) {
     const jsize n=rgb ? env->GetArrayLength(rgb) : 0;
-    if (w<=0 || h<=0 || uint64_t(w)*h*3>uint64_t(n) || !out || env->GetArrayLength(out)<jsize(uint64_t(w)*h*3) || !(degPerPx>0)
-        || (state && env->GetArrayLength(state)<EYE_STATE_FLOATS)) {
+    if (w<=0 || h<=0 || uint64_t(w)*h*3>uint64_t(n) || !out || env->GetArrayLength(out)<jsize(uint64_t(w)*h*3)) {
         jclass type=env->FindClass("java/lang/IllegalArgumentException");
-        if (type) env->ThrowNew(type,"eyeImage: invalid size");
-        return 0;
+        if (type) env->ThrowNew(type,"lookImage: invalid size");
+        return;
     }
     std::vector<float> in(size_t(w)*h*3), result(size_t(w)*h*3);
-    float carried[EYE_STATE_FLOATS]{};
     env->GetFloatArrayRegion(rgb,0,jsize(in.size()),in.data());
-    if (state) env->GetFloatArrayRegion(state,0,EYE_STATE_FLOATS,carried);
-    float exposure=0;
-    try { exposure=offline::eyeImage(in.data(),w,h,degPerPx,ev,result.data(),state ? carried : nullptr,dt); }
+    try { offline::lookImage(in.data(),w,h,exposure,bloom,night,result.data()); }
     catch (const std::exception& e) {
         jclass type=env->FindClass("java/lang/IllegalStateException");
         if (type) env->ThrowNew(type,e.what());
-        return 0;
+        return;
     }
     env->SetFloatArrayRegion(out,0,jsize(result.size()),result.data());
-    if (state) env->SetFloatArrayRegion(state,0,EYE_STATE_FLOATS,carried);
-    return exposure;
 }
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_readback(JNIEnv* env,jclass,jobject buffer) {
     withRenderer(env,[&](Renderer& r) {

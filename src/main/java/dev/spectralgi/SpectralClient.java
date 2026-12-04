@@ -81,6 +81,18 @@ public final class SpectralClient {
             screen.mouseReleased(x, y, 0);
             LOG.info("QA offline: click {} -> handled={} label='{}'", i, hit, b.getMessage().getString());
         }
+        if (f == 170) for (String key : new String[]{"spectralgi.offline.shader_pack", "spectralgi.offline.merge_alpha"}) {
+            String prefix = Lang.get(key);
+            for (var b : buttons) {
+                if (!b.getMessage().getString().startsWith(prefix)) continue;
+                StringBuilder seen = new StringBuilder(b.getMessage().getString());
+                for (int i = 0; i < 7; ++i) {
+                    b.onPress();
+                    seen.append(" -> ").append(b.getMessage().getString());
+                }
+                LOG.info("QA offline: cycle {}", seen);
+            }
+        }
         if (f == 190) {
             boolean scrolled = screen.mouseScrolled(screen.width / 2.0, screen.height / 2.0, 0, -10);
             LOG.info("QA offline: scrolled={} first button now at y={}", scrolled, buttons.isEmpty() ? -1 : buttons.get(0).getY());

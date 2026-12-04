@@ -1,0 +1,2 @@
+canopy|6000|spreadplayers 960 835 0 2 false @s;tp @s ~ ~ ~ 270 25|30
+leafup|6000|spreadplayers 960 835 0 2 false @s;tp @s ~ ~ ~ 90 -35|25

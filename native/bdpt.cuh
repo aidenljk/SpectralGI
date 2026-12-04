@@ -201,7 +201,8 @@ template<class S> bool illuminate(const Lights& L,V p,S& rng,const Wavelengths& 
 inline Bsdf orient(const Bsdf& b,V w) {
     Bsdf r=b;
     if (dot3(r.ng,w)<0.f) { r.ng=-r.ng; r.ns=-r.ns; }
-    if (dot3(r.ns,w)<=1e-4f) r.ns=r.ng;
+    if (r.leaf) { if (dot3(r.ns,w)<0.f) r.ns=-r.ns; }       // two-sided leaf (Bsdf::leaf): no fallback
+    else if (dot3(r.ns,w)<=1e-4f) r.ns=r.ng;
     r.pSpec=specularProbability(r.diffuse,r.f0,fabsf(dot3(r.ns,w)));
     return r;
 }

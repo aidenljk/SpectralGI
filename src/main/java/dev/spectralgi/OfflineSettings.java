@@ -49,15 +49,21 @@ public final class OfflineSettings {
     float fogDensity = 0f, fogHeight = 64f, fogFalloff = 8f, fogAnisotropy = .75f, waterTurbidity = .012f;
     float filterRadius = 1.5f, clampRadiance = 0f;
     float mergeRadius = .1f, mergeAlpha = .75f, largeStep = .3f;   // VCM / PPM / SPPM radius, shrink, MLT large steps
+    /** Choices of the merging radius shrink alpha (r_i^2 ~ i^(alpha-1) on surfaces, r_i ~ i^((alpha-1)/3) in volumes):
+     *  4/7 is the asymptotically optimal rate for volume merging (MSE ~ N^(-4/7): r ~ i^(-1/7)), 2/3 for surfaces. */
+    static final float[] MERGE_ALPHAS = {.5f, 4f / 7f, 2f / 3f, .75f, .9f};
     int width = 0, height = 0;          // 0 = the display size at capture time
     int giRange = 8;                    // chunks of scene captured around the camera
     int seed = 1;
     boolean exr = true, png = true;
-    // Display of the PNGs (never the EXRs, which stay physical radiance): eye = as the human eye would see the scene
-    // (adaptation to the image, rod vision at night, glare of light the display cannot show; NativeBridge.eyeImage),
-    // off (default: physically exact pixels, the look of existing jobs) = the capture's camera exposure. shaderPack = also
-    // write <name>-post.png through the active shader pack's post-processing tail (when a pack is active).
-    boolean eye = false, shaderPack = true;
+    // Display of the PNGs (never the EXRs, which stay physical radiance), always at the capture's exposure: look = with
+    // the light look of the real-time display (bloom of strong light, night look of weak light; Look), off (default) =
+    // plain pixels.
+    boolean look = false;
+    /** Shader pack post-processing of the PNGs -> <name>-post.png: "" none, PACK_REALTIME the pack active in real time
+     *  (when one is), else the name of a pack in <game>/shaderpacks (folder or zip). */
+    String shaderPack = PACK_REALTIME;
+    static final String PACK_REALTIME = "*";
     int fps = 30;                       // cinema
 
     static OfflineSettings defaults() { return new OfflineSettings(); }
@@ -127,7 +133,7 @@ public final class OfflineSettings {
         p.setProperty("mergeRadius", "" + mergeRadius); p.setProperty("mergeAlpha", "" + mergeAlpha); p.setProperty("largeStep", "" + largeStep);
         p.setProperty("width", "" + width); p.setProperty("height", "" + height); p.setProperty("giRange", "" + giRange);
         p.setProperty("seed", "" + seed); p.setProperty("exr", "" + exr); p.setProperty("png", "" + png); p.setProperty("fps", "" + fps);
-        p.setProperty("eye", "" + eye); p.setProperty("shaderPack", "" + shaderPack);
+        p.setProperty("look", "" + look); p.setProperty("shaderPack", shaderPack);
         return p;
     }
 
@@ -158,7 +164,10 @@ public final class OfflineSettings {
         s.mergeRadius = f(p, "mergeRadius", s.mergeRadius); s.mergeAlpha = f(p, "mergeAlpha", s.mergeAlpha); s.largeStep = f(p, "largeStep", s.largeStep);
         s.width = i(p, "width", s.width); s.height = i(p, "height", s.height); s.giRange = i(p, "giRange", s.giRange);
         s.seed = i(p, "seed", s.seed); s.exr = b(p, "exr", s.exr); s.png = b(p, "png", s.png); s.fps = i(p, "fps", s.fps);
-        s.eye = b(p, "eye", s.eye); s.shaderPack = b(p, "shaderPack", s.shaderPack);
+        s.look = b(p, "look", s.look);
+        // files from before the per-job choice: shaderPack=true / false (the real-time pack / none)
+        String pack = p.getProperty("shaderPack", s.shaderPack).trim();
+        s.shaderPack = pack.equals("true") ? PACK_REALTIME : pack.equals("false") ? "" : pack;
         return s;
     }
 

@@ -486,6 +486,7 @@ void cpuStart(CpuScene&& scene,int threads,const std::string& dir) {
     if (cpu.hdriW>0 && !cpu.hdri.empty()) { params.hdri=cpu.hdri.data(); params.hdriWidth=cpu.hdriW; params.hdriHeight=cpu.hdriH; }
     params.atlasUvHeight=cpu.atlasUvRows;
     std::copy(cpu.wavePhase,cpu.wavePhase+WAVE_PHASES,params.wavePhase); params.foliageOff=std::getenv("SPECTRALGI_FOLIAGE") && std::getenv("SPECTRALGI_FOLIAGE")[0]=='0' ? 1 : 0;
+    params.leafOff=std::getenv("SPECTRALGI_LEAF") && std::getenv("SPECTRALGI_LEAF")[0]=='0' ? 1 : 0;
     params.width=cpu.width; params.height=cpu.height; params.flags=cpu.flags; params.bounces=12;
     std::copy(cpu.camera,cpu.camera+32,params.camera); std::copy(cpu.camera,cpu.camera+32,params.previous);
     params.scene=1;
@@ -522,88 +523,81 @@ void cpuStart(CpuScene&& scene,int threads,const std::string& dir) {
     else for (unsigned i=0;i<n;++i) workers.emplace_back(worker,i,n);
 }
 
-// ---------------------------------------------------------------- Eye model for photos / cinema frames (CPU)
-void eyeGlareWeightsHost(float degPerPx,float* eta) { eyeGlareWeights(degPerPx,eta); }
+// ---------------------------------------------------------------- Light look for photos / cinema frames (CPU)
+void lookBloomWeightsHost(float bloom,float* eta) { lookBloomWeights(bloom,eta); }
 
-// rgb: w x h linear radiance (3 floats per pixel). out: display-relative linear colour as the eye would see the scene
-// after adapting to it (steady state of optics.cuh eyeUpdate for the image's own metered level and S/P ratio), with the
-// glare of the light above display white (the same pyramid as post.cu); ev: exposure compensation (stops).
-// carried: null (a still: the steady state) or EYE_STATE_FLOATS kept across the frames of a video, advanced by dt seconds
-// per frame (the eye adapts over time as in real time; all zero = start adapted). Returns the effective exposure.
-float eyeImage(const float* rgb,int w,int h,float degPerPx,float ev,float* out,float* carried,float dt) {
-    unsigned bins[EXPOSURE_SLOTS]{};
-    double sumY=0, sumS=0;
-    for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
-        const float* p=rgb+3*(size_t(y)*w+x);
-        const V c=vec(std::isfinite(p[0])?p[0]:0.f,std::isfinite(p[1])?p[1]:0.f,std::isfinite(p[2])?p[2]:0.f);
-        const float Y=luminance(c);
-        const float cx=(x+.5f)/w-.5f, cy=(y+.5f)/h-.5f;
-        bins[exposureBin(std::log2(std::max(Y,1e-12f)))]+=cx*cx+cy*cy<.09f?2u:1u;
-        if (Y>0) { sumY+=Y; sumS+=eyeScotopic(c); }
-    }
-    float own[EYE_STATE_FLOATS]{}, average=0, bright=0;
-    float* state=carried ? carried : own;
-    if (!exposureMean(bins,average,bright)) average=-30.f;
-    eyeUpdate(state,average,sumY>0 ? float(sumS/sumY) : 2.5f,carried && dt>0 ? dt : 1e4f);
-    const float gain=std::exp2(ev);
+// rgb: w x h linear radiance (3 floats per pixel). out: display-relative linear colour at `exposure` with the light look
+// of the real-time display (post.cu): night look of dim pixels, bloom of the light above the threshold (same pyramid).
+void lookImage(const float* rgb,int w,int h,float exposure,float bloom,float night,float* out) {
     const size_t n=size_t(w)*h;
     std::vector<V> d(n);
+    // metered mean luminance as in real time (centre-weighted histogram, robust mean of the 45..97th percentile)
+    unsigned bins[EXPOSURE_SLOTS]{};
+    for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
+        const float* p=rgb+3*(size_t(y)*w+x);
+        const float Y=luminance(vec(std::isfinite(p[0])?p[0]:0.f,std::isfinite(p[1])?p[1]:0.f,std::isfinite(p[2])?p[2]:0.f));
+        const float cx=(x+.5f)/w-.5f, cy=(y+.5f)/h-.5f;
+        bins[exposureBin(std::log2(std::max(Y,1e-12f)))]+=cx*cx+cy*cy<.09f?2u:1u;
+    }
+    float average=0, bright=0;
+    const float scene=exposureMean(bins,average,bright) ? lookNightScene(std::exp2(average),night) : 0.f;
     for (size_t i=0;i<n;++i) {
         const float* p=rgb+3*i;
-        const V c=vec(std::isfinite(p[0])?p[0]:0.f,std::isfinite(p[1])?p[1]:0.f,std::isfinite(p[2])?p[2]:0.f);
-        d[i]=eyeDisplayLinear(c,state)*gain;
+        const V c=vec(std::isfinite(p[0])?std::max(p[0],0.f):0.f,std::isfinite(p[1])?std::max(p[1],0.f):0.f,
+                      std::isfinite(p[2])?std::max(p[2],0.f):0.f);
+        d[i]=lookNight(c*exposure,scene);
     }
-    // Glare pyramid (post.cu glareSource / glareDown / glareUp).
-    auto bilinear=[](const std::vector<V>& img,int iw,int ih,float fx,float fy) {
-        fx=clampf(fx,0.f,iw-1.f); fy=clampf(fy,0.f,ih-1.f);
-        const int x0=int(fx), y0=int(fy), x1=std::min(x0+1,iw-1), y1=std::min(y0+1,ih-1);
-        const float ax=fx-x0, ay=fy-y0;
-        return mix3(mix3(img[size_t(y0)*iw+x0],img[size_t(y0)*iw+x1],ax),mix3(img[size_t(y1)*iw+x0],img[size_t(y1)*iw+x1],ax),ay);
-    };
-    std::vector<V> level[EYE_GLARE_LEVELS], sum[EYE_GLARE_LEVELS];
-    int dw[EYE_GLARE_LEVELS], dh[EYE_GLARE_LEVELS];
-    for (int k=0;k<EYE_GLARE_LEVELS;++k) {
-        dw[k]=std::max(1,((k ? dw[k-1] : w)+1)/2); dh[k]=std::max(1,((k ? dh[k-1] : h)+1)/2);
-        level[k].assign(size_t(dw[k])*dh[k],gray(0.f));
-    }
-    for (int y=0;y<dh[0];++y) for (int x=0;x<dw[0];++x) {
-        V s=gray(0.f);
-        for (int k=0;k<4;++k) {
-            const V v=d[size_t(std::min(h-1,2*y+(k>>1)))*w+std::min(w-1,2*x+(k&1))];
-            const float l=luminance(v);
-            if (l>1.f) s=s+v*(1.f-1.f/l);
+    if (bloom>0) {
+        // Bloom pyramid (post.cu bloomSource / bloomDown / bloomUp); the source is the unmodified exposed colour.
+        auto bilinear=[](const std::vector<V>& img,int iw,int ih,float fx,float fy) {
+            fx=clampf(fx,0.f,iw-1.f); fy=clampf(fy,0.f,ih-1.f);
+            const int x0=int(fx), y0=int(fy), x1=std::min(x0+1,iw-1), y1=std::min(y0+1,ih-1);
+            const float ax=fx-x0, ay=fy-y0;
+            return mix3(mix3(img[size_t(y0)*iw+x0],img[size_t(y0)*iw+x1],ax),mix3(img[size_t(y1)*iw+x0],img[size_t(y1)*iw+x1],ax),ay);
+        };
+        auto exposed=[&](int x,int y) {
+            const float* p=rgb+3*(size_t(y)*w+x);
+            return vec(std::isfinite(p[0])?std::max(p[0],0.f):0.f,std::isfinite(p[1])?std::max(p[1],0.f):0.f,
+                       std::isfinite(p[2])?std::max(p[2],0.f):0.f)*exposure;
+        };
+        std::vector<V> level[LOOK_LEVELS], sum[LOOK_LEVELS];
+        int dw[LOOK_LEVELS], dh[LOOK_LEVELS];
+        for (int k=0;k<LOOK_LEVELS;++k) {
+            dw[k]=std::max(1,((k ? dw[k-1] : w)+1)/2); dh[k]=std::max(1,((k ? dh[k-1] : h)+1)/2);
+            level[k].assign(size_t(dw[k])*dh[k],gray(0.f));
         }
-        level[0][size_t(y)*dw[0]+x]=s*.25f;
-    }
-    for (int k=1;k<EYE_GLARE_LEVELS;++k)
-        for (int y=0;y<dh[k];++y) for (int x=0;x<dw[k];++x) {
-            const float cx=2.f*x+.5f, cy=2.f*y+.5f;
-            const auto& src=level[k-1];
-            level[k][size_t(y)*dw[k]+x]=(bilinear(src,dw[k-1],dh[k-1],cx-1,cy-1)+bilinear(src,dw[k-1],dh[k-1],cx+1,cy-1)+
-                                         bilinear(src,dw[k-1],dh[k-1],cx-1,cy+1)+bilinear(src,dw[k-1],dh[k-1],cx+1,cy+1))*.25f;
+        for (int y=0;y<dh[0];++y) for (int x=0;x<dw[0];++x) {
+            V s=gray(0.f);
+            for (int k=0;k<4;++k) s=s+lookExcess(exposed(std::min(w-1,2*x+(k&1)),std::min(h-1,2*y+(k>>1))));
+            level[0][size_t(y)*dw[0]+x]=s*.25f;
         }
-    float eta[EYE_GLARE_LEVELS];
-    eyeGlareWeights(degPerPx,eta);
-    for (int k=EYE_GLARE_LEVELS-1;k>=0;--k) {
-        sum[k].assign(size_t(dw[k])*dh[k],gray(0.f));
-        for (int y=0;y<dh[k];++y) for (int x=0;x<dw[k];++x) {
-            V v=level[k][size_t(y)*dw[k]+x]*eta[k];
-            if (k+1<EYE_GLARE_LEVELS) {
-                const float fx=(x+.5f)*.5f-.5f, fy=(y+.5f)*.5f-.5f;
-                V u=gray(0.f);
-                for (int j=-1;j<=1;++j) for (int i=-1;i<=1;++i)
-                    u=u+bilinear(sum[k+1],dw[k+1],dh[k+1],fx+i*.5f,fy+j*.5f)*((i?1.f:2.f)*(j?1.f:2.f));
-                v=v+u*(1.f/16.f);
+        for (int k=1;k<LOOK_LEVELS;++k)
+            for (int y=0;y<dh[k];++y) for (int x=0;x<dw[k];++x) {
+                const float cx=2.f*x+.5f, cy=2.f*y+.5f;
+                const auto& src=level[k-1];
+                level[k][size_t(y)*dw[k]+x]=(bilinear(src,dw[k-1],dh[k-1],cx-1,cy-1)+bilinear(src,dw[k-1],dh[k-1],cx+1,cy-1)+
+                                             bilinear(src,dw[k-1],dh[k-1],cx-1,cy+1)+bilinear(src,dw[k-1],dh[k-1],cx+1,cy+1))*.25f;
             }
-            sum[k][size_t(y)*dw[k]+x]=v;
+        float eta[LOOK_LEVELS];
+        lookBloomWeights(bloom,eta);
+        for (int k=LOOK_LEVELS-1;k>=0;--k) {
+            sum[k].assign(size_t(dw[k])*dh[k],gray(0.f));
+            for (int y=0;y<dh[k];++y) for (int x=0;x<dw[k];++x) {
+                V v=level[k][size_t(y)*dw[k]+x]*eta[k];
+                if (k+1<LOOK_LEVELS) {
+                    const float fx=(x+.5f)*.5f-.5f, fy=(y+.5f)*.5f-.5f;
+                    V u=gray(0.f);
+                    for (int j=-1;j<=1;++j) for (int i=-1;i<=1;++i)
+                        u=u+bilinear(sum[k+1],dw[k+1],dh[k+1],fx+i*.5f,fy+j*.5f)*((i?1.f:2.f)*(j?1.f:2.f));
+                    v=v+u*(1.f/16.f);
+                }
+                sum[k][size_t(y)*dw[k]+x]=v;
+            }
         }
+        for (int y=0;y<h;++y) for (int x=0;x<w;++x)
+            d[size_t(y)*w+x]=d[size_t(y)*w+x]+bilinear(sum[0],dw[0],dh[0],(x+.5f)*.5f-.5f,(y+.5f)*.5f-.5f);
     }
-    for (int y=0;y<h;++y) for (int x=0;x<w;++x) {
-        const V v=d[size_t(y)*w+x]+bilinear(sum[0],dw[0],dh[0],(x+.5f)*.5f-.5f,(y+.5f)*.5f-.5f);
-        float* o=out+3*(size_t(y)*w+x);
-        o[0]=v.x; o[1]=v.y; o[2]=v.z;
-    }
-    return state[0]*gain;
+    for (size_t i=0;i<n;++i) { out[3*i]=d[i].x; out[3*i+1]=d[i].y; out[3*i+2]=d[i].z; }
 }
 
 // Adds the CPU accumulation (sums and sample counts) to the caller's buffers (float4 per pixel).

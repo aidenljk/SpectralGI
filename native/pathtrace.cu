@@ -344,17 +344,20 @@ SG void giScratchAdd(ReservoirGI& r,V c) {
 // The primary surface a reservoir belongs to: point and BSDF (for other pixels' MIS weights).
 SG void giHome(ReservoirGI& r,V p,const Bsdf& m) {
     r.x1=p.x; r.y1=p.y; r.z1=p.z; r.n1g=octPack(m.ng); r.n1s=octPack(m.ns);
-    r.diffuse1=pack8(m.diffuse,m.translucency); r.f01=pack8(m.f0,sqrtf(fmaxf(m.alpha,0.f)));
+    // translucency <= .5 (decodeSpec); a leaf (Bsdf::leaf) is marked by + .5
+    r.diffuse1=pack8(m.diffuse,m.translucency+(m.leaf?.5f:0.f)); r.f01=pack8(m.f0,sqrtf(fmaxf(m.alpha,0.f)));
 }
 // The BSDF of a reservoir's x1 as other pixels evaluate it (8-bit parameters, seen from `eye`: the camera of the frame
 // that wrote it). The same function gives the stored target, so every MIS weight uses one target function per input.
 SG Scatter giHomeScatter(const ReservoirGI& r,V eye) {
     Scatter v; v.medium=false; v.g=0.f;
     float t,a;
-    v.bsdf.diffuse=unpack8(r.diffuse1,t); v.bsdf.translucency=t;
+    v.bsdf.diffuse=unpack8(r.diffuse1,t);
+    v.bsdf.leaf=t>.502f; v.bsdf.translucency=v.bsdf.leaf?t-.5f:t;
     v.bsdf.f0=unpack8(r.f01,a); v.bsdf.alpha=a*a;
     v.bsdf.ng=octUnpack(r.n1g); v.bsdf.ns=octUnpack(r.n1s);
     v.wo=unit(eye-vec(r.x1,r.y1,r.z1));
+    if(v.bsdf.leaf && dot3(v.bsdf.ns,v.wo)<0.f) v.bsdf.ns=-v.bsdf.ns;
     v.bsdf.pSpec=specularProbability(v.bsdf.diffuse,v.bsdf.f0,dot3(v.bsdf.ns,v.wo));
     return v;
 }
@@ -594,11 +597,13 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
             vertex.wo=-dir;
             vertex.bsdf=makeBsdf(s,vertex.wo);
             // ReSTIR GI: the primary vertex's continuation reached x2 straight (no interface, no medium vertex) on a plain
-            // opaque surface whose shading normal needs no fallback for this direction: a GI sample (see giIntegrand)
+            // opaque surface whose shading normal needs no fallback for this direction: a GI sample (see giIntegrand).
+            // Not a leaf: its outgoing diffuse light is reflection or transmission depending on the side of the leaf a
+            // receiver is on, not a function of coupling(ns.wo) alone (reconnection would not be exact).
             if(giState==1) {
                 giState=3;
                 const float side=dot3(vertex.wo,s.ng)>=0.f?1.f:-1.f;
-                if(scatterCount==1 && chain==0 && !bent && !entered && !transmissive(s.material) && dot3(s.ns*side,vertex.wo)>1e-4f) {
+                if(scatterCount==1 && chain==0 && !bent && !entered && !transmissive(s.material) && !s.leaf && dot3(s.ns*side,vertex.wo)>1e-4f) {
                     ReservoirGI& r=params.giCandidate[pixel];
                     const V span=p-prevPos;
                     const float d2=dot3(span,span);
@@ -651,7 +656,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                 if(split) demod->caustic=true;
             }
             // Optional artistic floor (off in reference mode) so sealed caves are not pure black.
-            if(!scatterCount && !strict && params.camera[C_AMBIENT]>0.f)   // < 0: eye model, no ambient floor
+            if(!scatterCount && !strict && params.camera[C_AMBIENT]>0.f)   // (< 0 in old eye-model snapshots)
                 c=c+diffuseIrradianceBrdf(m,nv)*vec(.80f,.90f,1.10f)*(PI*params.camera[C_AMBIENT]);
             c=throughput*c;
             if(giVertex) giScratchAdd(params.giCandidate[pixel],c);   // caustic photons on x2's diffuse lobe: the GI sample's
@@ -1539,26 +1544,19 @@ SG void writeOutputDepth(int at,unsigned x,unsigned y,int ow,int oh) {
     params.outputDepth[at]=z;
 }
 // Filmic shoulder with a neutral white point and sRGB; premultiplied alpha (the composite blends ONE,
-// ONE_MINUS_SRC_ALPHA). With the eye model the colour goes through its adaptation state (no glare in this fallback).
+// ONE_MINUS_SRC_ALPHA). Fallback of post.cu's display (no light look here).
 SG unsigned displayColor(V c,float alpha) {
-    const float* s=params.exposure;
-    const bool eye=eyeModel() && params.camera[C_MANUAL]<=0.f && s && s[11]>.5f;
-    const V d=eye?eyeDisplayLinear(c,s)*exp2f(params.camera[C_EV]):c*exposureValue();
+    const V d=c*exposureValue();
     const float a=sat(alpha);
     return __float2uint_rn(a*255.f)<<24 | __float2uint_rn(filmEncode(d.z)*a*255.f)<<16 |
            __float2uint_rn(filmEncode(d.y)*a*255.f)<<8 | __float2uint_rn(filmEncode(d.x)*a*255.f);
 }
-// Center-weighted log-luminance histogram over a sparse 1/16 pixel subset of a width x height image, plus the
-// photopic / scotopic sums of the eye model.
+// Center-weighted log-luminance histogram over a sparse 1/16 pixel subset of a width x height image.
 SG void meter(uint3 id,V c,int width,int height) {
     if(!params.histogram || (id.x&3u) || (id.y&3u)) return;
     const float Y=luminance(c);
     float cx=(id.x+.5f)/width-.5f, cy=(id.y+.5f)/height-.5f;
     atomicAdd(params.histogram+exposureBin(log2f(fmaxf(Y,1e-12f))),cx*cx+cy*cy<.09f?3u:1u);
-    if(Y>0.f && eyeModel()) {   // only the eye model reads them (same-address atomics are not free)
-        atomicAdd(reinterpret_cast<float*>(params.histogram+EXPOSURE_BINS+2),Y);
-        atomicAdd(reinterpret_cast<float*>(params.histogram+EXPOSURE_BINS+3),eyeScotopic(c));
-    }
 }
 extern "C" __global__ void __raygen__resolve() {
     uint3 id=optixGetLaunchIndex();
@@ -1666,25 +1664,17 @@ extern "C" __global__ void __raygen__resolve() {
 }
 // Runs once after the frame: robust mean of the 45..97th percentile in log2 space,
 // partial adaptation (dark scenes end ~1 stop darker than daylight), asymmetric speed.
-// (Fallback for post.cu's exposure kernel; the eye model steps at a nominal 60 Hz here.)
+// (Fallback for post.cu's exposure kernel.)
 extern "C" __global__ void __raygen__exposure() {
     unsigned* bins=params.histogram;
     float* state=params.exposure;
     if(!bins || !state) return;
     if(bins[EXPOSURE_BINS+1]) state[2]=float(bins[EXPOSURE_BINS])/float(bins[EXPOSURE_BINS+1]);
-    const float sumY=reinterpret_cast<float*>(bins)[EXPOSURE_BINS+2], sumS=reinterpret_cast<float*>(bins)[EXPOSURE_BINS+3];
     bins[EXPOSURE_BINS]=bins[EXPOSURE_BINS+1]=bins[EXPOSURE_BINS+2]=bins[EXPOSURE_BINS+3]=0u;
     float average,bright;
     const bool ok=exposureMean(bins,average,bright);
     for(int i=0;i<EXPOSURE_BINS;++i) bins[i]=0u;
     if(!ok) return;
-    if(eyeModel()) {
-        eyeUpdate(state,average,sumY>0.f?sumS/sumY:2.5f,1.f/60.f);
-        state[0]*=exp2f(params.camera[C_EV]);
-        state[1]=exp2f(average);
-        return;
-    }
-    state[11]=0.f;
     float target=clampf(log2f(.30f)-.70f*average+params.camera[C_EV],-4.f,7.f);
     float now=state[0]>0.f?log2f(state[0]):target;
     if(!(now==now) || now>9.f) now=target;
@@ -1692,30 +1682,6 @@ extern "C" __global__ void __raygen__exposure() {
     state[0]=exp2f(now);
     state[1]=exp2f(average);
 }
-// Eye model: how much of the sun's (moon's) disc the eye sees (glare veil in post.cu). EYE_KEY_RAYS threads, one ray
-// each toward a stratified point of the disc, seeing the scene as light does (foliage gaps let the sun through).
-// Writes the key light's irradiance and direction (thread 0) and one visibility per ray into the exposure state.
-extern "C" __global__ void __raygen__eyeKey() {
-    float* s=params.exposure;
-    const unsigned i=optixGetLaunchIndex().x;
-    if(!s || i>=unsigned(EYE_KEY_RAYS)) return;
-    const KeyLight k=keyLight();
-    const bool up=k.sun?k.dir.y>-.015f:k.dir.y>0.f;
-    if(i==0) {
-        const V E=up && params.camera[C_UNDERWATER]<=.5f?k.E:gray(0.f);
-        s[12]=E.x; s[13]=E.y; s[14]=E.z; s[16]=k.dir.x; s[17]=k.dir.y; s[18]=k.dir.z;
-    }
-    float seen=0.f;
-    if(up && params.camera[C_UNDERWATER]<=.5f) {
-        const float r=sqrtf((i+.5f)/EYE_KEY_RAYS)*sqrtf(2.f*k.oneMinusCos), phi=2.39996323f*i;
-        const Frame f=frameOf(k.dir);
-        const V d=unit(toWorld(f,vec(r*cosf(phi),r*sinf(phi),1.f)));
-        const Hit h=trace(cameraOrigin(),d,FAR_RAY,OPTIX_RAY_FLAG_NONE,RAY_LIGHT);
-        seen=h.t<0.f?1.f:0.f;
-    }
-    s[20+i]=seen;
-}
-
 extern "C" __global__ void __raygen__display() {
     uint3 id=optixGetLaunchIndex();
     if(params.dlssOutput) {

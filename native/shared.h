@@ -20,15 +20,14 @@ constexpr float LIGHT_CELL = 4.f;
 constexpr int CAMERA_FLOATS = 32;
 constexpr int ENV_W = 128, ENV_H = 64;           // Lat-long environment used for lighting.
 constexpr int ENV_CDF = ENV_W*ENV_H + 2*ENV_H + 1;
-// Log2-luminance histogram (radiance units) over EXPOSURE_EV_MIN .. +SPAN: wide enough for a moonless night (eye
-// model) and the sun's glints. Two diagnostic counters follow the bins, then two float sums (photopic, scotopic
-// luminance of the metered pixels: the S/P ratio of the eye model).
+// Log2-luminance histogram (radiance units) over EXPOSURE_EV_MIN .. +SPAN: wide enough for any night and the sun's
+// glints. Two diagnostic counters follow the bins, then two spare slots.
 constexpr int EXPOSURE_BINS = 128;
 constexpr float EXPOSURE_EV_MIN = -36.f, EXPOSURE_EV_SPAN = 42.f;
 constexpr int EXPOSURE_SLOTS = EXPOSURE_BINS + 4;
-// Eye model state (optics.cuh eyeUpdate): 32 floats; [12..14] visible key-light irradiance, [16..18] its direction,
-// [20..31] visibility of 12 rays toward the key disc (__raygen__eyeKey). Glare pyramid levels (post.cu).
-constexpr int EYE_STATE_FLOATS = 32, EYE_KEY_RAYS = 12, EYE_GLARE_LEVELS = 9;
+// Exposure state (post.cu exposure): [0] exposure, [1] metered mean luminance, [2] mean history length (diagnostics).
+// Bloom pyramid levels of the light look (post.cu bloomSource / bloomDown / bloomUp).
+constexpr int EXPOSURE_STATE_FLOATS = 32, LOOK_LEVELS = 8;
 constexpr int WAVE_PHASES = 7;            // see wavePhases() below
 // A camera path segment queued by the primary pass (__raygen__camera) and traced by the walk pass
 // (__raygen__walk, one thread per start), so the walk does not carry the primary pass's state.
@@ -328,6 +327,7 @@ struct Params {
     int giNeighbours;           // spatial reuse: neighbours (giMode & 2)
     float giRadius;             // spatial radius (pixels)
     int foliageOff;             // tests (SPECTRALGI_FOLIAGE=0): leaf faces all tested by light rays (scene.cuh foliageTested)
+    int leafOff;                // tests (SPECTRALGI_LEAF=0): leaf texels scatter on their face plane (no leaf orientation)
 };
 // Floating-origin phase offsets of the procedural water waves (waterNormal in optics.cuh): with world = local + origin
 // the waves at a local point equal those at the world point if each sine gets the origin's phase, reduced mod 2 pi

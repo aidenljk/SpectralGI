@@ -13,6 +13,12 @@ struct Bsdf {
     float alpha;            // GGX alpha = roughness^2.
     float translucency;     // Fraction of the diffuse lobe transmitted (thin foliage).
     float pSpec;            // Lobe selection probability for the specular lobe.
+    // Foliage texel (scene.cuh leafNormal): ns is the plane of the leaf the texel stands for, not the face it is drawn
+    // on, and reflection / transmission are decided by that plane alone (same side of the leaf as wo: reflection,
+    // other side: transmission), whichever side of the face the light is on - a leaf block is a volume of leaves.
+    // ns is oriented towards wo by flipping (a two-sided leaf: the BSDF does not change with the sign of its normal),
+    // never by the fallback to ng. ng stays the face's normal for ray offsets and area densities.
+    bool leaf=false;
 };
 // value = f * |cos| on the shading normal; diffuse = the Lambert part of value.
 struct BsdfEval { V value; float pdf; V diffuse; };
@@ -63,20 +69,20 @@ SG BsdfEval evalBsdf(const Bsdf& m,V wo,V wi) {
     float pdf=0.f;
     float a2=m.alpha*m.alpha;
     V diffuseWeight=diffuseBrdf(m,nv,fabsf(nl));
-    if(gl>0.f && nl>0.f) {
+    if((gl>0.f || m.leaf) && nl>0.f) {
         V h=unit(wo+wi);
         float nh=sat(dot3(m.ns,h)), vh=sat(dot3(wo,h));
         float D=ggxD(nh,a2);
         diffuse=diffuseWeight*((1.f-m.translucency)*nl);
         value=schlick(m.f0,vh)*(D*smithVis(nl,nv,a2)*nl)+diffuse;
         pdf=m.pSpec*smithG1(nv,a2)*D/(4.f*nv)+(1.f-m.pSpec)*(1.f-m.translucency)*nl*(1.f/PI);
-    } else if(gl<0.f && nl<0.f && m.translucency>0.f) {
+    } else if((gl<0.f || m.leaf) && nl<0.f && m.translucency>0.f) {
         value=diffuse=diffuseWeight*(m.translucency*-nl);
         pdf=(1.f-m.pSpec)*m.translucency*-nl*(1.f/PI);
     }
     // The specular lobe can propose directions that land in the transmission region;
     // its density there still belongs to the mixture.
-    if(!(gl>0.f && nl>0.f) && m.pSpec>0.f) {
+    if(!((gl>0.f || m.leaf) && nl>0.f) && m.pSpec>0.f) {
         V h=unit(wo+wi);
         float nh=dot3(m.ns,h);
         if(nh>0.f && dot3(wo,h)>0.f) pdf+=m.pSpec*smithG1(nv,a2)*ggxD(nh,a2)/(4.f*nv);
@@ -94,18 +100,18 @@ SG BsdfParts evalBsdfParts(const Bsdf& m,V wo,V wi) {
     BsdfParts r{0.f,0.f,0.f,0.f};
     const float a2=m.alpha*m.alpha;
     const float k=(28.f/(23.f*PI))*coupling(nv)*coupling(fabsf(nl));
-    if(gl>0.f && nl>0.f) {
+    if((gl>0.f || m.leaf) && nl>0.f) {
         V h=unit(wo+wi);
         float nh=sat(dot3(m.ns,h)), vh=sat(dot3(wo,h));
         float D=ggxD(nh,a2);
         r.spec=D*smithVis(nl,nv,a2)*nl; r.fres=pow5(1.f-vh);
         r.diff=k*(1.f-m.translucency)*nl;
         r.pdf=m.pSpec*smithG1(nv,a2)*D/(4.f*nv)+(1.f-m.pSpec)*(1.f-m.translucency)*nl*(1.f/PI);
-    } else if(gl<0.f && nl<0.f && m.translucency>0.f) {
+    } else if((gl<0.f || m.leaf) && nl<0.f && m.translucency>0.f) {
         r.diff=k*m.translucency*-nl;
         r.pdf=(1.f-m.pSpec)*m.translucency*-nl*(1.f/PI);
     }
-    if(!(gl>0.f && nl>0.f) && m.pSpec>0.f) {
+    if(!((gl>0.f || m.leaf) && nl>0.f) && m.pSpec>0.f) {
         V h=unit(wo+wi);
         float nh=dot3(m.ns,h);
         if(nh>0.f && dot3(wo,h)>0.f) r.pdf+=m.pSpec*smithG1(nv,a2)*ggxD(nh,a2)/(4.f*nv);

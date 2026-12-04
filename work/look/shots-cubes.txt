@@ -1,0 +1,3 @@
+cubes-noon|6000|fill 948 150 828 966 154 834 air;fill 950 150 830 952 152 832 oak_leaves[persistent=true];fill 956 150 830 958 152 832 stone;fill 962 150 830 964 152 832 moss_block;tp @s 957.5 151 842.5 180 8|30
+cubes-below|6000|tp @s 957.5 146 838.5 180 -35|25
+cubes-morning|2000|tp @s 957.5 151 842.5 180 8|30

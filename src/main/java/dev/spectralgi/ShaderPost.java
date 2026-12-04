@@ -36,8 +36,10 @@ import static org.lwjgl.opengl.GL33C.*;
 public final class ShaderPost {
     static boolean enabled = Settings.flag("shaderPackOn", false);
     static String packName = Settings.text("shaderPack", "");
-    // Offline renders: a per-job option (OfflineSettings.shaderPack), not a global switch.
-    private static ShaderPost active;
+    // Offline renders: a per-job choice (OfflineSettings.shaderPack): the real-time pack (its instance is shared) or any
+    // installed pack (its own instance, kept while jobs keep choosing it).
+    private static ShaderPost active, offlineActive;
+    private static String offlineLoaded = "";
     private static String loadedName = "", status = "";
     private static int loadedDimension = Integer.MIN_VALUE;
     private static boolean failed;
@@ -48,7 +50,8 @@ public final class ShaderPost {
     /** Forget the loaded pack (selection changed, resources reloaded). */
     static void reload() {
         if (active != null) active.destroy();
-        active = null; loadedName = ""; failed = false; status = "";
+        if (offlineActive != null) offlineActive.destroy();
+        active = null; offlineActive = null; loadedName = ""; offlineLoaded = ""; failed = false; status = "";
     }
 
     private static final class Program {
@@ -247,40 +250,47 @@ public final class ShaderPost {
         }
     }
 
-    /** RenderQueue.PostHook: a finished photo through the pack's tail on the render thread -> final-post.png (the render
-     *  goes on meanwhile). Nothing is written when no pack is active or it has nothing that works without depth. */
-    static void offlineImage(java.nio.file.Path file, int w, int h, float[] rgb, float exposure) {
-        if (!enabled || packName.isEmpty()) return;
+    /** RenderQueue.PostHook: a finished photo through the job's pack (pack: a name, or OfflineSettings.PACK_REALTIME for
+     *  the real-time pack) on the render thread -> final-post.png (the render goes on meanwhile). Nothing is written when
+     *  there is no such pack or it has nothing that works without depth. */
+    static void offlineImage(java.nio.file.Path file, int w, int h, float[] rgb, float exposure, String pack) {
+        String name = pack.equals(OfflineSettings.PACK_REALTIME) ? (enabled ? packName : "") : pack;
+        if (name.isEmpty()) return;
         float[] scaled = new float[w * h * 3];
         for (int i = 0; i < scaled.length; ++i) scaled[i] = Math.max(0, rgb[i]) * exposure;
         MinecraftClient.getInstance().execute(() -> {
             try {
-                int[] out = processImage(scaled, w, h);
+                int[] out = processImage(scaled, w, h, name);
                 if (out == null) return;
                 java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(w, h, java.awt.image.BufferedImage.TYPE_INT_RGB);
                 img.setRGB(0, 0, w, h, out, 0, w);
                 javax.imageio.ImageIO.write(img, "png", file.toFile());
-                SpectralClient.LOG.info("Shader pack {}: wrote {}", packName, file);
+                SpectralClient.LOG.info("Shader pack {}: wrote {}", name, file);
             } catch (Exception | LinkageError e) {
-                SpectralClient.LOG.warn("Shader pack {}: offline post-processing failed", packName, e);
+                SpectralClient.LOG.warn("Shader pack {}: offline post-processing failed", name, e);
             }
         });
     }
 
     /** Offline: the pack's tail (without depth readers) on a linear HDR image (exposure applied: 1 = white), written to an
-     *  sRGB RGBA8 image. Render thread only. Returns null if no pack is active or it has nothing to run. */
-    static int[] processImage(float[] rgb, int w, int h) throws Exception {
-        if (!enabled || packName.isEmpty()) return null;
-        MinecraftClient client = MinecraftClient.getInstance();
-        if (active == null || !loadedName.equals(packName)) {
-            reload();
-            active = new ShaderPost(ShaderPack.load(packName, 0));
-            loadedName = packName; loadedDimension = 0;
+     *  sRGB RGBA8 image with the pack `name`. Render thread only. Returns null if it has nothing to run. */
+    static int[] processImage(float[] rgb, int w, int h, String name) throws Exception {
+        if (name.isEmpty()) return null;
+        ShaderPost post;
+        if (active != null && loadedName.equals(name)) post = active;          // the real-time instance
+        else {
+            if (offlineActive == null || !offlineLoaded.equals(name)) {
+                if (offlineActive != null) offlineActive.destroy();
+                offlineActive = null; offlineLoaded = "";
+                offlineActive = new ShaderPost(ShaderPack.load(name, 0));
+                offlineLoaded = name;
+            }
+            post = offlineActive;
         }
-        if (active.offlineTail.isEmpty()) return null;
-        int[] saved = active.saveState();
+        if (post.offlineTail.isEmpty()) return null;
+        int[] saved = post.saveState();
         int[] store = clientPixelStore();   // client-memory upload and readback below (see PIXEL_STORE)
-        SpectralClient.LOG.info("Shader pack {}: offline post-process {}x{} (GL pixel store found: {})", packName, w, h, java.util.Arrays.toString(store));
+        SpectralClient.LOG.info("Shader pack {}: offline post-process {}x{} (GL pixel store found: {})", name, w, h, java.util.Arrays.toString(store));
         int source = glGenTextures(), target = glGenTextures(), targetFbo = glGenFramebuffers();
         try {
             FloatBuffer data = MemoryUtil.memAllocFloat(w * h * 3);
@@ -295,7 +305,7 @@ public final class ShaderPost {
             filter(GL_NEAREST);
             glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
-            active.runOffline(source, targetFbo, w, h);
+            post.runOffline(source, targetFbo, w, h);
             ByteBuffer pixels = MemoryUtil.memAlloc(w * h * 4);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, targetFbo);
             glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
@@ -308,7 +318,7 @@ public final class ShaderPost {
             return out;
         } finally {
             glDeleteFramebuffers(targetFbo); glDeleteTextures(source); glDeleteTextures(target);
-            active.restoreState(saved);
+            post.restoreState(saved);
             restorePixelStore(store);   // after restoreState (it rebinds the pack buffer it saved: the same one)
         }
     }

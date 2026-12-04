@@ -36,8 +36,8 @@ final class MoreScreen extends Screen {
         toggle(right, y, column, () -> Lang.text("spectralgi.more.self_shadow", ScreenTexts.onOrOff(LiveEntities.selfShadow)),
                () -> { LiveEntities.selfShadow = !LiveEntities.selfShadow; Settings.put("selfShadow", LiveEntities.selfShadow); });
         y += row;
-        toggle(left, y, column, () -> Lang.text("spectralgi.more.eye", ScreenTexts.onOrOff(CameraFrame.eyeModel)),
-               () -> { CameraFrame.eyeModel = !CameraFrame.eyeModel; Settings.put("eyeModel", CameraFrame.eyeModel); });
+        toggle(left, y, column, () -> Lang.text("spectralgi.more.look", ScreenTexts.onOrOff(CameraFrame.lightLook)),
+               () -> { CameraFrame.lightLook = !CameraFrame.lightLook; Settings.put("lightLook", CameraFrame.lightLook); });
         addDrawableChild(ButtonWidget.builder(Lang.text("spectralgi.more.pack_reload"), b -> ShaderPost.reload())
                 .dimensions(right, y, column, 20).build());
         y += row;

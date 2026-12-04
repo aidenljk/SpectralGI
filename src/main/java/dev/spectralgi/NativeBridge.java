@@ -120,10 +120,12 @@ public final class NativeBridge {
     public static native void hdri(String path);
     /** Most recent adapted exposure multiplier (0 before the first frame completes). */
     public static native float exposure();
-    /** Human eye model for offline PNGs (CPU, no renderer needed): rgb (3 floats per pixel, linear radiance) -> out
-     *  (display-relative linear, 1 = display white): adaptation, rod vision, glare. state: null for a still (steady
-     *  state) or 32 floats carried across video frames, advanced by dt seconds. Returns the effective exposure. */
-    public static native float eyeImage(float[] rgb, int w, int h, float degPerPx, float ev, float[] out, float[] state, float dt);
+    /** Light look of the real-time display (post-process): bloom strength of strong light, night look of weak light
+     *  (0 = off each). No renderer needed; applies from the next frame. */
+    public static native void look(float bloom, float night);
+    /** The same light look for offline PNGs (CPU, no renderer needed): rgb (3 floats per pixel, linear radiance) at
+     *  `exposure` -> out (display-relative linear, 1 = display white). */
+    public static native void lookImage(float[] rgb, int w, int h, float exposure, float bloom, float night, float[] out);
     /** Emitters in the light-sampling table after the last render (diagnostics and tests). */
     public static native int lightCount();
     /** Mean temporal history length (frames) of the last resolved frame, for QA. */

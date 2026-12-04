@@ -56,6 +56,33 @@ final class OfflineSettingsScreen extends GameOptionsScreen {
     private static int next(int v, int[] values) { for (int i = 0; i < values.length; ++i) if (values[i] == v) return values[(i + 1) % values.length]; return values[0]; }
     private static float next(float v, float[] values) { for (int i = 0; i < values.length; ++i) if (Math.abs(values[i] - v) < 1e-6f) return values[(i + 1) % values.length]; return values[0]; }
 
+    /** Merge alpha choices (OfflineSettings.MERGE_ALPHAS): the next one after the nearest (old files hold .67 for 2/3). */
+    private static float nextAlpha(float v) {
+        float[] a = OfflineSettings.MERGE_ALPHAS;
+        int best = 0;
+        for (int i = 1; i < a.length; ++i) if (Math.abs(a[i] - v) < Math.abs(a[best] - v)) best = i;
+        return Math.abs(a[best] - v) < 5e-3f ? a[(best + 1) % a.length] : a[0];
+    }
+    static String alphaLabel(float v) {
+        if (Math.abs(v - 4f / 7f) < 1e-3f) return "4/7 (0.571)";
+        if (Math.abs(v - 2f / 3f) < 5e-3f) return "2/3 (0.667)";
+        return String.format("%.2f", v);
+    }
+    /** Shader pack choices for the PNGs: none, the real-time pack, then every pack in <game>/shaderpacks. */
+    private static String nextPack(String now) {
+        List<String> packs = new ArrayList<>();
+        packs.add(""); packs.add(OfflineSettings.PACK_REALTIME);
+        packs.addAll(ShaderPack.available());
+        if (!packs.contains(now)) packs.add(now);       // an imported job's pack that is not installed
+        return packs.get((packs.indexOf(now) + 1) % packs.size());
+    }
+    static String packLabel(String pack) {
+        if (pack.isEmpty()) return l("spectralgi.value.off");
+        if (pack.equals(OfflineSettings.PACK_REALTIME)) return l("spectralgi.offline.shader_pack.realtime");
+        String name = pack.replaceAll("(?i)\\.zip$", "");
+        return name.length() > 16 ? name.substring(0, 15) + "\u2026" : name;
+    }
+
     /** Label of the integrator choice of a job (Adaptive or the manual integrator). */
     static String integratorLabel(OfflineSettings s) {
         return s.adaptive ? l(s.adaptiveMerging ? "spectralgi.integrator.ADAPTIVE" : "spectralgi.integrator.ADAPTIVE_UNBIASED")
@@ -128,7 +155,7 @@ final class OfflineSettingsScreen extends GameOptionsScreen {
         }
         if (merging) {
             tune.add(option("merge_radius", e -> String.format("%.3f", e.mergeRadius), e -> e.mergeRadius = next(e.mergeRadius, new float[]{.01f, .02f, .05f, .1f, .2f, .5f})));
-            tune.add(option("merge_alpha", e -> String.format("%.2f", e.mergeAlpha), e -> e.mergeAlpha = next(e.mergeAlpha, new float[]{.5f, .67f, .75f, .9f})));
+            tune.add(option("merge_alpha", e -> alphaLabel(e.mergeAlpha), e -> e.mergeAlpha = nextAlpha(e.mergeAlpha)));
         }
         if (manual && in == OfflineSettings.Integrator.MLT)
             tune.add(option("large_step", e -> String.format("%.2f", e.largeStep), e -> e.largeStep = next(e.largeStep, new float[]{.1f, .2f, .3f, .5f})));
@@ -163,8 +190,8 @@ final class OfflineSettingsScreen extends GameOptionsScreen {
         out.add(option("fps", e -> "" + e.fps, e -> e.fps = next(e.fps, new int[]{24, 25, 30, 48, 60})));
         out.add(option("exr", e -> on(e.exr), e -> e.exr = !e.exr));
         out.add(option("png", e -> on(e.png), e -> e.png = !e.png));
-        out.add(option("eye", e -> on(e.eye), e -> e.eye = !e.eye));
-        out.add(option("shader_pack", e -> on(e.shaderPack), e -> e.shaderPack = !e.shaderPack));
+        out.add(option("look", e -> on(e.look), e -> e.look = !e.look));
+        out.add(option("shader_pack", e -> packLabel(e.shaderPack), e -> e.shaderPack = nextPack(e.shaderPack)));
         out.add(option("seed", e -> "" + e.seed, e -> e.seed = e.seed % 16 + 1));
         section("output", out);
 

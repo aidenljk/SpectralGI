@@ -64,7 +64,8 @@ SG SpecEval evalLanes(const Scatter& v,const LaneWo& L,V wi,const Wavelengths& w
     for(int i=0;i<NW;++i) {
         if(!(mask&(1u<<i))) continue;
         Bsdf b=v.bsdf;
-        b.ns=dot3(L.nsRaw,L.wo[i])>1e-4f?L.nsRaw:b.ng;
+        if(b.leaf) b.ns=dot3(L.nsRaw,L.wo[i])>=0.f?L.nsRaw:-L.nsRaw;   // two-sided leaf (Bsdf::leaf)
+        else b.ns=dot3(L.nsRaw,L.wo[i])>1e-4f?L.nsRaw:b.ng;
         const BsdfParts p=evalBsdfParts(b,L.wo[i],wi);
         r.value.v[i]=(p.spec<=0.f && p.diff<=0.f)?0.f:p.spec*(p.fres+(1.f-p.fres)*L.f.v[i])+p.diff*L.d.v[i]*(1.f-L.f.v[i]);
         if(i==0) r.pdf=p.pdf;
