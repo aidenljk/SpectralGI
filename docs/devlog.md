@@ -1058,3 +1058,10 @@ JDK: `C:\Program Files\Java\jdk-25.0.5.0.3`. Scripts need `powershell -NoProfile
 - Known and not changed: surfaces under water keep their in-air Fresnel reflectance (f0 is not rescaled by the
   surrounding medium); block entities and particles are vanilla's (no traced shadows); light paths still split at a
   dispersive interface (under-water caustics are single-wavelength: a light-side reconnection would fix it).
+- Shader packs never see isEyeInWater = 1 for water (real time and offline): the traced frame already holds the water as
+  a medium, and a pack's own under-water fog on top absorbed the light twice (Complementary: the under-water promo render
+  came out nearly black). F8 after a failure retries; job imports are capped (200000 files, 32 GB).
+- Final checks of the sprint build (jar 69CE2394...): OpticsCheck PASS; Review3Test BDPT / VCM / MLT within 0.5% of PT;
+  CheckpointTest 139 -> 286 -> 600 samples, checkpoint removed; AdaptiveTest (15 s, median relative error per pixel):
+  room PT .045 / BPT .057 / VCM .066 / Adaptive .034, pool from above VCM .203 / Adaptive .0092, under water PT .456 /
+  VCM .207 / Adaptive .017; reconnection off / on (60 s, 640x360): coast relMSE .0409 / .0231, lake .0139 / .0051.
