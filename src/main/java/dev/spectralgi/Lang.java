@@ -34,7 +34,12 @@ public final class Lang {
         if (fallback == null) fallback = read("en_us");
         String code = "en_us";
         try { code = MinecraftClient.getInstance().getLanguageManager().getLanguage(); } catch (RuntimeException ignored) {}
-        if (!code.equals(loaded)) { table = read(code); loaded = code; }
+        if (!code.equals(loaded)) {
+            table = read(code);
+            // other Chinese locales (zh_tw, zh_hk, lzh) read the Simplified Chinese table rather than English
+            if (table.isEmpty() && (code.startsWith("zh") || code.equals("lzh"))) table = read("zh_cn");
+            loaded = code;
+        }
         String pattern = table.getOrDefault(key, fallback.getOrDefault(key, key));
         Object[] plain = new Object[args.length];
         for (int i = 0; i < args.length; ++i) plain[i] = args[i] instanceof Text t ? t.getString() : args[i];

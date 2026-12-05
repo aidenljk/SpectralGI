@@ -96,6 +96,34 @@ public final class NativeBridge {
         }
         System.load(dll.toString());
         libraryLoaded = true;
+        prune(cache);
+    }
+
+    /**
+     * Removes the extracted natives of other builds next to this one (each build's files live in a folder named by
+     * the SHA-256 of its renderer DLL: ~135 MB per build, and nothing ever removed them). Background, best effort:
+     * a folder another running game holds open keeps its locked DLLs and is tried again next time.
+     */
+    private static void prune(Path current) {
+        Thread t = new Thread(() -> {
+            Path root = current.getParent();
+            try (var list = Files.list(root)) {
+                for (Path dir : (Iterable<Path>) list::iterator) {
+                    String name = dir.getFileName().toString();
+                    if (dir.equals(current) || !Files.isDirectory(dir) || !name.matches("[0-9a-f]{64}")) continue;
+                    boolean empty = true;
+                    try (var files = Files.list(dir)) {
+                        for (Path f : (Iterable<Path>) files::iterator) {
+                            try { if (Files.isRegularFile(f)) Files.delete(f); else empty = false; } catch (IOException e) { empty = false; }
+                        }
+                    }
+                    if (empty) Files.deleteIfExists(dir);
+                }
+            } catch (IOException | RuntimeException ignored) {}
+        }, "SpectralGI native cache");
+        t.setDaemon(true);
+        t.setPriority(Thread.MIN_PRIORITY);
+        t.start();
     }
 
     private static byte[] resource(String name) throws IOException {

@@ -152,7 +152,7 @@ public final class SpectralClient {
         boolean f8 = GLFW.glfwGetKey(client.getWindow().getHandle(), GLFW.GLFW_KEY_F8) == GLFW.GLFW_PRESS;
         if (f8 && !toggleDown && client.currentScreen == null) {
             enabled = !enabled;
-            if (client.player != null) client.player.sendMessage(Text.literal("Spectral GI " + (enabled ? "ON" : "OFF")), true);
+            if (client.player != null) client.player.sendMessage(Lang.text(enabled ? "spectralgi.toggle.on" : "spectralgi.toggle.off"), true);
         }
         toggleDown = f8;
         boolean f9 = GLFW.glfwGetKey(client.getWindow().getHandle(), GLFW.GLFW_KEY_F9) == GLFW.GLFW_PRESS;
@@ -267,7 +267,7 @@ public final class SpectralClient {
         } catch (LinkageError | RuntimeException e) {
             failed = true;
             LOG.error("Spectral GI failed. Vanilla rendering remains available.", e);
-            if (client.player != null) client.player.sendMessage(Text.literal("Spectral GI: " + e.getMessage()), false);
+            if (client.player != null) client.player.sendMessage(Lang.text("spectralgi.error", String.valueOf(e.getMessage())), false);
         }
     }
 

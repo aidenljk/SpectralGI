@@ -1,5 +1,9 @@
 {
   "spectralgi.settings.title": "Spectral GI 光线追踪",
+  "spectralgi.toggle.on": "Spectral GI 已开启",
+  "spectralgi.toggle.off": "Spectral GI 已关闭",
+  "spectralgi.error": "Spectral GI：%s",
+  "spectralgi.pack.message": "光影包：%s",
   "spectralgi.settings.denoiser": "降噪器：%s",
   "spectralgi.denoiser.off": "关",
   "spectralgi.denoiser.optix": "OptiX",

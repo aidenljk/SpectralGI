@@ -1,5 +1,9 @@
 {
   "spectralgi.settings.title": "Spectral GI",
+  "spectralgi.toggle.on": "Spectral GI ON",
+  "spectralgi.toggle.off": "Spectral GI OFF",
+  "spectralgi.error": "Spectral GI: %s",
+  "spectralgi.pack.message": "Shader pack: %s",
   "spectralgi.settings.denoiser": "Denoiser: %s",
   "spectralgi.denoiser.off": "Off",
   "spectralgi.denoiser.optix": "OptiX",

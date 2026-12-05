@@ -281,7 +281,7 @@ public final class ShaderPost {
             failed = true;
             status = "failed: " + e.getMessage();
             SpectralClient.LOG.error("Shader pack {} failed", packName, e);
-            if (client.player != null) client.player.sendMessage(net.minecraft.text.Text.literal("Shader pack: " + status), false);
+            if (client.player != null) client.player.sendMessage(Lang.text("spectralgi.pack.message", status), false);
         }
     }
 
