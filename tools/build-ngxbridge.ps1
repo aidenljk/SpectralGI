@@ -1,12 +1,16 @@
 # Builds native/ngxbridge.dll (DLSS Ray Reconstruction bridge) with a portable MSVC toolchain and copies it,
 # together with NVIDIA's nvngx_dlssd.dll, into the mod's native resources.
 param(
-    [string]$Msvc = "$PSScriptRoot\..\..\..\work\msvc",
-    [string]$Dlss = "$PSScriptRoot\..\..\..\work\sdk\dlss-310.9.16",   # DLSS 4.5 RR (preset F); the 310.5.3 SDK stays in work\sdk\dlss
-    [string]$CudaRoot = "$PSScriptRoot\..\..\..\work\sdk\cuda"
+    [string]$Msvc,       # portable MSVC with setup_x64.bat (default: <deps>\msvc)
+    [string]$Dlss,       # DLSS SDK 310.9.16: DLSS 4.5 Ray Reconstruction, preset F (default: <deps>\sdk\dlss-310.9.16)
+    [string]$CudaRoot    # CUDA headers and cuda.lib (default: <deps>\sdk\cuda)
 )
 $ErrorActionPreference = 'Stop'
-$root = Resolve-Path "$PSScriptRoot\.."
+. (Join-Path $PSScriptRoot 'Env.ps1')
+if (!$Msvc) { $Msvc = Join-Path $SgiDeps 'msvc' }
+if (!$Dlss) { $Dlss = Join-Path $SgiDeps 'sdk\dlss-310.9.16' }
+if (!$CudaRoot) { $CudaRoot = Join-Path $SgiDeps 'sdk\cuda' }
+$root = $SgiRepo
 $out = Join-Path $root 'src\main\resources\native\windows-x86_64'
 $obj = Join-Path $root 'build\ngxbridge'
 New-Item -ItemType Directory -Force $obj | Out-Null

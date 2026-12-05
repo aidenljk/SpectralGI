@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sys
 import time
 import urllib.request
 import zipfile
@@ -149,8 +150,12 @@ def prepare(root, cache, scratch):
 
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument('instance', type=Path)
-    cli.add_argument('--cache', type=Path, default=Path(os.environ['APPDATA']) / '.minecraft')
-    cli.add_argument('--scratch', type=Path, required=True)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    import sgienv
+    cli.add_argument('instance', type=Path, nargs='?', default=sgienv.instance(),
+                     help='instance folder (default: instance in local.properties)')
+    cli.add_argument('--cache', type=Path, default=Path(os.environ['APPDATA']) / '.minecraft',
+                     help='an existing launcher directory whose verified files are reused instead of downloaded')
+    cli.add_argument('--scratch', type=Path, default=sgienv.deps() / 'instance-downloads')
     args = cli.parse_args()
     prepare(args.instance.resolve(), args.cache.resolve(), args.scratch.resolve())

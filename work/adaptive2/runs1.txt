@@ -1,9 +1,0 @@
-# batch 1: where does the variance come from (640x360, 60 s)
-cellar-base|..\promo2\cellar.job|..\promo2\capture7\cellar.sgscene|60|640|360|
-cellar-nofog|nofog.job|..\promo2\capture7\cellar.sgscene|60|640|360|
-coast-base|..\promo2\photo.job|..\promo\capture2\coast-113400.sgscene|60|640|360|
-coast-l2|..\promo2\photo.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_LIGHT_SCALE=2
-coast-l05|..\promo2\photo.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_LIGHT_SCALE=0.5
-coast-nowd|nowd.job|..\promo\capture2\coast-113400.sgscene|60|640|360|
-lake-base|..\promo2\photo.job|..\promo2\capture4\lake2.sgscene|60|640|360|
-lake-l2|..\promo2\photo.job|..\promo2\capture4\lake2.sgscene|60|640|360|SPECTRALGI_LIGHT_SCALE=2

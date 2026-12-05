@@ -7,17 +7,21 @@ param(
     [string]$OutFile
 )
 $ErrorActionPreference = 'Stop'
-$project = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$sdk = Join-Path $project '..\..\work\sdk'
+. (Join-Path $PSScriptRoot 'Env.ps1')
+$project = $SgiRepo
+$sdk = Join-Path $SgiDeps 'sdk'
 if (!$OptixRoot) { $OptixRoot = Join-Path $sdk 'optix' }
 if (!$CudaRoot) { $CudaRoot = Join-Path $sdk 'cuda' }
+if (!$Jdk) { $Jdk = $SgiJdk }
 if (!$Jdk) {
     $settings = (& java -XshowSettings:properties -version 2>&1 | Out-String)
     if ($settings -match '(?m)^\s*java.home\s*=\s*(.+)$') { $Jdk = $Matches[1].Trim() }
 }
+if (!$Compiler) { $Compiler = Get-SgiSetting 'gxx' }
 if (!$Compiler) {
     $found = Get-Command 'g++.exe' -ErrorAction SilentlyContinue
-    $Compiler = if ($found) { $found.Source } else { 'D:\Program Files\RedPanda-Cpp\mingw64\bin\g++.exe' }
+    if (!$found) { throw 'MinGW-w64 g++ not found: put it on PATH, pass -Compiler or set gxx in local.properties.' }
+    $Compiler = $found.Source
 }
 if (!$OutFile) { $OutFile = Join-Path $project 'src\main\resources\native\windows-x86_64\spectralgi.dll' }
 $includeDirs = @((Join-Path $OptixRoot 'include'), (Join-Path $CudaRoot 'include'), (Join-Path $Jdk 'include'), (Join-Path $Jdk 'include\win32'))

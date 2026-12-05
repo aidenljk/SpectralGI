@@ -1,9 +1,0 @@
-# batch 9: wavelength splitting everywhere, with / without common random numbers
-coast-s2crn-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_WAVE_SPLIT=2
-aqua-s2crn-s1|all-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_WAVE_SPLIT=2
-coast-s2crn-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_WAVE_SPLIT=2
-aqua-s2crn-s2|all-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_WAVE_SPLIT=2
-coast-s2ind-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_WAVE_SPLIT=2;SPECTRALGI_WAVE_CRN=0
-aqua-s2ind-s1|all-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_WAVE_SPLIT=2;SPECTRALGI_WAVE_CRN=0
-coast-s2ind-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_WAVE_SPLIT=2;SPECTRALGI_WAVE_CRN=0
-aqua-s2ind-s2|all-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_WAVE_SPLIT=2;SPECTRALGI_WAVE_CRN=0

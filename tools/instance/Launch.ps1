@@ -1,4 +1,6 @@
-# Launch this isolated Fabric instance. Its local player is intended for single player.
+# Launches the isolated Fabric development instance with a local single-player profile.
+# Works from the repository (the instance is found through local.properties, see tools/Env.ps1) and as a copy
+# placed in the instance folder itself, next to runtime\ (Play.cmd starts that copy).
 [CmdletBinding()]
 param(
     [switch]$Qa,
@@ -14,7 +16,8 @@ param(
     [string[]]$JvmOption = @()
 )
 $ErrorActionPreference = 'Stop'
-$instancePath = $PSScriptRoot
+if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'runtime')) { $instancePath = $PSScriptRoot }
+else { . (Join-Path $PSScriptRoot '..\Env.ps1'); $instancePath = $SgiInstance }
 $gamePath = Join-Path $instancePath '.minecraft'
 if ($GameDirectory) { $gamePath = (Resolve-Path -LiteralPath $GameDirectory).Path }
 $runtimePath = Join-Path $instancePath 'runtime'

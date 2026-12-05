@@ -2,6 +2,10 @@
 import argparse
 from pathlib import Path
 import shutil
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import sgienv
 from create_atrium import fresh_level, write_function, write_json
 
 
@@ -30,6 +34,6 @@ def install(game, instance):
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("game",type=Path)
-    p.add_argument("--instance",type=Path,default=Path(__file__).resolve().parents[3]/"Spectral-1.21.1")
+    p.add_argument("--instance",type=Path,default=sgienv.instance())
     args=p.parse_args()
     install(args.game,args.instance)

@@ -1,7 +1,0 @@
-# batch 6: footprint-widened merge radius (default on) and volume scale 6 (new default)
-aqua-fp-s1|nodisp-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|
-aqua-fp-s2|nodisp-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|
-aqua-fpoff-s1|nodisp-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_FOOTPRINT=0
-aqua-fpoff-s2|nodisp-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_FOOTPRINT=0
-coast-fp-s1|nowd-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|
-coast-fp-s2|nowd-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|

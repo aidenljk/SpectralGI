@@ -1,5 +1,0 @@
-# batch 12: split everywhere + CRN + cheap lanes (no connections at branch-only vertices)
-coast-lane-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_WAVE_SPLIT=2
-aqua-lane-s1|all-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_WAVE_SPLIT=2
-coast-lane-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_WAVE_SPLIT=2
-aqua-lane-s2|all-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_WAVE_SPLIT=2

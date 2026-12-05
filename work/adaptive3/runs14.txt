@@ -1,5 +1,0 @@
-# batch 14: reconnection with camera-relative Newton, deferred visibility, lane masks
-coast-q0-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=0
-coast-q0-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=0
-coast-q1-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=1
-coast-q1-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_RECONNECT=1

@@ -1,6 +1,6 @@
 """Compile the Fabric 1.21.1 mod against named Yarn, then remap it to production intermediary names.
 
-Use Python 3.10+ and a JDK 21+. The adjacent Spectral-1.21.1 installation supplies the game and
+Use Python 3.10+ and a JDK 21+. The development instance (see sgienv.py) supplies the game and
 classpath. The compiler downloads pinned public Fabric mapping and remapper artifacts into the cache.
 """
 import argparse
@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 from urllib.request import urlopen
 from zipfile import ZipFile, ZIP_DEFLATED
+
+import sgienv
 
 ROOT = Path(__file__).resolve().parents[1]
 FABRIC = "https://maven.fabricmc.net/net/fabricmc/"
@@ -48,9 +50,9 @@ def via_argfile(tool, arguments, cwd):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--instance", type=Path, default=ROOT.parent / "Spectral-1.21.1")
-    p.add_argument("--cache", type=Path, default=Path(tempfile.gettempdir()) / "spectralgi-1.21.1-build")
-    p.add_argument("--jdk", type=Path)
+    p.add_argument("--instance", type=Path, default=sgienv.instance())
+    p.add_argument("--cache", type=Path, default=sgienv.deps() / "java")
+    p.add_argument("--jdk", type=Path, default=sgienv.jdk())
     p.add_argument("--out", type=Path, default=ROOT / "build/libs/spectralgi-1.0.0.jar")
     p.add_argument("--deploy", action="store_true", help="also copy the result into this instance's mods directory")
     p.add_argument("--classes-only", action="store_true", help="development packaging before building native resources")

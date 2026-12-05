@@ -1,0 +1,22 @@
+SpectralGI
+Copyright 2026 The SpectralGI Authors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository contains source code only. Release builds of the mod bundle
+third-party runtime libraries that keep their own licenses and are not covered
+by the Apache License of this project:
+
+  * NVIDIA DLSS Ray Reconstruction (nvngx_dlssd.dll) and the NGX SDK loader
+    linked into ngxbridge.dll - NVIDIA RTX SDKs License.
+  * Intel Open Image Denoise, Intel Embree and oneTBB - Apache License 2.0.
+
+Their notices are reproduced in src/main/resources/THIRD_PARTY_NOTICES.txt,
+which is packed into every release jar.
+
+The device code is compiled against the NVIDIA OptiX 8.1 headers and the NVIDIA
+CUDA 12.9 headers, which the build downloads; neither is redistributed here.
+
+Minecraft is a trademark of Mojang Synergies AB. NVIDIA, RTX, OptiX and DLSS
+are trademarks of NVIDIA Corporation. SpectralGI is an independent project and
+is not affiliated with or endorsed by Mojang, Microsoft or NVIDIA.

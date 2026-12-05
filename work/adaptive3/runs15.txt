@@ -1,7 +1,0 @@
-# batch 15: forced all-PT tiles, coast 30 s: recon off / on / on without light split
-coast-f0-s1|f2-s1.job|..\promo\capture2\coast-113400.sgscene|30|640|360|SPECTRALGI_RECONNECT=0
-coast-f0-s2|f2-s2.job|..\promo\capture2\coast-113400.sgscene|30|640|360|SPECTRALGI_RECONNECT=0
-coast-f1-s1|f2-s1.job|..\promo\capture2\coast-113400.sgscene|30|640|360|SPECTRALGI_RECONNECT=1
-coast-f1-s2|f2-s2.job|..\promo\capture2\coast-113400.sgscene|30|640|360|SPECTRALGI_RECONNECT=1
-coast-f9-s1|f2-s1.job|..\promo\capture2\coast-113400.sgscene|30|640|360|SPECTRALGI_RECONNECT=9
-coast-f9-s2|f2-s2.job|..\promo\capture2\coast-113400.sgscene|30|640|360|SPECTRALGI_RECONNECT=9

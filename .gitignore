@@ -1,0 +1,24 @@
+# Build outputs. The native resources (compiled PTX, the renderer DLL and the bundled third-party
+# runtime libraries) are produced by tools/build.py and never committed.
+/build/
+/src/main/resources/native/
+__pycache__/
+*.pyc
+*.class
+
+# Local environment: see local.properties.example
+/local.properties
+/.deps/
+
+# Created when the tools or tests run inside the checkout
+.spectralgi/
+/spectralgi/
+/tests/spectralgi/
+hs_err_pid*.log
+*.part
+
+# OS and editors
+Thumbs.db
+.DS_Store
+.vscode/
+.idea/

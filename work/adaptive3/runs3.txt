@@ -1,9 +1,0 @@
-# batch 3: which estimator makes the tail (SPECTRALGI_PTC_OFF bits: 1 light tracing, 2 connections, 4 surface merging, 8 volume merging)
-aqua-ptc1-s1|nodisp-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_PTC_OFF=1
-aqua-ptc1-s2|nodisp-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_PTC_OFF=1
-aqua-ptc8-s1|nodisp-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_PTC_OFF=8
-aqua-ptc8-s2|nodisp-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_PTC_OFF=8
-coast-ptc1-s1|nowd-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_PTC_OFF=1
-coast-ptc1-s2|nowd-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_PTC_OFF=1
-coast-ptc8-s1|nowd-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_PTC_OFF=8
-coast-ptc8-s2|nowd-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_PTC_OFF=8

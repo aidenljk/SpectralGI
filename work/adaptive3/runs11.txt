@@ -1,5 +1,0 @@
-# batch 11: realistic target of camera-chain reconnection: camera chain before its first vertex non-dispersive (diag 8), split everywhere else, CRN
-coast-rc-s1|all-s1.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_DISP_DIAG=8;SPECTRALGI_WAVE_SPLIT=2
-aqua-rc-s1|all-s1.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_DISP_DIAG=8;SPECTRALGI_WAVE_SPLIT=2
-coast-rc-s2|all-s2.job|..\promo\capture2\coast-113400.sgscene|60|640|360|SPECTRALGI_DISP_DIAG=8;SPECTRALGI_WAVE_SPLIT=2
-aqua-rc-s2|all-s2.job|..\promo2\capture10\aqua.sgscene|60|640|360|SPECTRALGI_DISP_DIAG=8;SPECTRALGI_WAVE_SPLIT=2

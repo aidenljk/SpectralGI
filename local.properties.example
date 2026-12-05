@@ -1,0 +1,21 @@
+# Copy to local.properties (ignored by git) and adjust. Every key is optional and can also be given as the
+# environment variable SPECTRALGI_<KEY IN UPPER CASE>.
+
+# Build dependencies that are downloaded, not committed: sdk/ (OptiX and CUDA headers, NVRTC, the DLSS SDK),
+# libs/ (Embree, Open Image Denoise), java/ (Fabric mappings and the remapped game jars), msvc/ (portable MSVC for
+# the DLSS bridge). Default: .deps inside the checkout.
+#deps=D:/spectralgi-deps
+
+# The development game instance (runtime/ and .minecraft/) made by tools/instance/prepare_runtime.py.
+# Default: <deps>/instance.
+#instance=D:/games/Spectral-1.21.1
+
+# A throw-away copy of a game directory for the automated in-game QA runs (never your real saves).
+#qaGame=D:/games/spectral-qa
+
+# Scene snapshots and other large inputs of the promo / benchmark tools.
+#data=D:/spectralgi-data
+
+# JDK 21 or newer (default: JAVA_HOME, then java on PATH) and the MinGW-w64 g++ (default: g++ on PATH).
+#jdk=C:/Program Files/Java/jdk-25
+#gxx=C:/mingw64/bin/g++.exe

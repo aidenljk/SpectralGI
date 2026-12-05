@@ -1,0 +1,7 @@
+# Promo set 3: id | job (tools/promo/jobs) | scene snapshot | vanilla screenshot (RTX OFF) | exposure factor
+# Scene and screenshot paths are relative to <data>/scenes (data in local.properties).
+coast-113400|photo.job|promo1/capture2/coast-113400.sgscene|promo1/capture2/coast-113400-off.png|1.0
+cherry-grove|photo.job|promo2/capture3/cherry.sgscene|promo2/capture3/cherry-off.png|1.0
+forest-lake|photo.job|promo2/capture4/lake2.sgscene|promo2/capture4/lake2-off.png|1.0
+aquarium-cat|photo.job|promo2/capture10/aqua.sgscene|promo2/capture10/aqua-off.png|1.4
+lantern-cellar|cellar.job|promo2/capture7/cellar.sgscene|promo2/capture7/cellar-off.png|0.5

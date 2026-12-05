@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "sgi_promo_post",
+  "version": "1.0.0",
+  "name": "SpectralGI promo pack post (tool)",
+  "environment": "client",
+  "entrypoints": { "client": ["promo.PackPost"] },
+  "depends": { "fabricloader": "*" }
+}

@@ -1,6 +1,6 @@
 """Fetch build-only SDK headers/NVRTC, then compile the OptiX device code to PTX.
 
-Run: python tools/build-device.py --sdk <cache-directory>
+Run: python tools/build-device.py [--sdk <cache-directory>]     (default: <deps>/sdk, see sgienv.py)
 The released mod only needs the NVIDIA display driver. No NVRTC DLL is bundled.
 """
 import argparse
@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import urllib.request
 import zipfile
+
+import sgienv
 
 PROJECT = Path(__file__).resolve().parents[1]
 
@@ -119,7 +121,7 @@ def compile_ptx(sdk):
 
 if __name__=="__main__":
     arg=argparse.ArgumentParser()
-    arg.add_argument("--sdk",type=Path,required=True)
+    arg.add_argument("--sdk",type=Path,default=sgienv.deps()/"sdk")
     arg.add_argument("--prepare",action="store_true")
     args=arg.parse_args()
     cache=args.sdk.resolve()
