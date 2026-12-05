@@ -91,8 +91,8 @@ final class PromoQa {
             }
             case 3 -> {                    // real time, after the history converged
                 if (since(phase) > 5.0) {
-                    SpectralClient.LOG.info("PROMO: stats {} sections {} quads {} gpu {} ms", s.name(), Scene.count(), Scene.quads(),
-                            String.format("%.2f", SpectralClient.lastGpuMs()));
+                    SpectralClient.LOG.info("PROMO: stats {} sections {} quads {} gpu {} ms exposure {}", s.name(), Scene.count(), Scene.quads(),
+                            String.format("%.2f", SpectralClient.lastGpuMs()), String.format("%.4g", NativeBridge.exposure()));
                     screenshot(client, s.name() + "-rt.png");
                     if (SCOUT) { ++index; state = 0; return; }
                     if (s.recordMs() > 0) {

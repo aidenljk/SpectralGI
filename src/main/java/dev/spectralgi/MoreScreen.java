@@ -20,7 +20,7 @@ final class MoreScreen extends Screen {
     @Override
     protected void init() {
         int column = Math.max(90, Math.min(180, (width - 24) / 2 - 4));
-        int rows = 6, row = Math.max(21, Math.min(24, (height - 60) / (rows + 2)));
+        int rows = 7, row = Math.max(21, Math.min(24, (height - 60) / (rows + 2)));
         int content = 22 + rows * row + 14 + row;
         int top = Math.max(4, (height - content) / 2);
         int left = width / 2 - column - 4, right = width / 2 + 4;
@@ -56,6 +56,26 @@ final class MoreScreen extends Screen {
             try { java.nio.file.Files.createDirectories(ShaderPack.directory()); } catch (java.io.IOException ignored) {}
             net.minecraft.util.Util.getOperatingSystem().open(ShaderPack.directory().toFile());
         }).dimensions(left, y, column, 20).build());
+        // Traced distance: auto = the render distance (up to traceRadiusMax), or a fixed number of sections.
+        toggle(right, y, column, () -> Lang.text("spectralgi.more.trace_distance", Scene.traceSetting == 0
+                        ? Lang.text("spectralgi.more.trace_auto", Scene.radius()).getString() : String.valueOf(Scene.traceSetting)),
+               () -> {
+                   int[] steps = {0, 5, 6, 8, 10, 12};
+                   int next = 0;
+                   for (int i = 0; i < steps.length; ++i) if (steps[i] == Scene.traceSetting) next = (i + 1) % steps.length;
+                   Scene.traceSetting = steps[next];
+                   Settings.put("traceRadius", Scene.traceSetting);
+               });
+        y += row;
+        // Scattering vertices of paths whose first hit lies beyond the near tier (Scene.NEAR sections).
+        toggle(left, y, column, () -> Lang.text("spectralgi.more.far_bounces", CameraFrame.farBounces),
+               () -> {
+                   int[] steps = {1, 2, 3, 4, 6, 12};
+                   int next = 0;
+                   for (int i = 0; i < steps.length; ++i) if (steps[i] == CameraFrame.farBounces) next = (i + 1) % steps.length;
+                   CameraFrame.farBounces = steps[next];
+                   Settings.put("farBounces", CameraFrame.farBounces);
+               });
         y += row;
         statusY = y + 4;
         y += 14;

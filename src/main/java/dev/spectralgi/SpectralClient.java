@@ -49,6 +49,8 @@ public final class SpectralClient {
     static boolean restir = Settings.flag("restir", true);
     // ReSTIR GI: light reaching the camera-visible surface from a second surface's diffuse lobe (native flag 512)
     static boolean restirGi = Settings.flag("restirGi", true);
+    // vanilla's terrain fog over the traced image (-Dspectralgi.compositeFog=false: none)
+    private static final boolean compositeFog = Settings.flag("compositeFog", true);
     static String dlssStatus = "DLSS not requested";
     private static int dlssW, dlssH, dlssQ = -1;
     private static int[] dlssSizes;   // optimal w, h, min w, h, max w, h
@@ -241,7 +243,14 @@ public final class SpectralClient {
                 glDepthMask(depthMask);
                 fillingTranslucency = false;
             }
-            presenter.composite(projection.m22(), projection.m32());
+            // Vanilla's terrain fog over the traced pixels (not under water / lava: the trace has the real medium there).
+            Presenter.Fog fog = null;
+            if (compositeFog && camera.getSubmersionType() == net.minecraft.block.enums.CameraSubmersionType.NONE)
+                fog = new Presenter.Fog(com.mojang.blaze3d.systems.RenderSystem.getShaderFogColor(),
+                        com.mojang.blaze3d.systems.RenderSystem.getShaderFogStart(), com.mojang.blaze3d.systems.RenderSystem.getShaderFogEnd(),
+                        com.mojang.blaze3d.systems.RenderSystem.getShaderFogShape() == net.minecraft.client.render.FogShape.SPHERE,
+                        new org.joml.Matrix4f(projection).mul(view).invert());
+            presenter.composite(projection.m22(), projection.m32(), fog);
             presented = true;
             if (dlssOn && !NativeBridge.dlssActive()) {
                 // DLSS failed inside the renderer: stay on the OptiX path (no retry every frame).

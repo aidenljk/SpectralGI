@@ -24,8 +24,19 @@ final class Presenter {
             uniform sampler2D tracedDepth;
             uniform vec2 depthTerms;
             uniform int useDepth;
+            // Vanilla's terrain fog (the world border of the render distance), applied to traced surfaces too: the trace
+            // now reaches the render distance, and unfogged traced terrain ended in a hard line against the sky.
+            uniform int fogOn, fogShape;
+            uniform vec4 fogColor;
+            uniform vec2 fogRange;
+            uniform mat4 invViewProj;
             in vec2 uv;
             out vec4 result;
+            float fogAmount(vec3 p) {
+                float d = fogShape == 0 ? length(p) : max(length(p.xz), abs(p.y));
+                if (d <= fogRange.x) return 0.0;
+                return (d < fogRange.y ? smoothstep(fogRange.x, fogRange.y, d) : 1.0) * fogColor.a;
+            }
             void main() {
                 vec4 color = texture(traced, uv);    // premultiplied: rgb + dst (1 - a)
                 if (color.a < 0.003 && max(color.r, max(color.g, color.b)) < 0.003) discard;
@@ -34,13 +45,20 @@ final class Presenter {
                 // must not write the 3x3-min depth of traced neighbours: vanilla water drawn after the composite
                 // just outside the traced box failed against it (a 1-pixel row of bare floor under morning glitter).
                 if (color.a < 0.003) depth = 1.0;
-                else if (useDepth != 0) {
+                else {
                     float z = texture(tracedDepth, uv).r;
                     if (z >= 1000.0) depth = 1.0;      // sky: only the light look's bloom goes over vanilla's sky
                     else if (z > 0.0) {
-                        z = max(z * 0.998 - 0.02, 0.06);
-                        depth = clamp(0.5 * (depthTerms.x * -z + depthTerms.y) / z + 0.5, 0.0, 1.0);
+                        float zc = max(z * 0.998 - 0.02, 0.06);
+                        depth = clamp(0.5 * (depthTerms.x * -zc + depthTerms.y) / zc + 0.5, 0.0, 1.0);
+                        if (fogOn != 0) {
+                            float ndc = (depthTerms.x * -z + depthTerms.y) / z;
+                            vec4 c = invViewProj * vec4(uv * 2.0 - 1.0, ndc, 1.0);
+                            float f = fogAmount(c.xyz / c.w);
+                            color.rgb = mix(color.rgb, fogColor.rgb * color.a, f);
+                        }
                     }
+                    if (useDepth == 0) depth = 0.0;
                 }
                 gl_FragDepth = depth;
                 result = color;
@@ -48,7 +66,7 @@ final class Presenter {
             """;
 
     private int program, vao, texture, depthTexture, pbo, w, h;
-    private int depthTermsUniform, useDepthUniform;
+    private int depthTermsUniform, useDepthUniform, fogOnUniform, fogShapeUniform, fogColorUniform, fogRangeUniform, invViewProjUniform;
     private ByteBuffer readback;
     private boolean interop = !Boolean.getBoolean("spectralgi.hostCopy");
     // -Dspectralgi.compositeDepth=false falls back to the plain alpha composite (no depth test).
@@ -71,7 +89,15 @@ final class Presenter {
         glUseProgram(0);
         depthTermsUniform = glGetUniformLocation(program, "depthTerms");
         useDepthUniform = glGetUniformLocation(program, "useDepth");
+        fogOnUniform = glGetUniformLocation(program, "fogOn");
+        fogShapeUniform = glGetUniformLocation(program, "fogShape");
+        fogColorUniform = glGetUniformLocation(program, "fogColor");
+        fogRangeUniform = glGetUniformLocation(program, "fogRange");
+        invViewProjUniform = glGetUniformLocation(program, "invViewProj");
     }
+
+    /** Vanilla's terrain fog for the traced pixels (null = none, e.g. under water: the trace has the real medium). */
+    record Fog(float[] color, float start, float end, boolean sphere, org.joml.Matrix4f invViewProj) {}
 
     private static int shader(int stage, String source) {
         int shader = glCreateShader(stage);
@@ -128,7 +154,7 @@ final class Presenter {
     int tracedDepth() { return interop && depthTested ? depthTexture : 0; }
 
     /** depthM22/M32: vanilla projection terms (view z -> clip z) for the depth-tested composite. */
-    void composite(float depthM22, float depthM32) {
+    void composite(float depthM22, float depthM32, Fog fog) {
         GlState state = new GlState().save();
         try {
             glActiveTexture(GL_TEXTURE0);
@@ -153,6 +179,18 @@ final class Presenter {
             glUseProgram(program);
             glUniform2f(depthTermsUniform, depthM22, depthM32);
             glUniform1i(useDepthUniform, useDepth ? 1 : 0);
+            // the fog needs the traced depth (CUDA-GL path); the host-copy fallback has none
+            boolean fogged = fog != null && interop && fog.end() > fog.start();
+            glUniform1i(fogOnUniform, fogged ? 1 : 0);
+            if (fogged) {
+                float[] c = fog.color();
+                glUniform4f(fogColorUniform, c[0], c[1], c[2], c.length > 3 ? c[3] : 1);
+                glUniform2f(fogRangeUniform, fog.start(), fog.end());
+                glUniform1i(fogShapeUniform, fog.sphere() ? 0 : 1);
+                try (var stack = org.lwjgl.system.MemoryStack.stackPush()) {
+                    glUniformMatrix4fv(invViewProjUniform, false, fog.invViewProj().get(stack.mallocFloat(16)));
+                }
+            }
             glBindVertexArray(vao);
             glDrawArrays(GL_TRIANGLES, 0, 3);
         } finally {

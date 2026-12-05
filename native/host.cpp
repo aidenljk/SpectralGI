@@ -32,6 +32,7 @@ static int optixUsers=0;
 static std::string offlinePtxCode;     // offline.ptx (offline programs, separate module)
 static float lookBloom=0, lookNight=0; // light look strengths (NativeBridge.look; 0 = off)
 static float tierDistance=0, coverageBand=0; static int tierBounces=3;   // distance tiers (NativeBridge.tiers)
+static float lightRange=48;              // real-time light table radius (blocks; NativeBridge.tiers)
 namespace offline {
 void fitRgbTable(std::vector<float>& table);   // offline.cpp
 struct CpuScene {
@@ -64,7 +65,7 @@ using Key = std::array<int, 3>;
 constexpr int ENTITY_KEY_Y = 8192;
 inline int keyY(const Key& k) { return k[1] >= ENTITY_KEY_Y/2 ? k[1]-ENTITY_KEY_Y : k[1]; }
 constexpr unsigned photonCapacity = 1u << 20;
-constexpr std::size_t maxEmitters = 192;
+constexpr std::size_t maxEmitters = 256;   // real-time light table (nearest first; the rest: BSDF hits only)
 enum Program { Photons, Camera, Resolve, Display, EnvBake, EnvRows, EnvMarginal, Exposure, LightGrid, Walk, Finish, Restir, RestirGi, WalkGi, Miss, Hit, ProgramCount };
 using CameraBlock = std::array<float, CAMERA_FLOATS>;
 
@@ -531,6 +532,7 @@ private:
     void collectReadbacks();
     int lightOrigin[3]{};
     bool lightGridDirty{true};
+    float lightRangeUsed{-1};             // lightRange of the current table (a change rebuilds it)
     int staticFrames{};
     OptixDenoiser denoiser{};
     Buffer denoiseState, denoiseScratch, albedo, motion, flow, normalGuide, denoised[2], internalGuide[2];
@@ -739,7 +741,7 @@ void Renderer::initialize(const char* ptx, std::size_t bytes) {
     envCdf.reserve(gpu, sizeof(float)*ENV_CDF);
     histogram.reserve(gpu, sizeof(unsigned)*EXPOSURE_SLOTS);
     exposureState.reserve(gpu, sizeof(float)*EXPOSURE_STATE_FLOATS);
-    lightCells.reserve(gpu, sizeof(LightSlot)*LIGHT_SLOTS*LIGHT_GRID*LIGHT_GRID*LIGHT_GRID);
+    lightCells.reserve(gpu, sizeof(LightSlot)*LIGHT_SLOTS*LIGHT_CELLS);
     CU(cuMemsetD8Async(histogram.get(), 0, histogram.size(), gpu.stream));
     CU(cuMemsetD8Async(exposureState.get(), 0, exposureState.size(), gpu.stream));
     for (Readback& slot : exposureSlots) {
@@ -1039,21 +1041,25 @@ F4 Renderer::emitterRadiance(const LocalEmitter& e) const {
 void Renderer::selectLights(const CameraBlock& camera) {
     Key cell{};
     for (int a=0;a<3;++a) cell[a]=int(std::floor(camera[a]/8));
-    if (!lightsDirty && cell == nearLightCell) return;
+    if (!lightsDirty && cell == nearLightCell && lightRange == lightRangeUsed) return;
+    lightRangeUsed=lightRange;
     struct Candidate { float distance; const LocalEmitter* light; unsigned instance; };
     std::vector<Candidate> found;
+    // Lamps of the whole traced region (lightRange from NativeBridge.tiers; 48 blocks at least and by default, light grid
+    // level 1 at most): the far tier gets light sampling too (light grid level 1); the nearest maxEmitters are kept.
+    const float range=std::clamp(lightRange,48.f,float(LIGHT_GRID/2*LIGHT_CELL*LIGHT_COARSE)-16.f);
     for (const auto& [key, section] : sections) {
         if (section.lights.empty()) continue;
         bool nearby = true;
         for (int a=0;a<3 && !allEmitters;++a) {
             const double eye=camera[a]+(a==0 ? originX : a==2 ? originZ : 0.0);   // world coordinates
-            nearby &= std::abs((a==1 ? keyY(key) : key[a])*16.0+8.0-eye) < 64.0;
+            nearby &= std::abs((a==1 ? keyY(key) : key[a])*16.0+8.0-eye) < range+16.0;
         }
         if (!nearby) continue;
         for (const auto& l : section.lights) {
             const double x=l.cx-(camera[0]+originX), y=l.cy-camera[1], z=l.cz-(camera[2]+originZ);
             float squared=x*x+y*y+z*z;
-            if (allEmitters || squared <= 48.0f*48.0f) found.push_back({squared,&l,section.instance});
+            if (allEmitters || squared <= range*range) found.push_back({squared,&l,section.instance});
         }
     }
     // Emitters left out here are still found by BSDF sampling (MIS weight 1 there).
@@ -1584,7 +1590,7 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         }
         profile.mark(gpu.stream,"env");
         if (lightGridDirty) {
-            launch(LightGrid,LIGHT_GRID,LIGHT_GRID*LIGHT_GRID);
+            launch(LightGrid,LIGHT_GRID,LIGHT_GRID*LIGHT_GRID*LIGHT_LEVELS);
             lightGridDirty=false;
         }
         if (usePhotons) launch(Photons,grid,grid);
@@ -1858,7 +1864,7 @@ void Renderer::prepareOffline(int w,int h,const OfflineParams& settings,const Ca
     upload(launchParams,&p,sizeof(p));
     launch(EnvBake,ENV_W,ENV_H); launch(EnvRows,ENV_H,1); launch(EnvMarginal,1,1);
     envBaked=false;                       // the real-time key does not describe this bake
-    launch(LightGrid,LIGHT_GRID,LIGHT_GRID*LIGHT_GRID);
+    launch(LightGrid,LIGHT_GRID,LIGHT_GRID*LIGHT_GRID*LIGHT_LEVELS);
     lightGridDirty=false;
     {   // bounding sphere of the scene's GEOMETRY (infinite lights emit light paths from its disc). From the quads
         // themselves, not the 16^3 section boxes: the entity section packs every entity within 48 blocks into one key
@@ -2930,7 +2936,7 @@ offline::CpuScene Renderer::exportCpuScene() {
         down(c.spec,specAtlas,size_t(pbrWidth)*pbrHeight); down(c.normal,normalAtlas,size_t(pbrWidth)*pbrHeight);
     }
     c.emitters=emitterHost;
-    down(c.cells,lightCells,size_t(LIGHT_SLOTS)*LIGHT_GRID*LIGHT_GRID*LIGHT_GRID);
+    down(c.cells,lightCells,size_t(LIGHT_SLOTS)*LIGHT_CELLS);
     std::copy(lightOrigin,lightOrigin+3,c.lightOrigin);
     down(c.env,env,size_t(ENV_W)*ENV_H); down(c.envCdf,envCdf,size_t(ENV_CDF));
     down(c.rgbTable,rgbTable,size_t(32)*32*32*3);   // RGB_TABLE_RES^3 x 3 (spectrum.cuh)
@@ -3330,10 +3336,11 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_look(JNIEnv*,jclass,jflo
 }
 // Distance tiers of the real-time camera paths (Params.tierDistance): beyond `distance` blocks at most `bounces`
 // scattering vertices; band = width of the coverage fade before camera[C_RADIUS]. Global like the light look.
-JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_tiers(JNIEnv*,jclass,jfloat distance,jint bounces,jfloat band) {
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_tiers(JNIEnv*,jclass,jfloat distance,jint bounces,jfloat band,jfloat lights) {
     tierDistance=std::isfinite(distance) ? std::max(0.f,float(distance)) : 0.f;
     tierBounces=std::clamp(int(bounces),1,12);
     coverageBand=std::isfinite(band) ? std::max(0.f,float(band)) : 0.f;
+    lightRange=std::isfinite(lights) ? std::clamp(float(lights),48.f,1024.f) : 48.f;
 }
 // Light look for photos and cinema frames (CPU, no renderer needed): linear radiance (3 floats per pixel) at an
 // exposure -> display-relative linear colour with the same bloom and night look as the real-time display.

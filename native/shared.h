@@ -17,6 +17,11 @@ struct Emitter { F4 corner,edgeU,edgeV,uv,info,ident,diag,uv2; };
 struct LightSlot { unsigned int index; float cdf; };
 constexpr int LIGHT_GRID = 32, LIGHT_SLOTS = 16;
 constexpr float LIGHT_CELL = 4.f;
+// Two grid levels around the camera: level 0 cells of LIGHT_CELL (+-64 blocks), level 1 cells of LIGHT_CELL x
+// LIGHT_COARSE (16 blocks, +-256) for points beyond level 0 (the far tier of the traced region). Cell index of level 1
+// = LIGHT_GRID^3 + local index; lightOrigin is level 0's, level 1's follows from it (lightLevelOrigin).
+constexpr int LIGHT_LEVELS = 2, LIGHT_COARSE = 4;
+constexpr int LIGHT_CELLS = LIGHT_GRID*LIGHT_GRID*LIGHT_GRID*LIGHT_LEVELS;
 constexpr int CAMERA_FLOATS = 32;
 constexpr int ENV_W = 128, ENV_H = 64;           // Lat-long environment used for lighting.
 constexpr int ENV_CDF = ENV_W*ENV_H + 2*ENV_H + 1;

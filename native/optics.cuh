@@ -60,10 +60,15 @@ SG V lookNight(V d,float scene) {
     return mix3(d,lookNightTint()*l,t);
 }
 // The part of a display-linear colour above the bloom threshold (keeps its hue).
-SG V lookExcess(V d) {
+SG V lookExcess(V d,float threshold=LOOK_BLOOM_THRESHOLD) {
     const float l=luminance(d);
-    return l>LOOK_BLOOM_THRESHOLD?d*(1.f-LOOK_BLOOM_THRESHOLD/l):gray(0.f);
+    return l>threshold?d*(1.f-threshold/l):gray(0.f);
 }
+// Real time, where vanilla's sky shows (traced alpha 0) the traced sky is not on screen: only what is far above it
+// blooms there (sun, moon: thousands of times display white). The traced sky's bright horizon band crossed the
+// surface threshold in the morning (higher exposure once the whole render distance is traced) and drew a glowing
+// line along vanilla's horizon.
+constexpr float LOOK_SKY_THRESHOLD=8.f;
 // Weights of the pyramid levels (level 0 = half size) for a total bloom strength.
 SG void lookBloomWeights(float bloom,float* eta) {
     float sum=0.f, w=1.f;

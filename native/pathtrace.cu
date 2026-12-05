@@ -1481,7 +1481,9 @@ SG void walkPass() {
         int maxScatter=reference?(1<<20):max(1,min(12,params.bounces));
         // Real time: mirror images in glass and water get two scattering vertices (the main view keeps all).
         if(!reference && (flags&START_REFLECT)) maxScatter=min(maxScatter,2);
-        if(!reference && (flags&START_FAR)) maxScatter=min(maxScatter,params.tierBounces);
+        // Far tier: capped, except the neural cache's training paths (modes 1 / 3): their targets must keep every bounce,
+        // or the cache would learn the far region too dark and pass that on to every query there.
+        if(!reference && (flags&START_FAR) && mode!=1 && mode!=3) maxScatter=min(maxScatter,params.tierBounces);
         V guideAlbedo=gray(-1.f);
         Demod demod{gray(0.f),gray(0.f),false,false};
         GuideSurface behind{};

@@ -456,29 +456,44 @@ SG V emitterRadiance(const Emitter& e,float u,float v) {
     V srgb=rgbaVertex(t)*rgbaVertex(__float_as_uint(e.info.z));
     return linear(srgb)*(e.info.x*emissionMask(srgb,e.info.y>.5f));
 }
+SG int lightFloorDiv(int a,int b) { return a>=0?a/b:-((-a+b-1)/b); }
+// Origin (in its own cell units) of light-grid level 1: the coarse cell holding level 0's centre, minus half the grid.
+SG int lightCoarseOrigin(int a) { return lightFloorDiv(params.lightOrigin[a]+LIGHT_GRID/2,LIGHT_COARSE)-LIGHT_GRID/2; }
 SG int lightCellOf(V p) {
+    if(!params.lightCells) return -1;
     int x=__float2int_rd(p.x*(1.f/LIGHT_CELL))-params.lightOrigin[0];
     int y=__float2int_rd(p.y*(1.f/LIGHT_CELL))-params.lightOrigin[1];
     int z=__float2int_rd(p.z*(1.f/LIGHT_CELL))-params.lightOrigin[2];
-    if(!params.lightCells || unsigned(x)>=LIGHT_GRID || unsigned(y)>=LIGHT_GRID || unsigned(z)>=LIGHT_GRID) return -1;
-    return (z*LIGHT_GRID+y)*LIGHT_GRID+x;
+    if(unsigned(x)<LIGHT_GRID && unsigned(y)<LIGHT_GRID && unsigned(z)<LIGHT_GRID) return (z*LIGHT_GRID+y)*LIGHT_GRID+x;
+    // level 1 (coarse cells) beyond level 0
+    const float s=1.f/(LIGHT_CELL*LIGHT_COARSE);
+    x=__float2int_rd(p.x*s)-lightCoarseOrigin(0);
+    y=__float2int_rd(p.y*s)-lightCoarseOrigin(1);
+    z=__float2int_rd(p.z*s)-lightCoarseOrigin(2);
+    if(unsigned(x)>=LIGHT_GRID || unsigned(y)>=LIGHT_GRID || unsigned(z)>=LIGHT_GRID) return -1;
+    return LIGHT_GRID*LIGHT_GRID*LIGHT_GRID+(z*LIGHT_GRID+y)*LIGHT_GRID+x;
 }
 #ifdef SPECTRALGI_OPTIX
 // Each grid cell keeps the LIGHT_SLOTS emitters with the largest power / distance^2
 // from its centre (cells entirely behind a one-sided face skip it). Emitters outside a
 // cell's list are reached only by BSDF sampling there, which MIS accounts for exactly.
 extern "C" __global__ void __raygen__lightGrid() {
-    uint3 id=optixGetLaunchIndex();   // launched as LIGHT_GRID x LIGHT_GRID^2
-    int x=id.x, y=id.y%LIGHT_GRID, z=id.y/LIGHT_GRID;
-    int cell=(z*LIGHT_GRID+y)*LIGHT_GRID+x;
-    V c=vec(params.lightOrigin[0]+x+.5f,params.lightOrigin[1]+y+.5f,params.lightOrigin[2]+z+.5f)*LIGHT_CELL;
+    uint3 id=optixGetLaunchIndex();   // launched as LIGHT_GRID x LIGHT_GRID^2 LIGHT_LEVELS
+    const int level=id.y/(LIGHT_GRID*LIGHT_GRID), yz=id.y%(LIGHT_GRID*LIGHT_GRID);
+    int x=id.x, y=yz%LIGHT_GRID, z=yz/LIGHT_GRID;
+    int cell=level*LIGHT_GRID*LIGHT_GRID*LIGHT_GRID+(z*LIGHT_GRID+y)*LIGHT_GRID+x;
+    const float size=level?LIGHT_CELL*LIGHT_COARSE:LIGHT_CELL;
+    V c=level?vec(lightCoarseOrigin(0)+x+.5f,lightCoarseOrigin(1)+y+.5f,lightCoarseOrigin(2)+z+.5f)*size
+             :vec(params.lightOrigin[0]+x+.5f,params.lightOrigin[1]+y+.5f,params.lightOrigin[2]+z+.5f)*size;
+    // distance floor: level 0 as before (d^2 >= 4); coarse cells half a cell (a lamp inside one does not take every slot)
+    const float floor2=level?.25f*size*size:LIGHT_CELL;
     float weight[LIGHT_SLOTS]; unsigned index[LIGHT_SLOTS];
     int count=0;
     for(int i=0;i<params.emitterCount;++i) {
         const Emitter& e=params.emitters[i];
         V n=cross3(color3(e.edgeU),color3(e.edgeV)), d=c-emitterCenter(e);
-        if(dot3(n,d)<-.5f*sqrtf(3.f)*LIGHT_CELL*sqrtf(dot3(n,n))) continue;
-        float w=e.info.w/fmaxf(dot3(d,d),LIGHT_CELL);
+        if(dot3(n,d)<-.5f*sqrtf(3.f)*size*sqrtf(dot3(n,n))) continue;
+        float w=e.info.w/fmaxf(dot3(d,d),floor2);
         if(!(w>0.f)) continue;
         if(count<LIGHT_SLOTS) { weight[count]=w; index[count++]=i; continue; }
         int low=0;

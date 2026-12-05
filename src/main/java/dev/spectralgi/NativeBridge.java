@@ -123,6 +123,10 @@ public final class NativeBridge {
     /** Light look of the real-time display (post-process): bloom strength of strong light, night look of weak light
      *  (0 = off each). No renderer needed; applies from the next frame. */
     public static native void look(float bloom, float night);
+    /** Distance tiers of real-time tracing: beyond distance (blocks, 0 = none) paths keep at most bounces scattering
+     *  vertices; band = width of the coverage fade at the traced radius (0 = automatic); lights = radius of the light
+     *  table (blocks, at least 48 = the default without this call). */
+    public static native void tiers(float distance, int bounces, float band, float lights);
     /** The same light look for offline PNGs (CPU, no renderer needed): rgb (3 floats per pixel, linear radiance) at
      *  `exposure` -> out (display-relative linear, 1 = display white). */
     public static native void lookImage(float[] rgb, int w, int h, float exposure, float bloom, float night, float[] out);

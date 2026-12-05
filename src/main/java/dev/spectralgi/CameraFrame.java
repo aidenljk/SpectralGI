@@ -30,6 +30,8 @@ final class CameraFrame {
     private static final float hdriTurn = (float)Math.toRadians(Settings.number("hdriRotation", 0, -360, 360));
     // Air haze scattering coefficient per block (0 = clear air, e.g. .002 for visible god rays).
     static float haze = Settings.number("haze", 0, 0, .05f);
+    // Distance tiers: beyond Scene.NEAR sections paths keep at most this many scattering vertices.
+    static volatile int farBounces = Settings.integer("farBounces", 3, 1, 12);
     private float frozenTime = -1;
     private double originX, originZ;
     double originX() { return originX; }
@@ -91,7 +93,7 @@ final class CameraFrame {
         if ((calls++ & 7) == 0) sky = world.getSkyColor(pos, tick);
         result[20] = linear(sky.x); result[21] = linear(sky.y); result[22] = linear(sky.z);
         result[23] = Scene.coverageRadius();
-        NativeBridge.tiers(Scene.tierDistance(), farBounces, Scene.coverageBand());
+        NativeBridge.tiers(Scene.tierDistance(), farBounces, Scene.coverageBand(), Scene.lightRange());
         // Reference accumulation also needs a static sky: freeze sun, daylight, sky colour,
         // moon and weather at the first frame (the day cycle would otherwise reset it every tick).
         if (reference) {

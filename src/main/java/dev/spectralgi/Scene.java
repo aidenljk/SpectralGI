@@ -221,6 +221,8 @@ public final class Scene {
     // far field (FarField) shades what lies beyond.
     static float coverageRadius() { return (coversRenderDistance() ? RADIUS + 4 : RADIUS) * 16.f; }
     static float coverageBand() { return coversRenderDistance() ? 16.f : Math.max(8.f, RADIUS * 16.f * .2f); }
+    /** Light table radius (blocks): the lamps of every traced section (native: 48 at least, light grid level 1 at most). */
+    static float lightRange() { return (RADIUS + 1) * 16.f; }
     static int quads() { return gpu.values().stream().mapToInt(m -> m.quadCount).sum(); }
     static boolean pending() { return !pending.isEmpty(); }
     static void dispose() {

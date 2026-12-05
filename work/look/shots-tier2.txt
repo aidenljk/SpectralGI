@@ -1,0 +1,4 @@
+ufar|6000|tp @s 988.5 116 835.5 270 10|25
+ucanopy|6000|tp @s 988.5 116 835.5 330 22|20
+umorning|1500|tp @s 988.5 116 835.5 270 10|25
+ulamps|18000|tp @s 988.5 116 835.5 45 0;fill ^-8 ^-4 ^86 ^8 ^-4 ^106 stone;setblock ^-6 ^-3 ^90 torch;setblock ^-6 ^-3 ^94 torch;setblock ^-6 ^-3 ^98 torch;setblock ^-6 ^-3 ^102 torch;setblock ^-2 ^-3 ^90 torch;setblock ^-2 ^-3 ^94 torch;setblock ^-2 ^-3 ^98 torch;setblock ^-2 ^-3 ^102 torch;setblock ^2 ^-3 ^90 torch;setblock ^2 ^-3 ^94 torch;setblock ^2 ^-3 ^98 torch;setblock ^2 ^-3 ^102 torch;setblock ^6 ^-3 ^90 torch;setblock ^6 ^-3 ^94 torch;setblock ^6 ^-3 ^98 torch;setblock ^6 ^-3 ^102 torch;tp @s 988.5 135 835.5 45 12|30

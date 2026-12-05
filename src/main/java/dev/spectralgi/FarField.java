@@ -61,6 +61,7 @@ final class FarField {
             uniform int fogShape, useTracedDepth;
             uniform vec2 screen;              // vanilla framebuffer size
             uniform vec3 boxMin, boxMax;      // camera-relative box of the traced sections
+            uniform vec2 cover;               // traced coverage radius and its fade band (blocks)
 
             vec3 positionAt(ivec2 p) {
                 float d = texelFetch(vanillaDepth, p, 0).r;
@@ -123,11 +124,23 @@ final class FarField {
                 ivec2 p = ivec2(gl_FragCoord.xy);
                 float depth = texelFetch(vanillaDepth, p, 0).r;
                 if (depth >= 1.0) discard;                                   // sky
-                if (texture(traced, uv).a > 0.5) discard;                    // traced (the composite draws it)
                 vec3 pos = positionAt(p);
-                // Inside the traced box a raster pixel is a hole of the trace (e.g. a ray through traced water whose floor
-                // lies beyond the box): vanilla keeps it (its water there is not rasterized, re-lighting the floor showed a line).
-                if (all(greaterThan(pos, boxMin - 0.05)) && all(lessThan(pos, boxMax + 0.05))) discard;
+                if (texture(traced, uv).a > 0.99) {                          // traced (the composite draws it) ...
+                    // ... unless vanilla's opaque surface lies clearly in front of the traced first hit: its section is not
+                    // in the trace yet (upload pending, e.g. far sections built after a turn); the composite's depth test
+                    // keeps vanilla there, so re-light it (entities are drawn after this pass, water / glass are traced).
+                    if (useTracedDepth == 0) discard;
+                    float z = texture(tracedDepth, uv).r;
+                    if (!(z > 0.0 && z < 1000.0 && dot(pos, forward) < z * 0.97 - 0.3)) discard;
+                }
+                // Inside the traced box a raster pixel where the trace has full coverage is a hole of the trace (e.g. a ray
+                // through traced water whose floor lies beyond the box): vanilla keeps it (its water there is not
+                // rasterized, re-lighting the floor showed a line). In the coverage fade band (the raygen's max-axis
+                // distance, cover = radius, band) the re-lit terrain goes under the partly transparent trace.
+                else if (all(greaterThan(pos, boxMin - 0.05)) && all(lessThan(pos, boxMax + 0.05))) {
+                    float e = max(abs(pos.x), max(abs(pos.y), abs(pos.z)));
+                    if ((cover.x - e) / cover.y >= 0.99) discard;
+                }
                 float f = fogAmount(pos);
                 if (f > 0.92) discard;                                       // vanilla's fog wall
                 vec3 n = normalAt(p, pos);
@@ -396,6 +409,7 @@ final class FarField {
         if (box == null) box = new double[]{0, 0, 0, 0, 0, 0};
         glUniform3f(glGetUniformLocation(p, "boxMin"), (float)(box[0] - pos.x), (float)(box[1] - pos.y), (float)(box[2] - pos.z));
         glUniform3f(glGetUniformLocation(p, "boxMax"), (float)(box[3] - pos.x), (float)(box[4] - pos.y), (float)(box[5] - pos.z));
+        glUniform2f(glGetUniformLocation(p, "cover"), Scene.coverageRadius(), Math.max(1e-3f, Scene.coverageBand()));
     }
 
     // ------------------------------------------------------------------ fit (CPU side)

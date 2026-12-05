@@ -129,7 +129,8 @@ extern "C" __global__ void bloomSource(DisplayArgs a,float4* dst,int dw,int dh,u
         for(int k=0;k<4;++k) {
             const int sx=min(a.outW-1,2*x+(k&1)), sy=min(a.outH-1,2*y+(k>>1));
             float alpha;
-            sum=sum+lookExcess(sourceColor(a,sx,sy,alpha)*e);
+            const V c=sourceColor(a,sx,sy,alpha)*e;
+            sum=sum+lookExcess(c,LOOK_SKY_THRESHOLD+(LOOK_BLOOM_THRESHOLD-LOOK_SKY_THRESHOLD)*sat(alpha));
         }
         dst[y*dw+x]=make_float4(sum.x*.25f,sum.y*.25f,sum.z*.25f,0.f);
     }
