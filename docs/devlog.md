@@ -1020,3 +1020,39 @@ JDK: `C:\Program Files\Java\jdk-25.0.5.0.3`. Scripts need `powershell -NoProfile
   Previous: work/diag/test-farfield.jar (846DE6A8).
 - Open: vanilla builds only visible sections, so far sections appear a moment after a turn (FarField relights them meanwhile);
   GAS compaction not done (could halve BVH memory); lamps beyond the nearest 256 still BSDF-only.
+### 2026-12-05 (evening): v0.1 release sprint - git, audit fixes, shader pack look, under-water shot, papers
+- The project lives in git now (history rebuilt from the folder backups, 19 snapshots; `main` on GitHub, Apache-2.0).
+  One-command build (`tools/build.py`), locations from `local.properties`. The mod version is 0.1.0 (fabric.mod.json is
+  the single source; the jar is `build/libs/spectralgi-0.1.0.jar`).
+- Shader packs looked almost like the plain render in promo 3. Cause: offline post-processing had no depth buffer and
+  ran only `final` for BSL and Complementary. Now the motion AOV's spare channel carries the first surface's view depth
+  (`depth.exr`), the post hook gets it with the frame's camera block (RenderQueue.PostView), and offline images run the
+  game's tail. "Full tail" (config shaderPackFull, default on): a composite pass may read a buffer nothing wrote when no
+  left-out composite pass writes it either (a G-buffer mask, seen cleared); a buffer written by a left-out pass still
+  stops the tail (BSL's volumetric light buffer, cleared to white, blew the image out). Complementary runs
+  composite4..final instead of final only. Look strength 50..200% (F7 More, shaderPackStrength).
+- Under water, real time (found while scouting): (1) a bright band along the horizon: hits near the traced radius faded
+  to vanilla's fog colour, misses had the sky's depth so vanilla's fogged far terrain showed through, and the camera's own
+  ray through open water ended after 16 blocks with the horizon sky behind it. Now no fade under water, a miss has the
+  depth where it leaves the traced cube, and the camera's own ray runs OPEN_VIEW = 96 blocks (scene.cuh). (2) Animated
+  textures were frozen at the frame the atlas was read at, and cutout plants (kelp, seagrass) showed dark texel-sized
+  rectangles where vanilla's current frame (rasterized into colour and depth before the depth-tested composite) had
+  texels ours had not. SpriteMixin (SpriteContents.upload, method_45811) forwards every uploaded frame of a block-atlas
+  sprite to Renderer::updateAtlas (cuMemcpy2DAsync of the rectangle) and to the Java atlas copy. GPU time unchanged.
+- Adaptive, allocation: after the fixed-point rounds a global scan over the multiplier mu = R / C (25 values x light-path
+  counts x 3 cost regimes of the bidirectional tiles, each polished once, same hysteresis) scores every candidate with
+  the exact model and replaces the fixed point if it is 3% better (SPECTRALGI_ADAPT_SCAN=0: off). Theory and numerical
+  check: PRISM papers/adaptive, reference/adaptive_ref.cpp (scan within 0.2% of brute force; plain fixed point 18% off
+  on average in random instances).
+- Under-water promo shot (data/promo/promo3 underwater-reef; a reef built with commands at the shelf edge of the coast
+  world, tools/promo/shots/shots-reef-build.txt once, shots-reef.txt for the view). Measured at 640x360, 60 s: water
+  dispersion on relMSE .21, off .068 (Adaptive); Adaptive after 30 min at 1280x720 still had fine bright speckles all over
+  the water (MAPE .10): path-traced phase samples that hit the sun through the surface from water vertices close to the
+  camera (light tracing has a 1/d^2 singularity there, so MIS gives them to the path tracer). Manual path tracing with
+  manifold caustics: relMSE .0125 at 60 s, clean -> the shot uses it (tools/promo/jobs/underwater.job, exposure x1.8).
+  The principled fix for Adaptive is a camera-beam x photon-point estimator (UPBP's BP2D) owning that light: not done.
+- Other: natives of old builds are pruned from .spectralgi/native; status lines localized (Lang.english for logs);
+  zh_* locales fall back to zh_cn; player manual in docs/manual.md and docs/manual.zh-CN.md.
+- Known and not changed: surfaces under water keep their in-air Fresnel reflectance (f0 is not rescaled by the
+  surrounding medium); block entities and particles are vanilla's (no traced shadows); light paths still split at a
+  dispersive interface (under-water caustics are single-wavelength: a light-side reconnection would fix it).

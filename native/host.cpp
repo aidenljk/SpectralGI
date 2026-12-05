@@ -2730,6 +2730,74 @@ void Renderer::adaptiveDecide() {
             if (next!=A.mode[size_t(t)]) (next?++toBD:++toPT);
         }
     }
+    // ---- Global check (v0.1). The rounds above are a fixed-point iteration on the multiplier mu = R / C: a minimiser of
+    // R C minimises R + mu C for mu = R* / C* (AM-GM), and R + mu C splits into independent per-tile choices - but the
+    // iteration only reaches the fixed point next to the configuration in force, and with discrete modes there can be
+    // several. Here mu is scanned over 2^-9 .. 2^9 times the multiplier found, for each light-path count and each cost
+    // regime of the bidirectional tiles (none; their full rate; the camera rate plus the light pass's set-up cost), each
+    // candidate polished once with its own R / C, with the same per-tile hysteresis; every candidate is scored with
+    // the exact model, and the best one replaces the fixed point if it is 3% better. (PRISM, papers/adaptive: the scan
+    // is within 0.2% of brute force over all assignments; a plain fixed point was 18% off on average.)
+    {
+        static const bool scanOn=!(std::getenv("SPECTRALGI_ADAPT_SCAN")&&std::atoi(std::getenv("SPECTRALGI_ADAPT_SCAN"))==0);
+        static const double kTop=std::getenv("SPECTRALGI_ADAPT_KMAX")?std::clamp(std::atof(std::getenv("SPECTRALGI_ADAPT_KMAX")),1.0,double(ADAPT_MAX_K)):double(ADAPT_MAX_K);
+        const bool setup=A.cBDcam>0 && A.msFullPass>0;
+        auto total=[&](const std::vector<unsigned char>& mo,const std::vector<double>& ks,double N,double& R,double& C) {
+            R=0; C=A.cOverhead+(chooseN?cUnit*N:0.0);
+            double pixBD=0;
+            for (int t=0;t<T;++t) {
+                const Model& m=md[size_t(t)];
+                if (mo[size_t(t)]==0) { R+=m.VZ+m.Aph/N+m.Ve/ks[size_t(t)]; C+=m.P*ks[size_t(t)]*A.cPT+lightFallback; }
+                else { R+=m.RBD; pixBD+=m.P; }
+            }
+            if (pixBD>0) C+=setup?std::max(pixBD*A.cBD,pixBD*A.cBDcam+fullExtra):pixBD*A.cBD;
+            return R*C;
+        };
+        double RA=0, CA=0;
+        const double FA=total(mode,kk,Nsel,RA,CA);
+        if (scanOn && FA>0 && std::isfinite(FA) && RA>0 && CA>0) {
+            std::vector<double> Ns;
+            const double nFloor=std::clamp(256.0*T,32768.0,262144.0)/65536.0;
+            if (chooseN) for (int j=-2;j<=8;++j) { const double n=std::ldexp(1.0,j)*.5; if (n>=nFloor && n<=16.0) Ns.push_back(n); }
+            if (Ns.empty()) Ns.push_back(Nsel);
+            std::vector<unsigned char> mo(static_cast<size_t>(T)), bestMode;
+            std::vector<double> ks(static_cast<size_t>(T)), bestK;
+            double bestF=FA, bestN=Nsel;
+            for (int regime=0;regime<3;++regime) {
+                if (regime==2 && !setup) continue;
+                const double cb=regime==2?A.cBDcam:A.cBD;
+                for (int step=-12;step<=12;++step) for (double N : Ns) {
+                    double mu=RA/CA*std::exp2(.75*step);
+                    for (int polish=0;polish<2;++polish) {
+                        for (int t=0;t<T;++t) {
+                            const Model& m=md[size_t(t)];
+                            const double k=std::clamp(std::sqrt(std::max(0.0,m.Ve)/(mu*m.P*A.cPT)),1.0,kTop);
+                            const bool was=A.mode[size_t(t)]==0;
+                            bool pt=was;
+                            if (m.valid) {
+                                const double sPT=m.VZ+m.Aph/N+m.Ve/k+mu*(m.P*k*A.cPT+lightFallback), sBD=m.RBD+mu*m.P*cb;
+                                if (!m.ptOk) pt=false; else if (!m.bdOk || regime==0) pt=true;
+                                else pt=was?!(sBD*1.1<sPT):sPT*1.25<sBD;
+                            }
+                            mo[size_t(t)]=pt?0:1; ks[size_t(t)]=k;
+                        }
+                        double R=0, C=0;
+                        const double F=total(mo,ks,N,R,C);
+                        if (F<bestF) { bestF=F; bestMode=mo; bestK=ks; bestN=N; }
+                        if (!(R>0) || !(C>0)) break;
+                        mu=R/C;
+                    }
+                }
+            }
+            if (!bestMode.empty() && bestF<.97*FA) {
+                mode=bestMode; kk=bestK; if (chooseN) Nsel=bestN;
+                toBD=toPT=0;
+                for (int t=0;t<T;++t) if (mode[size_t(t)]!=A.mode[size_t(t)]) (mode[size_t(t)]?++toBD:++toPT);
+                std::fprintf(stderr,"[SpectralGI] adaptive: global scan replaced the fixed point (model error x cost %.4g -> %.4g, %.1f%% better)\n",
+                             FA,bestF,100.0*(1.0-bestF/FA));
+            } else if (debugModel) std::fprintf(stderr,"[SpectralGI] adaptive: global scan confirms the fixed point (best %.4g vs %.4g)\n",bestF,FA);
+        }
+    }
     double kMean=0; int nk=0;
     for (int t=0;t<T;++t) {
         A.mode[size_t(t)]=mode[size_t(t)];

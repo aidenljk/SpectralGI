@@ -1,0 +1,2 @@
+# the promo 3 under-water shot: the decorated reef at the shelf edge of the coast world (QA copy), early afternoon
+reef|7000|tp @s 1884 57.5 1157.5 90 -10|25

@@ -5,3 +5,7 @@ cherry-grove|photo.job|promo2/capture3/cherry.sgscene|promo2/capture3/cherry-off
 forest-lake|photo.job|promo2/capture4/lake2.sgscene|promo2/capture4/lake2-off.png|1.0
 aquarium-cat|photo.job|promo2/capture10/aqua.sgscene|promo2/capture10/aqua-off.png|1.4
 lantern-cellar|cellar.job|promo2/capture7/cellar.sgscene|promo2/capture7/cellar-off.png|0.5
+# under water: path tracing with manifold caustics (the sun through the wavy surface, on the floor and in the water);
+# the Adaptive integrator's photon estimators leave bright speckles in sunlit open water for a long time. Water
+# dispersion off (under water it triples the error at equal time for an effect one cannot see).
+underwater-reef|underwater.job|promo3/reef.sgscene|promo3/reef-off.png|1.8

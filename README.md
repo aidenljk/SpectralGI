@@ -24,7 +24,9 @@ All images are unretouched offline renders of ordinary Minecraft worlds (1280x72
 - ReSTIR direct and indirect light resampling, an optional neural radiance cache, water caustics, sun glitter.
 - Entities and held lights take part in shadows, reflections and GI (your own body optionally).
 - LabPBR resource packs (specular and normal maps); generated material maps for packs without them.
-- OptiFine / Iris shader packs can post-process the path-traced frame (their composite and final passes).
+- Animated textures (lava, fire, kelp, portals) move in the traced picture.
+- OptiFine / Iris shader packs can post-process the path-traced frame and offline renders (their composite and
+  final passes: bloom, tonemap, grading), with an adjustable strength of the pack's look.
 
 **Offline (photo mode and cinema)**
 - F9 captures the scene around you; the render queue renders it later, also from the title screen, with pause and
@@ -97,6 +99,7 @@ with the jar on the class path.
 
 ## Documentation
 
+- [`docs/manual.md`](docs/manual.md): the player manual ([中文](docs/manual.zh-CN.md)).
 - [`docs/devlog.md`](docs/devlog.md): the development log with every design decision, measurement and rejected idea.
 - [`AGENTS.md`](AGENTS.md): layout, build and verification notes for contributors and coding agents.
 - [PRISM](https://github.com/aidenljk/PRISM): the papers on the Adaptive integrator and on wavelength reconnection,
