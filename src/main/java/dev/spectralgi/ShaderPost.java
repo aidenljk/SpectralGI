@@ -611,7 +611,9 @@ public final class ShaderPost {
             Vector4f key = sun.y >= 0 ? sunView : moonView;
             u.put("shadowLightPosition", key.x, key.y, key.z); u.put("upPosition", up.x, up.y, up.z);
             u.put("cameraPosition", oc[0], oc[1], oc[2]); u.put("previousCameraPosition", oc[0], oc[1], oc[2]); u.put("eyeAltitude", oc[1]);
-            u.put("isEyeInWater", oc[19] > .5f ? 1 : 0);
+            // (never "in water" for the pack: the path tracer has rendered the water as a medium already, and a pack's own
+            // under-water fog on top of it absorbed the light twice - Complementary turned an under-water render near black)
+            u.put("isEyeInWater", 0);
             float skyLight = oc[19] > .5f ? 8 : 15;
             u.put("eyeBrightness", 0f, skyLight * 16); u.put("eyeBrightnessSmooth", 0f, skyLight * 16);
             u.put("screenBrightness", .5f); u.put("nightVision", 0f); u.put("blindness", 0f); u.put("hideGUI", 1);
@@ -650,8 +652,8 @@ public final class ShaderPost {
             Vector4f key = sun.y >= 0 ? sunView : moonView;
             u.put("shadowLightPosition", key.x, key.y, key.z); u.put("upPosition", up.x, up.y, up.z);
             var submersion = camera.getSubmersionType();
-            u.put("isEyeInWater", submersion == net.minecraft.block.enums.CameraSubmersionType.WATER ? 1
-                    : submersion == net.minecraft.block.enums.CameraSubmersionType.LAVA ? 2
+            // water: 0, see the offline branch (the traced frame already contains the water as a medium)
+            u.put("isEyeInWater", submersion == net.minecraft.block.enums.CameraSubmersionType.LAVA ? 2
                     : submersion == net.minecraft.block.enums.CameraSubmersionType.POWDER_SNOW ? 3 : 0);
             var eye = camera.getBlockPos();
             float block = client.world.getLightLevel(net.minecraft.world.LightType.BLOCK, eye), sky = client.world.getLightLevel(net.minecraft.world.LightType.SKY, eye);
