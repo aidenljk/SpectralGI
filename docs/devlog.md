@@ -1065,3 +1065,8 @@ JDK: `C:\Program Files\Java\jdk-25.0.5.0.3`. Scripts need `powershell -NoProfile
   CheckpointTest 139 -> 286 -> 600 samples, checkpoint removed; AdaptiveTest (15 s, median relative error per pixel):
   room PT .045 / BPT .057 / VCM .066 / Adaptive .034, pool from above VCM .203 / Adaptive .0092, under water PT .456 /
   VCM .207 / Adaptive .017; reconnection off / on (60 s, 640x360): coast relMSE .0409 / .0231, lake .0139 / .0051.
+- Wavelength reconnection after a review of the paper (PRISM, papers/reconnection): (1) reconSolve builds its residual
+  basis from its own start point; built from the hero's refracted direction, the solver map depended on the hero and
+  the "one verdict per family" argument had a gap. (2) Canonical anchor closure (anchor = lane of the smallest
+  wavelength): hero polish + 6 solves instead of 13. A/B 60 s 640x360: coast relMSE .0345 -> .0184 (85.4% reconnected),
+  lake .0139 -> .0063 (6.0%). OpticsCheck PASS; ReconTest Adaptive vs PT within the PT reference's noise.

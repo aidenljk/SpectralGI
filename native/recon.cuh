@@ -23,10 +23,9 @@
 // T_m = lane m's own air transmittance, (1 - F_m) eta_m^2 and water transmittance (x sigma_s at a medium vertex), and
 // lane m's contributions are SPLATTED at p_m with the pixel filter (path-traced pixels only, __raygen__tilePT ->
 // reconImage -> __raygen__reconFold). With no dispersion every lane gives the ordinary path-tracing weight.
-// The roots must be one-to-one: all 12 directed solves (from every lane's root to every other wavelength) must find
-// the same four points, else the sample keeps the old collapse. That property belongs to the root set, not to the hero
-// that found it, so each path is either always reconnected or always collapsed (near caustic folds of the waves, where
-// one film point maps to several roots). Lanes whose camera -> s_k or s_k -> x1 segment is blocked, or whose film point
+// The roots must form a family that every member reproduces (canonical anchor closure, reconResolve), else the sample
+// keeps the old collapse. That property belongs to the root set, not to the hero that found it, so each path is either
+// always reconnected or always collapsed (near caustic folds of the waves, where one film point maps to several roots). Lanes whose camera -> s_k or s_k -> x1 segment is blocked, or whose film point
 // lies outside every path-traced pixel, have no path (weight 0, not in the sum). The visibility rays run after the
 // sample (reconValidate, from __raygen__tilePT where few values are live): the sample carries provisional weights over
 // all lanes and the accumulators are rescaled to the true sum then.
@@ -133,10 +132,17 @@ SG bool reconRefract(V cam,V face,V e1,V e2,V s,float eta,float time,V& t,V& ta,
 // Newton's method on the surface point s (plane through s0 spanned by e1, e2) whose refracted ray (index ratio eta)
 // passes through x1. f1, f2: a fixed basis across the refracted direction (the residual's two components). x1, start
 // and s relative to the camera.
-SG bool reconSolve(V cam,V face,V e1,V e2,V f1,V f2,V x1,float eta,float time,V start,V& s) {
+SG bool reconSolve(V cam,V face,V e1,V e2,V x1,float eta,float time,V start,V& s) {
     s=start;
     const V r0=x1-start;
-    const float reach=.25f*sqrtf(dot3(r0,r0))+.05f;      // roots of the other wavelengths lie within ~1% of the depth
+    const float len0=sqrtf(dot3(r0,r0));
+    if(!(len0>1e-5f)) return false;
+    // The residual's two components: a basis across the direction from the START point to x1 - a function of this
+    // solve's own inputs. The map (wavelength, start) -> root must not depend on which lane is the hero: with a basis
+    // built from the hero's refracted direction it did, and the closure argument (one verdict per family) had a gap.
+    const V u0=r0*(1.f/len0);
+    const V f1=unit(cross3(u0,fabsf(u0.y)<.9f?vec(0.f,1.f,0.f):vec(1.f,0.f,0.f))), f2=cross3(u0,f1);
+    const float reach=.25f*len0+.05f;      // roots of the other wavelengths lie within ~1% of the depth
     int settled=0;
     for(int it=0;it<14;++it) {
         V t,ta,tb;
@@ -191,7 +197,6 @@ SG bool reconResolve(const T& tracer,const CM& cm,ReconMem& m,V cam,V x1,bool me
     const V e1=unit(cross3(face,fabsf(face.y)<.9f?vec(0.f,1.f,0.f):vec(1.f,0.f,0.f))), e2=cross3(face,e1);
     const V X1=x1-cam, S0=rs.s0-cam;          // camera-relative (see reconRefract)
     const V u0=unit(X1-S0);
-    const V f1=unit(cross3(u0,fabsf(u0.y)<.9f?vec(0.f,1.f,0.f):vec(1.f,0.f,0.f))), f2=cross3(u0,f1);
     // per-lane inputs in plain arrays (the loops below index them at run time; w itself must stay in registers)
     const MediumSpec air=mediumSpectral(0u,w), wat=mediumSpectral(water,w);
     float eta[NW], lam[NW], extA[NW], extW[NW], scW[NW];
@@ -201,19 +206,37 @@ SG bool reconResolve(const T& tracer,const CM& cm,ReconMem& m,V cam,V x1,bool me
         eta[k]=interfaceIndex(rs.b.from,w.l[k])/interfaceIndex(rs.b.to,w.l[k]);
         extA[k]=air.sigmaA.v[k]+air.sigmaS.v[k]; extW[k]=wat.sigmaA.v[k]+wat.sigmaS.v[k]; scW[k]=wat.sigmaS.v[k];
     }
-    // the hero's root (its traced point lies a ray offset off the exact path), the other roots from it, then the rest
-    // of the closure test: from every root, every other wavelength finds the same root again
+    // The hero's root (its traced point lies a ray offset off the exact path), then the family by the canonical anchor
+    // closure: the anchor A is the lane of the smallest wavelength - a property of the packet, not of the hero.
+    // r = N_A(hero root); s_i = N_i(r) for the other lanes; accepted iff N_A(s_i) = r for every i and the hero's rebuilt
+    // root is the one it started from. Any member then reproduces r and with it the same family, so the verdict is a
+    // property of the family (each path is always reconnected or always collapsed), with 2 NW - 2 solves instead of the
+    // NW (NW - 1) of testing every ordered pair (7 with the hero's polish, was 13).
     V s[NW];
-    if(!reconSolve(cam,face,e1,e2,f1,f2,X1,eta[0],time,S0,s[0])) { reconStat(2); return false; }
-    for(int k=1;k<NW;++k) if(!reconSolve(cam,face,e1,e2,f1,f2,X1,eta[k],time,s[0],s[k])) { reconStat(3); return false; }
-    if(!(OFF.reconnect&2))
-    for(int i=1;i<NW;++i) for(int j=0;j<NW;++j) {
-        if(j==i) continue;
+    if(!reconSolve(cam,face,e1,e2,X1,eta[0],time,S0,s[0])) { reconStat(2); return false; }
+    int A=0;
+    for(int k=1;k<NW;++k) if(lam[k]<lam[A]) A=k;
+    V r=s[0];
+    if(A!=0 && !reconSolve(cam,face,e1,e2,X1,eta[A],time,s[0],r)) { reconStat(3); return false; }
+    const V heroRoot=s[0];
+    s[A]=r;
+    for(int i=0;i<NW;++i) {
+        if(i==A) continue;
         V q;
-        if(!reconSolve(cam,face,e1,e2,f1,f2,X1,eta[j],time,s[i],q)) { reconStat(4); return false; }
-        const V dq=q-s[j], rj=X1-s[j];
+        if(!reconSolve(cam,face,e1,e2,X1,eta[i],time,r,q)) { reconStat(3); return false; }
+        const V rj=X1-q;
         const float tol=1e-4f*fmaxf(1.f,sqrtf(dot3(rj,rj)));
-        if(dot3(dq,dq)>tol*tol) { reconStat(4); return false; }
+        if(i==0) {                           // the hero: its rebuilt root (N_A of it was the first solve)
+            const V dq=q-heroRoot;
+            if(dot3(dq,dq)>tol*tol) { reconStat(4); return false; }
+            continue;
+        }
+        s[i]=q;
+        if(OFF.reconnect&2) continue;        // diagnostics: no verification
+        V back;
+        if(!reconSolve(cam,face,e1,e2,X1,eta[A],time,q,back)) { reconStat(4); return false; }
+        const V db=back-r;
+        if(dot3(db,db)>tol*tol) { reconStat(4); return false; }
     }
     // per lane: film point, Jacobians, probabilities and its own transmission
     const float* c=params.camera;
