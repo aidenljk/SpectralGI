@@ -39,7 +39,7 @@ public final class SpectralClient {
     static int dlssQuality = Settings.integer("dlssQuality", -1, -1, 5);
     private static final int[] AUTO_MODES = {2, 1, 0, 3};   // quality ... ultra performance
     private static final double[] UPSCALE = {1.5, 1.724, 2.0, 3.0};   // output / render size per auto mode
-    private static final String[] AUTO_NAMES = {"Quality", "Balanced", "Performance", "Ultra Performance"};
+    private static final String[] AUTO_KEYS = {"spectralgi.dlss.quality", "spectralgi.dlss.balanced", "spectralgi.dlss.performance", "spectralgi.dlss.ultra_performance"};
     static final double budget = Settings.number("budgetMs", 15, 4, 50);
     private static int autoLevel = 2, autoSamples;
     private static double autoAverage;
@@ -51,7 +51,8 @@ public final class SpectralClient {
     static boolean restirGi = Settings.flag("restirGi", true);
     // vanilla's terrain fog over the traced image (-Dspectralgi.compositeFog=false: none)
     private static final boolean compositeFog = Settings.flag("compositeFog", true);
-    static String dlssStatus = "DLSS not requested";
+    private static final String DLSS_NONE = "DLSS not requested", DLSS_OFF = "DLSS off";
+    static String dlssStatus = DLSS_NONE;
     private static int dlssW, dlssH, dlssQ = -1;
     private static int[] dlssSizes;   // optimal w, h, min w, h, max w, h
     private static boolean dlssOn, settingsDown;
@@ -132,6 +133,53 @@ public final class SpectralClient {
         blockAtlas = atlas;
         atlasWidth = layout.width(); atlasHeight = layout.height();
         atlasDirty = true;
+        // the animated sprites of this atlas and where they sit (spriteFrame)
+        animatedSprites.clear();
+        for (var sprite : layout.regions().values()) {
+            try (var animation = sprite.createAnimation()) {
+                if (animation != null) animatedSprites.put(sprite.getContents(), new int[]{sprite.getX(), sprite.getY()});
+            } catch (RuntimeException e) { LOG.warn("Animated sprite {} could not be inspected", sprite.getContents().getId(), e); }
+        }
+    }
+
+    // Animated sprites (lava, fire, kelp, sea lanterns, portals ...): as vanilla uploads a sprite's next frame into its
+    // atlas texture, the same pixels go into the traced atlas and its Java copy (snapshots, the entity atlas). Animated
+    // blocks then move in the traced picture, and the traced cutout shapes are those vanilla rasterizes: the composite
+    // is depth-tested against vanilla's terrain, where a kelp frond of another frame showed as dark texels.
+    private static final java.util.IdentityHashMap<net.minecraft.client.texture.SpriteContents, int[]> animatedSprites = new java.util.IdentityHashMap<>();
+    private static ByteBuffer spriteStaging;
+    private static final boolean animate = Settings.flag("animatedTextures", true);
+
+    /** SpriteMixin: `contents` uploads the frame at (skipX, skipY) of images[0] to (x, y) of its atlas (render thread). */
+    public static void spriteFrame(net.minecraft.client.texture.SpriteContents contents, int x, int y, int skipX, int skipY,
+                                   net.minecraft.client.texture.NativeImage[] images) {
+        if (!animate || animatedSprites.isEmpty() || atlasDirty || atlasCopy == null) return;   // (a pending full upload reads this frame)
+        int[] at = animatedSprites.get(contents);
+        if (at == null || images == null || images.length == 0 || images[0] == null) return;
+        if (!com.mojang.blaze3d.systems.RenderSystem.isOnRenderThread()) return;
+        var image = images[0];
+        int w = contents.getWidth(), h = contents.getHeight();
+        if (x != at[0] || y != at[1] || image.getFormat() != net.minecraft.client.texture.NativeImage.Format.RGBA || skipX < 0 || skipY < 0
+                || skipX > image.getWidth() - w || skipY > image.getHeight() - h || x < 0 || y < 0 || x > atlasCopyW - w || y > atlasCopyH - h) return;
+        long pixels = ((dev.spectralgi.mixin.ImageAccess)(Object)image).spectralgi$pointer();
+        if (pixels == 0) return;
+        long row = 4L * w;
+        if (spriteStaging == null || spriteStaging.capacity() < row * h) {
+            if (spriteStaging != null) MemoryUtil.memFree(spriteStaging);
+            spriteStaging = MemoryUtil.memAlloc(Math.toIntExact(row * h));
+        }
+        long staged = MemoryUtil.memAddress(spriteStaging), copy = MemoryUtil.memAddress(atlasCopy);
+        for (int r = 0; r < h; ++r) {
+            MemoryUtil.memCopy(pixels + ((long)(skipY + r) * image.getWidth() + skipX) * 4L, staged + r * row, row);
+            MemoryUtil.memCopy(staged + r * row, copy + ((long)(y + r) * atlasCopyW + x) * 4L, row);
+        }
+        if (!initialized || failed) return;
+        try {
+            NativeBridge.atlasRegion(x, y, w, h, spriteStaging);
+        } catch (RuntimeException | LinkageError e) {
+            animatedSprites.clear();
+            LOG.warn("Animated textures are off: the renderer did not take a sprite frame", e);
+        }
     }
 
     public static boolean traced(ChunkBuilder.ChunkData data) {
@@ -297,16 +345,18 @@ public final class SpectralClient {
 
     /** Status shown in the settings screen: the active reconstruction and, in Auto, the chosen mode. */
     static String statusLine() {
-        String preset = Presets.status();
-        if (!preset.isEmpty()) return dlssStatus + " [Adaptive: " + preset + "]";
-        if (!dlssOn || dlssQuality >= 0) return dlssStatus;
-        return dlssStatus + " [Auto: " + AUTO_NAMES[autoLevel] + "]";
+        // (the renderer's own DLSS status line - sizes, model, failure reasons - stays as it reports it)
+        String dlss = dlssStatus.equals(DLSS_NONE) ? Lang.get("spectralgi.status.dlss_none") : dlssStatus.equals(DLSS_OFF) ? Lang.get("spectralgi.status.dlss_off") : dlssStatus;
+        String preset = Presets.status(true);
+        if (!preset.isEmpty()) return Lang.get("spectralgi.status.adaptive", dlss, preset);
+        if (!dlssOn || dlssQuality >= 0) return dlss;
+        return Lang.get("spectralgi.status.auto", dlss, Lang.get(AUTO_KEYS[autoLevel]));
     }
 
     private static boolean useDlss(int displayW, int displayH) {
         boolean wanted = denoiser == 2 && !reference && presenter.interop();
         if (!wanted) {
-            if (dlssOn) { NativeBridge.dlss(0, 0, 0); dlssOn = false; dlssStatus = "DLSS off"; }
+            if (dlssOn) { NativeBridge.dlss(0, 0, 0); dlssOn = false; dlssStatus = DLSS_OFF; }
             dlssQ = -1;
             return false;
         }

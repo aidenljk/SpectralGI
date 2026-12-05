@@ -572,6 +572,7 @@ SG V mediumTransmittance(unsigned m,float d) {
 // Rays that leave the traced geometry inside a medium: water and glass continue for 16
 // blocks, the air haze layer for 96. Camera paths and shadow rays use the same depth.
 SG float openDepth(unsigned m) { return m?16.f:96.f; }
+constexpr float OPEN_VIEW=96.f;      // ... and the camera's own ray through open water (pathtrace.cu walk)
 
 SG float currentExposure() {
     if(params.camera[C_MANUAL]>0.f) return params.camera[C_MANUAL];

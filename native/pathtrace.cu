@@ -462,6 +462,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
     for(int events=0;events<(strict?4096:96);++events) {
         // the walk's only closest-hit call site; before the first scattering vertex the ray still looks (VIS_LOOK: foliage
         // as drawn, see scene.cuh foliageTested), after it it carries light
+        const bool eyeSegment=traced;        // the camera's own ray (the primary pass traced it)
         if(!traced) h=trace(o,dir,FAR_RAY,OPTIX_RAY_FLAG_NONE,scatterCount?RAY_LIGHT:255u);
         traced=false;
         if(!scatterCount && h.t>0.f) travelled+=h.t;
@@ -491,7 +492,10 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
         V p;
         segKeep=1.f;
         if(scatters) {
-            float tmax=hit?h.t:openDepth(incident);
+            // The camera's own ray through open water (a view along the sea from under water) runs on for OPEN_VIEW
+            // blocks: with the 16 of every other ray the horizon sky showed through the water as a bright band where the
+            // traced region ends. No light-sampling strategy produces this segment, so the two depths never meet in MIS.
+            float tmax=hit?h.t:eyeSegment && kind(incident)==3?OPEN_VIEW:openDepth(incident);
             V pick=vec(fmaxf(throughput.x,0.f),fmaxf(throughput.y,0.f),fmaxf(throughput.z,0.f));
             float mass=pick.x+pick.y+pick.z;
             pick=mass>0.f?pick*(1.f/mass):gray(1.f/3.f);
@@ -1415,7 +1419,8 @@ extern "C" __global__ void __raygen__camera() {
         V travel=dir*h.t;
         float edge=fmaxf(fabsf(travel.x),fmaxf(fabsf(travel.z),fabsf(travel.y)));
         float fade=sat((radius-edge)/(params.coverageBand>0.f?params.coverageBand:fmaxf(4.f,radius*.42f)));
-        coverage=fade*fade*(3.f-2.f*fade);
+        // (camera under water: no fade to vanilla's picture, which is its fog colour at that distance - see the depth below)
+        coverage=params.camera[C_UNDERWATER]>.5f?1.f:fade*fade*(3.f-2.f*fade);
         normal=dot3(dir,first.ng)<0.f?first.ng:-first.ng;
         guideClass=kind(first.material)==3?2.f:dielectric(first.material)?1.5f:1.f;
         distance=h.t;
@@ -1431,7 +1436,13 @@ extern "C" __global__ void __raygen__camera() {
     writeMotion(id,at,point,!hitSomething,gloss,normal);
     // The composite is depth-tested against vanilla's depth buffer with the FIRST surface (glass and
     // water surfaces included), so geometry the tracer has not received yet is not painted over.
-    if(params.compositeDepth) params.compositeDepth[at]=hitSomething?h.t*dot3(dir,read3(params.camera+3)):1e4f;
+    // A camera under water sees nothing beyond the traced region through the water: a ray that leaves the region covers
+    // vanilla's terrain behind it (drawn in vanilla's fog colour: a bright band along the horizon of every under-water view)
+    // from where it leaves - its depth is that distance, not the sky's. Vanilla's entities in front of it stay visible.
+    float missDepth=1e4f;
+    if(!hitSomething && params.camera[C_UNDERWATER]>.5f)
+        missDepth=radius/fmaxf(fabsf(dir.x),fmaxf(fabsf(dir.y),fabsf(dir.z)))*dot3(dir,read3(params.camera+3));
+    if(params.compositeDepth) params.compositeDepth[at]=hitSomething?h.t*dot3(dir,read3(params.camera+3)):missDepth;
     if(params.dlssOn) {
         // Guides come from the first surface itself (deterministic per pixel, even when the camera
         // ray scattered in water first). Through clear glass or water they describe the surface seen

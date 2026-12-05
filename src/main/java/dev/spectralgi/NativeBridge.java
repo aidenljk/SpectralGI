@@ -135,6 +135,8 @@ public final class NativeBridge {
 
     public static native void init(byte[] ptx);
     public static native void atlas(int width, int height, ByteBuffer rgba);
+    /** Replaces a rectangle of the atlas (RGBA bytes, the atlas row order): the next frame of an animated sprite. */
+    public static native void atlasRegion(int x, int y, int width, int height, ByteBuffer rgba);
     /** LabPBR _s (spec) and _n (normal) RGBA8 atlases with the block atlas layout (row 0 = top). */
     public static native void pbrAtlas(int width, int height, ByteBuffer spec, ByteBuffer normal);
     public static native void section(int sx, int sy, int sz, ByteBuffer quads, int count);

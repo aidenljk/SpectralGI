@@ -98,7 +98,7 @@ final class CinemaScreen extends Screen {
         context.drawCenteredTextWithShadow(textRenderer, title, width / 2, height / 2 - 84, 0xFFFFFF);
         Path rec = latestRecording();
         String info = rec == null ? "-" : rec.getFileName().toString();
-        try { if (rec != null) info += "  keyframes: " + Cinema.readTrack(rec).size(); } catch (IOException ignored) {}
+        try { if (rec != null) info = Lang.get("spectralgi.cinema.keyframes", info, Cinema.readTrack(rec).size()); } catch (IOException ignored) {}
         context.drawCenteredTextWithShadow(textRenderer, Text.literal(info), width / 2, height / 2 - 72, 0xA0A0A0);
     }
 

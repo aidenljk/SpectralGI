@@ -49,18 +49,18 @@ public final class ShaderPost {
     // installed pack (its own instance, kept while jobs keep choosing it).
     private static ShaderPost active, offlineActive;
     private static String offlineLoaded = "";
-    private static String loadedName = "", status = "";
+    private static String loadedName = "", failure = "";
     private static int loadedDimension = Integer.MIN_VALUE;
     private static boolean failed;
 
     /** One line for the settings screen. */
-    static String status() { return status; }
+    static String status() { return failed ? Lang.get("spectralgi.pack.status.failed", failure) : active == null ? "" : active.describe(true); }
 
     /** Forget the loaded pack (selection changed, resources reloaded). */
     static void reload() {
         if (active != null) active.destroy();
         if (offlineActive != null) offlineActive.destroy();
-        active = null; offlineActive = null; loadedName = ""; offlineLoaded = ""; failed = false; status = "";
+        active = null; offlineActive = null; loadedName = ""; offlineLoaded = ""; failed = false; failure = "";
     }
 
     private static final class Program {
@@ -81,6 +81,7 @@ public final class ShaderPost {
     /** The colortex the frame goes into: the pack's scene colour buffer (0 for most, 3 for Complementary). */
     private int frameBuffer, offlineFrameBuffer;
     private Input offlineInput = Input.LINEAR;
+    private String reason = "";                             // what stopped the pass before the tail (status line)
     private final boolean[] used = new boolean[16];           // buffers the tails read or write (only those get textures)
     private final int[][] textures = new int[16][2];
     private final int[] current = new int[16];
@@ -232,22 +233,24 @@ public final class ShaderPost {
         }
         input = inputOf(tail);
         hdrInput = input == Input.SCENE;
-        StringBuilder sb = new StringBuilder();
-        sb.append(pack.kind == ShaderPack.Kind.PATH_TRACED ? "path-traced pack, its GI is off; " : "");
-        if (tail.isEmpty()) sb.append("no usable post-processing").append(reason.isEmpty() ? "" : " (" + reason + ")");
-        else {
-            sb.append("runs ").append(tail.get(0).pass.name);
-            if (tail.size() > 1) sb.append("..").append(tail.get(tail.size() - 1).pass.name);
-            sb.append(" (").append(tail.size()).append(" of ").append(programs.size()).append(", colortex").append(frameBuffer)
-              .append(input == Input.SCENE ? ", HDR in)" : input == Input.LINEAR ? ", linear in)" : ", display in)");
-        }
-        status = sb.toString();
-        SpectralClient.LOG.info("Shader pack {}: {}{}", pack.name, status, reason.isEmpty() ? "" : "; first pass left out: " + reason);
+        this.reason = reason;
+        SpectralClient.LOG.info("Shader pack {}: {}{}", pack.name, describe(false), reason.isEmpty() ? "" : "; first pass left out: " + reason);
         for (String note : pack.notes) SpectralClient.LOG.info("Shader pack {}: {}", pack.name, note);
         for (Program p : programs) SpectralClient.LOG.info("Shader pack {}: {} writes {} reads {}{}", pack.name, p.pass.name,
                 java.util.Arrays.toString(p.pass.drawBuffers), p.samplers, p.unsupported ? " (" + p.why + ")" : "");
         SpectralClient.LOG.info("Shader pack {}: offline renders run the same passes with their depth AOV; without it {}", pack.name,
                 offlineTail.isEmpty() ? "nothing (every usable tail needs depth)" : offlineTail.get(0).pass.name + ".." + offlineTail.get(offlineTail.size() - 1).pass.name);
+    }
+
+    /** One line for the settings screen (localized) or the log (English): which passes run on what input. */
+    private String describe(boolean localized) {
+        java.util.function.BiFunction<String, Object[], String> t = (key, args) -> localized ? Lang.get(key, args) : Lang.english(key, args);
+        Object[] none = {};
+        String head = pack.kind == ShaderPack.Kind.PATH_TRACED ? t.apply("spectralgi.pack.status.ptgi", none) : "";
+        if (tail.isEmpty()) return head + t.apply("spectralgi.pack.status.none", none) + (reason.isEmpty() ? "" : " (" + reason + ")");
+        String range = tail.get(0).pass.name + (tail.size() > 1 ? ".." + tail.get(tail.size() - 1).pass.name : "");
+        String in = t.apply(input == Input.SCENE ? "spectralgi.pack.input.scene" : input == Input.LINEAR ? "spectralgi.pack.input.linear" : "spectralgi.pack.input.display", none);
+        return head + t.apply("spectralgi.pack.status.runs", new Object[]{range, tail.size(), programs.size(), "colortex" + frameBuffer, in});
     }
 
     /** What a tail expects as its input, from its live code: a tonemap -> scene-referred; only a gamma encode ->
@@ -279,9 +282,9 @@ public final class ShaderPost {
             active.run(fb.fbo, fb.getColorAttachment(), fb.getDepthAttachment(), fb.textureWidth, fb.textureHeight, true, active.tail);
         } catch (Exception | LinkageError e) {
             failed = true;
-            status = "failed: " + e.getMessage();
+            failure = String.valueOf(e.getMessage());
             SpectralClient.LOG.error("Shader pack {} failed", packName, e);
-            if (client.player != null) client.player.sendMessage(Lang.text("spectralgi.pack.message", status), false);
+            if (client.player != null) client.player.sendMessage(Lang.text("spectralgi.pack.message", status()), false);
         }
     }
 

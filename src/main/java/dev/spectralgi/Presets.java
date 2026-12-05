@@ -120,7 +120,7 @@ final class Presets {
                 for (int i = 1; i < l.length; ++i) if (Math.abs(cost(l[i]) - c) < Math.abs(cost(l[best]) - c)) best = i;
                 if (l[best].dlss() != c0) modeChanged = now;
                 rung = best; use(l[rung]); changed = now; samples = 0;
-                SpectralClient.LOG.info("Adaptive preset: {} (scene class changed)", status());
+                SpectralClient.LOG.info("Adaptive preset: {} (scene class changed)", status(false));
                 return;
             }
         }
@@ -143,14 +143,17 @@ final class Presets {
         if (next != rung) {
             if (l[next].dlss() != l[rung].dlss()) modeChanged = now;
             rung = next; use(l[rung]); changed = now; samples = 0;
-            SpectralClient.LOG.info("Adaptive preset: {} (GPU {} ms, budget {} ms)", status(), String.format("%.1f", average), budget);
+            SpectralClient.LOG.info("Adaptive preset: {} (GPU {} ms, budget {} ms)", status(false), String.format("%.1f", average), budget);
         }
     }
-    /** Status: the preset and, for Adaptive, the scene class and the rung in use. */
-    static String status() {
+    /** Status: for Adaptive the scene class and the rung in use ("" for the other presets); localized for the settings
+     *  screen, English for the log. */
+    static String status(boolean localized) {
         if (preset != Preset.ADAPTIVE) return "";
         Rung r = current()[rung];
-        String[] dlss = {"Performance", "Balanced", "Quality", "Ultra Performance", "", "DLAA"};
-        return (enclosed ? "enclosed" : "open sky") + ", DLSS " + dlss[r.dlss()] + ", " + r.bounces() + " bounces" + (r.cache() ? " + cache" : "");
+        String[] dlss = {"performance", "balanced", "quality", "ultra_performance", "auto", "dlaa"};
+        java.util.function.Function<String, String> t = key -> localized ? Lang.get(key) : Lang.english(key);
+        return String.format(t.apply("spectralgi.status.rung"), t.apply(enclosed ? "spectralgi.status.enclosed" : "spectralgi.status.open_sky"),
+                t.apply("spectralgi.dlss." + dlss[Math.clamp(r.dlss(), 0, 5)]), r.bounces(), r.cache() ? t.apply("spectralgi.status.cache") : "");
     }
 }

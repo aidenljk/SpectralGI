@@ -46,5 +46,12 @@ public final class Lang {
         try { return String.format(pattern, plain); } catch (RuntimeException e) { return pattern; }
     }
 
+    /** The English text whatever the game language (log lines built from the same keys as the interface). */
+    public static synchronized String english(String key, Object... args) {
+        if (fallback == null) fallback = read("en_us");
+        String pattern = fallback.getOrDefault(key, key);
+        try { return String.format(pattern, args); } catch (RuntimeException e) { return pattern; }
+    }
+
     public static Text text(String key, Object... args) { return Text.literal(get(key, args)); }
 }

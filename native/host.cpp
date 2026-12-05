@@ -400,6 +400,7 @@ public:
     Device gpu; // Must outlive every allocation and timer.
     void initialize(const char* ptx, std::size_t bytes);
     void setAtlas(int width, int height, const unsigned char* pixels);
+    void updateAtlas(int x, int y, int width, int height, const unsigned char* pixels);
     void setSection(Key key, const Quad* quads, unsigned count);
     void remove(Key key);
     void reset();
@@ -793,6 +794,22 @@ void Renderer::setAtlas(int w, int h, const unsigned char* pixels) {
     atlasHeight = h;
     lightsDirty = true;
     historyValid = false;
+}
+
+// A rectangle of the atlas replaced in place: the next frame of an animated sprite (lava, fire, kelp, sea lanterns),
+// uploaded as vanilla uploads it into its own atlas texture. Texel colours only: the emitter table (sampling
+// probabilities; the radiance is read per texel) and the temporal history stay.
+void Renderer::updateAtlas(int x, int y, int w, int h, const unsigned char* pixels) {
+    if (cpuAtlas.empty() || w <= 0 || h <= 0 || x < 0 || y < 0 || x > atlasWidth - w || y > atlasHeight - h) return;
+    const size_t row = size_t(w) * 4, bytes = row * size_t(h);
+    for (int r = 0; r < h; ++r) std::memcpy(cpuAtlas.data() + 4 * (size_t(y + r) * atlasWidth + x), pixels + row * r, row);
+    auto t = transfer(bytes);
+    std::memcpy(t.data(), pixels, bytes);
+    CUDA_MEMCPY2D c{};
+    c.srcMemoryType = CU_MEMORYTYPE_HOST; c.srcHost = t.data(); c.srcPitch = row;
+    c.dstMemoryType = CU_MEMORYTYPE_DEVICE; c.dstDevice = atlas.get(); c.dstPitch = size_t(atlasWidth) * 4;
+    c.dstXInBytes = size_t(x) * 4; c.dstY = size_t(y); c.WidthInBytes = row; c.Height = size_t(h);
+    CU(cuMemcpy2DAsync(&c, t.slot.stream));
 }
 
 void Renderer::ensureIndices(unsigned count) {
@@ -3265,6 +3282,13 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_atlas(JNIEnv* env,jclass
         require(w>0 && h>0 && w<=32768 && h<=32768 && uint64_t(w)*h<=(1ull<<28),"invalid RGBA atlas dimensions");
         auto* data=static_cast<const unsigned char*>(direct(env,buffer,size_t(w)*h*4));
         r.setAtlas(w,h,data);
+    });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_atlasRegion(JNIEnv* env,jclass,jint x,jint y,jint w,jint h,jobject buffer) {
+    withRenderer(env,[&](Renderer& r) {
+        require(w>0 && h>0 && w<=32768 && h<=32768 && x>=0 && y>=0,"invalid atlas region");
+        auto* data=static_cast<const unsigned char*>(direct(env,buffer,size_t(w)*h*4));
+        r.updateAtlas(x,y,w,h,data);
     });
 }
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_section(JNIEnv* env,jclass,jint x,jint y,jint z,jobject buffer,jint count) {
