@@ -200,6 +200,8 @@ public final class SpectralClient {
         boolean f8 = GLFW.glfwGetKey(client.getWindow().getHandle(), GLFW.GLFW_KEY_F8) == GLFW.GLFW_PRESS;
         if (f8 && !toggleDown && client.currentScreen == null) {
             enabled = !enabled;
+            // switching on again after a failure is a retry (a transient error, e.g. GPU memory, need not cost a restart)
+            if (enabled && failed) { failed = false; logged = false; LOG.info("Spectral GI: retrying after the last failure"); }
             if (client.player != null) client.player.sendMessage(Lang.text(enabled ? "spectralgi.toggle.on" : "spectralgi.toggle.off"), true);
         }
         toggleDown = f8;

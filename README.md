@@ -11,6 +11,7 @@ photographs and film, in one Fabric mod.
 | --- | --- |
 | ![Forest lake](docs/images/forest-lake.jpg) | ![Aquarium](docs/images/aquarium-cat.jpg) |
 | ![Lantern cellar](docs/images/lantern-cellar.jpg) | ![Coast](docs/images/coast-113400.jpg) |
+| ![Reef under water](docs/images/underwater-reef.jpg) | ![Cherry grove](docs/images/cherry-grove.jpg) |
 
 All images are unretouched offline renders of ordinary Minecraft worlds (1280x720, 30 minutes on an RTX 5060 Laptop GPU).
 

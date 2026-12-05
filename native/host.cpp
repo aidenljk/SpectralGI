@@ -2736,10 +2736,14 @@ void Renderer::adaptiveDecide() {
     // several. Here mu is scanned over 2^-9 .. 2^9 times the multiplier found, for each light-path count and each cost
     // regime of the bidirectional tiles (none; their full rate; the camera rate plus the light pass's set-up cost), each
     // candidate polished once with its own R / C, with the same per-tile hysteresis; every candidate is scored with
-    // the exact model, and the best one replaces the fixed point if it is 3% better. (PRISM, papers/adaptive: the scan
+    // the exact model, and the best one replaces the fixed point if it is 10% better (the statistics are noisy: at 3% it
+    // replaced the fixed point at nearly every decision of a lake view). (PRISM, papers/adaptive: the scan
     // is within 0.2% of brute force over all assignments; a plain fixed point was 18% off on average.)
     {
-        static const bool scanOn=!(std::getenv("SPECTRALGI_ADAPT_SCAN")&&std::atoi(std::getenv("SPECTRALGI_ADAPT_SCAN"))==0);
+        // Opt-in (SPECTRALGI_ADAPT_SCAN=1): on the two game scenes tried (coast, lake; 60 s) it rarely differed from the
+        // fixed point and the image error stayed within run-to-run noise (relMSE .0271 / .0243 and .0056 / .0064 without /
+        // with) - the measured variances are too noisy for its extra freedom to pay yet.
+        static const bool scanOn=std::getenv("SPECTRALGI_ADAPT_SCAN")&&std::atoi(std::getenv("SPECTRALGI_ADAPT_SCAN"))!=0;
         static const double kTop=std::getenv("SPECTRALGI_ADAPT_KMAX")?std::clamp(std::atof(std::getenv("SPECTRALGI_ADAPT_KMAX")),1.0,double(ADAPT_MAX_K)):double(ADAPT_MAX_K);
         const bool setup=A.cBDcam>0 && A.msFullPass>0;
         auto total=[&](const std::vector<unsigned char>& mo,const std::vector<double>& ks,double N,double& R,double& C) {
@@ -2789,7 +2793,7 @@ void Renderer::adaptiveDecide() {
                     }
                 }
             }
-            if (!bestMode.empty() && bestF<.97*FA) {
+            if (!bestMode.empty() && bestF<.90*FA) {
                 mode=bestMode; kk=bestK; if (chooseN) Nsel=bestN;
                 toBD=toPT=0;
                 for (int t=0;t<T;++t) if (mode[size_t(t)]!=A.mode[size_t(t)]) (mode[size_t(t)]?++toBD:++toPT);

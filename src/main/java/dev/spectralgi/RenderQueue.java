@@ -125,13 +125,17 @@ public final class RenderQueue {
         Path tmp = Files.createTempDirectory("spectralgi-import");
         try {
             boolean folder = false;
+            long unpacked = 0; int entries = 0;
             try (var zip = new java.util.zip.ZipInputStream(Files.newInputStream(source))) {
                 for (var e = zip.getNextEntry(); e != null; e = zip.getNextEntry()) {
                     if (e.isDirectory()) continue;
                     Path out = tmp.resolve(e.getName()).normalize();
                     if (!out.startsWith(tmp)) throw new IOException("bad entry " + e.getName());    // no path escapes
                     Files.createDirectories(out.getParent());
-                    Files.copy(zip, out, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    // (a crafted archive must not fill the disk: scenes are tens of megabytes, recordings a few gigabytes)
+                    if (++entries > 200_000) throw new IOException("the export holds too many files");
+                    unpacked += Files.copy(zip, out, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    if (unpacked > (32L << 30)) throw new IOException("the export unpacks to more than 32 GB");
                     if (e.getName().startsWith("scene/")) folder = true;
                 }
             }

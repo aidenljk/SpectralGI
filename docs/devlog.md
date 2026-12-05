@@ -1041,7 +1041,9 @@ JDK: `C:\Program Files\Java\jdk-25.0.5.0.3`. Scripts need `powershell -NoProfile
   sprite to Renderer::updateAtlas (cuMemcpy2DAsync of the rectangle) and to the Java atlas copy. GPU time unchanged.
 - Adaptive, allocation: after the fixed-point rounds a global scan over the multiplier mu = R / C (25 values x light-path
   counts x 3 cost regimes of the bidirectional tiles, each polished once, same hysteresis) scores every candidate with
-  the exact model and replaces the fixed point if it is 3% better (SPECTRALGI_ADAPT_SCAN=0: off). Theory and numerical
+  the exact model and replaces the fixed point if it is 10% better. OPT-IN (SPECTRALGI_ADAPT_SCAN=1): at 3% it replaced
+  the fixed point at nearly every decision (noisy statistics); at 10%, coast / lake 60 s relMSE without / with the scan
+  .0271 / .0243 and .0056 / .0064: within run-to-run noise, so the default stays the fixed point. Theory and numerical
   check: PRISM papers/adaptive, reference/adaptive_ref.cpp (scan within 0.2% of brute force; plain fixed point 18% off
   on average in random instances).
 - Under-water promo shot (data/promo/promo3 underwater-reef; a reef built with commands at the shelf edge of the coast
