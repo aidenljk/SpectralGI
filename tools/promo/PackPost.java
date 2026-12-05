@@ -18,7 +18,9 @@ import javax.imageio.ImageIO;
  * Promo tool (not part of SpectralGI): runs finished offline renders through SpectralGI's own offline shader pack
  * post-process (ShaderPost.processImage, the same call RenderQueue's post hook makes for final-post.png) for several packs,
  * from the title screen, then quits.
- *   -Dpromo.post=<list file>   lines: <denoised.exr>|<w>|<h>|<exposure>|<output prefix>
+ *   -Dpromo.post=<list file>   lines: <denoised.exr>|<w>|<h>|<exposure>|<output prefix>[|<scene.sgscene>]
+ *                              (depth.exr next to the image and the scene's camera give the pack its depth buffer and
+ *                              its sun / time uniforms, as RenderQueue's post hook does)
  *   -Dpromo.packs=<pack,pack>  file names in <game>/shaderpacks
  * Output: <prefix>-<pack id>.png. Log: <list file>.log
  */
@@ -76,7 +78,7 @@ public final class PackPost implements net.fabricmc.api.ClientModInitializer {
             Thread.sleep(8000);   // let the title screen settle (resource reload, first frames)
             Executor ex = (Executor) c;
             Class<?> sp = Class.forName("dev.spectralgi.ShaderPost", true, PackPost.class.getClassLoader());
-            Method process = sp.getDeclaredMethod("processImage", float[].class, int.class, int.class, String.class);
+            Method process = sp.getDeclaredMethod("processImage", float[].class, int.class, int.class, String.class, float[].class, float[].class);
             process.setAccessible(true);
             String[] packs = System.getProperty("promo.packs", "").split(",");
             for (String line : Files.readAllLines(list)) {
@@ -85,13 +87,31 @@ public final class PackPost implements net.fabricmc.api.ClientModInitializer {
                 int w = Integer.parseInt(a[1]), h = Integer.parseInt(a[2]);
                 float e = Float.parseFloat(a[3]);
                 float[] rgb = readExr(Path.of(a[0]), w, h, e);
+                // the render's depth AOV (grey EXR: view depth in blocks, 0 = sky) and the snapshot's camera block
+                Path depthFile = Path.of(a[0]).resolveSibling("depth.exr");
+                float[] depth = null;
+                if (Files.isRegularFile(depthFile)) {
+                    float[] d3 = readExr(depthFile, w, h, 1f);
+                    depth = new float[w * h];
+                    for (int i = 0; i < w * h; ++i) depth[i] = d3[3 * i];
+                }
+                float[] camera = null;
+                if (a.length > 5 && !a[5].isBlank()) {
+                    Class<?> ss = Class.forName("dev.spectralgi.SceneSnapshot", true, PackPost.class.getClassLoader());
+                    Method load = ss.getDeclaredMethod("load", Path.class); load.setAccessible(true);
+                    Object scene = load.invoke(null, Path.of(a[5]));
+                    Field cf = ss.getDeclaredField("camera"); cf.setAccessible(true);
+                    camera = (float[]) cf.get(scene);
+                }
+                final float[] depthF = depth, cameraF = camera;
+                log(logf, a[0] + ": depth " + (depth != null) + ", camera " + (camera != null));
                 for (String pack : packs) {
                     if (pack.isBlank()) continue;
                     Path out = Path.of(a[4] + "-" + packId(pack) + ".png");
                     CompletableFuture<String> f = new CompletableFuture<>();
                     ex.execute(() -> {
                         try {
-                            int[] px = (int[]) process.invoke(null, rgb.clone(), w, h, pack);
+                            int[] px = (int[]) process.invoke(null, rgb.clone(), w, h, pack, depthF, cameraF);
                             if (px == null) { f.complete("nothing to run"); return; }
                             BufferedImage img = new BufferedImage(w, h, BufferedImage.TYPE_INT_RGB);
                             img.setRGB(0, 0, w, h, px, 0, w);

@@ -76,6 +76,15 @@ final class MoreScreen extends Screen {
                    CameraFrame.farBounces = steps[next];
                    Settings.put("farBounces", CameraFrame.farBounces);
                });
+        // Strength of the shader pack's look: 100% = as the pack draws it, more exaggerates its difference to our picture.
+        toggle(right, y, column, () -> Lang.text("spectralgi.more.pack_strength", Math.round(ShaderPost.strength * 100)),
+               () -> {
+                   float[] steps = {.5f, 1f, 1.5f, 2f};
+                   int next = 1;
+                   for (int i = 0; i < steps.length; ++i) if (Math.abs(steps[i] - ShaderPost.strength) < .01f) next = (i + 1) % steps.length;
+                   ShaderPost.strength = steps[next];
+                   Settings.put("shaderPackStrength", ShaderPost.strength);
+               });
         y += row;
         statusY = y + 4;
         y += 14;

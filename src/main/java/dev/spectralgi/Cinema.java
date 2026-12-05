@@ -323,7 +323,8 @@ final class Cinema {
                 float[] display = RenderQueue.displayLinear(shown, w, h, cameraFrame != null ? cameraFrame.exposure() : base.exposure, s.look);
                 RenderQueue.writePng(out.resolve(name + ".png"), w, h, display, 1f);
                 RenderQueue.PostHook hook = RenderQueue.postHook;
-                if (hook != null && !s.shaderPack.isEmpty()) hook.apply(out.resolve(name + "-post.png"), w, h, display, 1f, s.shaderPack);
+                if (hook != null && !s.shaderPack.isEmpty())
+                    hook.apply(out.resolve(name + "-post.png"), w, h, display, 1f, s.shaderPack, new RenderQueue.PostView(RenderQueue.depthOf(acc, w, h), camera));
             }
             // without PNGs the denoised frames are delivered as EXR (they existed only inside the PNGs before)
             else if (s.denoiser != OfflineSettings.Denoiser.NONE) ExrWriter.write(out.resolve(name + "-denoised.exr"), w, h, shown);

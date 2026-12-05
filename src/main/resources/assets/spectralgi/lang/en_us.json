@@ -37,6 +37,7 @@
   "spectralgi.more.trace_distance": "Traced distance: %s",
   "spectralgi.more.trace_auto": "auto (%s)",
   "spectralgi.more.far_bounces": "Bounces beyond 5 chunks: %s",
+  "spectralgi.more.pack_strength": "Shader pack look: %s%%",
   "spectralgi.more.look": "Light look (bloom / night): %s",
   "spectralgi.more.pack_reload": "Reload shader pack",
   "spectralgi.more.pack_folder": "Open shader pack folder",

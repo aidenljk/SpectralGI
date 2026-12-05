@@ -37,6 +37,7 @@
   "spectralgi.more.trace_distance": "追踪距离：%s",
   "spectralgi.more.trace_auto": "自动（%s）",
   "spectralgi.more.far_bounces": "5 区块外反弹次数：%s",
+  "spectralgi.more.pack_strength": "光影包风格强度：%s%%",
   "spectralgi.more.look": "明暗观感（光晕 / 夜色）：%s",
   "spectralgi.more.pack_reload": "重新加载光影包",
   "spectralgi.more.pack_folder": "打开光影包文件夹",

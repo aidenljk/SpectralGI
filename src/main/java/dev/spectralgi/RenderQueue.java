@@ -594,6 +594,13 @@ public final class RenderQueue {
         ExrWriter.write(dir.resolve("beauty.exr"), w, h, acc.beauty());
         ExrWriter.write(dir.resolve("albedo.exr"), w, h, acc.albedo());
         ExrWriter.write(dir.resolve("normal.exr"), w, h, acc.normal());
+        // view depth of the first surface (blocks, 0 = sky) as a grey image: compositing, and shader packs' post-processing
+        float[] depth = depthOf(acc, w, h);
+        if (depth != null) {
+            float[] grey = new float[3 * w * h];
+            for (int i = 0; i < w * h; ++i) grey[3 * i] = grey[3 * i + 1] = grey[3 * i + 2] = depth[i];
+            ExrWriter.write(dir.resolve("depth.exr"), w, h, grey);
+        }
         float[] shown = acc.beauty();
         // a still has no previous frame: the temporal denoiser (cinema) means the single-frame one here (it used to be
         // accepted and silently skipped)
@@ -606,7 +613,8 @@ public final class RenderQueue {
             float[] display = displayLinear(shown, w, h, scene.exposure, s.look);
             writePng(dir.resolve("final.png"), w, h, display, 1f);
             PostHook hook = postHook;
-            if (hook != null && !s.shaderPack.isEmpty()) hook.apply(dir.resolve("final-post.png"), w, h, display, 1f, s.shaderPack);
+            if (hook != null && !s.shaderPack.isEmpty())
+                hook.apply(dir.resolve("final-post.png"), w, h, display, 1f, s.shaderPack, new PostView(depth, scene.camera));
         }
         Files.writeString(dir.resolve("render.txt"), manifest(scene, acc, w, h, s));
     }
@@ -695,8 +703,23 @@ public final class RenderQueue {
     /** Set by the game (ShaderPost): the shader pack's post-processing of a finished photo -> final-post.png. Headless tools
      *  leave it null (no game classes on this path). rgb: linear, renderer row order; exposure: the capture's; pack: the
      *  job's choice (OfflineSettings.shaderPack: a pack name, or OfflineSettings.PACK_REALTIME). */
-    interface PostHook { void apply(Path file, int w, int h, float[] rgb, float exposure, String pack); }
+    interface PostHook { void apply(Path file, int w, int h, float[] rgb, float exposure, String pack, PostView view); }
     static volatile PostHook postHook;
+    /** What a shader pack needs besides the picture to post-process an offline render like a game frame: the view depth of
+     *  the first surface per pixel (blocks along the camera axis, renderer row order, 0 = sky; null: the render has none)
+     *  and the frame's camera block (CameraFrame layout: position, axes, field of view, sun, time, weather). */
+    record PostView(float[] depth, float[] camera) {}
+
+    /** The view depth plane of a render (third channel of the motion AOV); null when it holds no surface at all (old
+     *  checkpoints, renders without the AOV pass). */
+    static float[] depthOf(Accumulation acc, int w, int h) {
+        float[] m = acc.motion();
+        if (m == null || m.length < 4 * w * h) return null;
+        float[] d = new float[w * h];
+        boolean any = false;
+        for (int i = 0; i < w * h; ++i) { d[i] = Math.max(0, m[4 * i + 2]); any |= d[i] > 0; }
+        return any ? d : null;
+    }
 
     /** Display-relative linear image (1 = display white, renderer row order) for PNG outputs and the shader pack, at the
      *  capture's exposure; look: with the light look of the real-time display (bloom, night look; Look). */

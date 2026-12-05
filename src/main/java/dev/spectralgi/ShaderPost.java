@@ -36,6 +36,15 @@ import static org.lwjgl.opengl.GL33C.*;
 public final class ShaderPost {
     static boolean enabled = Settings.flag("shaderPackOn", false);
     static String packName = Settings.text("shaderPack", "");
+    /** Full tail (default): a composite pass may read buffers no running pass wrote - the pack's own G-buffer data. It sees
+     *  them cleared, as the pack itself does where nothing was drawn, so the bloom, tonemap, grading and anti-aliasing
+     *  passes that only consult a material mask run with the pack's look. false: such a pass and everything before it
+     *  are left out (the rule before v0.1; config shaderPackFull). Passes that need shadow maps, or the output of a
+     *  pass that is left out, never run. */
+    static boolean fullTail = Settings.flag("shaderPackFull", true);
+    /** Strength of the pack's look: 1 = as the pack draws it; above 1 its difference to SpectralGI's own picture is
+     *  exaggerated, below 1 blended back (0 = SpectralGI's picture). Config shaderPackStrength, F7 More. */
+    static volatile float strength = Settings.number("shaderPackStrength", 1f, 0f, 3f);
     // Offline renders: a per-job choice (OfflineSettings.shaderPack): the real-time pack (its instance is shared) or any
     // installed pack (its own instance, kept while jobs keep choosing it).
     private static ShaderPost active, offlineActive;
@@ -76,8 +85,11 @@ public final class ShaderPost {
     private final int[][] textures = new int[16][2];
     private final int[] current = new int[16];
     private final Map<String, Integer> custom = new HashMap<>();
-    private int noise, fbo, vao, capture, copy, finalTexture, width, height;
-    private final int[] captureUniforms = new int[3], copyUniforms = new int[2];
+    private int noise, fbo, vao, capture, copy, blend, finalTexture, blendTexture, width, height;
+    private final int[] captureUniforms = new int[3], copyUniforms = new int[2], blendUniforms = new int[3];
+    /** The camera block of the offline render being processed (null: real time, or a render without one). */
+    private float[] offlineCamera;
+    private float offlineCenter = -1;                       // its depth at the image centre (depth of field focus), < 0: none
     private final int depthPbo; private boolean depthPending; private float centerDepth = .5f;
     private long start = System.nanoTime(), last = System.nanoTime();
     private int frameCounter;
@@ -103,6 +115,12 @@ public final class ShaderPost {
         captureUniforms[1] = glGetUniformLocation(capture, "hdr");
         copyUniforms[0] = glGetUniformLocation(copy, "image");
         copyUniforms[1] = glGetUniformLocation(copy, "encode");
+        blend = link("blend", BLIT_VERTEX, BLEND);
+        if (blend != 0) {
+            blendUniforms[0] = glGetUniformLocation(blend, "base");
+            blendUniforms[1] = glGetUniformLocation(blend, "styled");
+            blendUniforms[2] = glGetUniformLocation(blend, "strength");
+        }
         depthPbo = glGenBuffers();
         glBindBuffer(GL_PIXEL_PACK_BUFFER, depthPbo);
         glBufferData(GL_PIXEL_PACK_BUFFER, 4, GL_STREAM_READ);
@@ -137,27 +155,42 @@ public final class ShaderPost {
         }
     }
 
+    private static final int[] FRAME_ORDER = {0, 3, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+
     private void choose() {
-        int n = programs.size(), start = n;
-        String reason = "";
+        int n = programs.size();
+        String[] reason = {""};
         // the frame buffer: whichever colortex lets the longest tail run (packs keep their scene colour in different
-        // buffers after their lighting); 0 and then 3 win ties
-        int[] order = {0, 3, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
-        for (int f : order) {
+        // buffers after their lighting), then the one that leaves the fewest reads of buffers nothing wrote; 0 and then 3
+        // win ties
+        int[] choice = pick(false, reason);
+        frameBuffer = choice[1];
+        for (int i = choice[0]; i < n; ++i) tail.add(programs.get(i));
+        finishChoice(choice[0], reason[0]);
+    }
+
+    /** {first pass of the tail, frame buffer}; reason[0]: what stopped the pass before the tail with the frame in colortex0. */
+    private int[] pick(boolean noDepth, String[] reason) {
+        int n = programs.size(), start = n, buffer = 0, foreign = Integer.MAX_VALUE;
+        for (int f : FRAME_ORDER) {
             String[] why = {""};
-            int s = tailStart(f, why, false);
-            if (s < start) { start = s; frameBuffer = f; reason = why[0]; }
-            if (f == 0) reason = why[0];
+            int[] reads = {0};
+            int s = tailStart(f, why, noDepth, reads);
+            if (s < start || (s == start && s < n && reads[0] < foreign)) { start = s; buffer = f; foreign = reads[0]; }
+            if (f == 0) reason[0] = why[0];
         }
-        for (int i = start; i < n; ++i) tail.add(programs.get(i));
-        finishChoice(start, reason);
+        return new int[]{start, buffer};
     }
 
     /** Earliest pass the tail can start at when the frame is in colortex f (n: none); why[0]: what stopped the pass before. */
-    private int tailStart(int f, String[] why, boolean noDepth) {
+    private int tailStart(int f, String[] why, boolean noDepth, int[] foreign) {
         int n = programs.size(), start = n;
         for (int s = 0; s < n && start == n; ++s) {
-            Set<Integer> produced = new HashSet<>(Set.of(f)), persistentWritten = new HashSet<>();
+            int reads = 0;
+            Set<Integer> produced = new HashSet<>(Set.of(f)), persistentWritten = new HashSet<>(), leftOut = new HashSet<>();
+            // what the composite passes before the tail would have written: intermediate results of the pack's own chain
+            // (volumetric light, reflections), not G-buffer data - a pass that reads one of them cannot run without them
+            for (int i = 0; i < s; ++i) for (int b : programs.get(i).pass.drawBuffers) leftOut.add(b);
             for (int i = s; i < n; ++i) for (int b : programs.get(i).pass.drawBuffers) if (b < 16 && pack.persistent[b]) persistentWritten.add(b);
             boolean ok = true;
             for (int i = s; i < n && ok; ++i) {
@@ -167,11 +200,14 @@ public final class ShaderPost {
                 for (String smp : p.samplers) {
                     int b = ShaderPack.colortex(smp);
                     if (b < 0 || produced.contains(b) || persistentWritten.contains(b)) continue;
-                    ok = false; why[0] = p.pass.name + " reads colortex" + b + " (the pack's G-buffer data)"; break;
+                    if (fullTail && !leftOut.contains(b)) { ++reads; continue; }          // read cleared (see fullTail)
+                    ok = false;
+                    why[0] = p.pass.name + " reads colortex" + b + (leftOut.contains(b) ? " (written by a pass that is left out)" : " (the pack's G-buffer data)");
+                    break;
                 }
                 for (int b : p.pass.drawBuffers) produced.add(b);
             }
-            if (ok) start = s;
+            if (ok) { start = s; foreign[0] = reads; }
         }
         return start;
     }
@@ -179,11 +215,10 @@ public final class ShaderPost {
     private void finishChoice(int start, String reason) {
         int n = programs.size();
         // offline renders have no depth buffer: their own tail (same rules, no depth readers), with its own frame buffer
-        int offlineStart = n;
-        for (int f : new int[]{0, 3, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}) {
-            int s = tailStart(f, new String[]{""}, true);
-            if (s < offlineStart) { offlineStart = s; offlineFrameBuffer = f; }
-        }
+        // (renders that come with their depth AOV use the real-time tail, processImage)
+        int[] offlineChoice = pick(true, new String[]{""});
+        int offlineStart = offlineChoice[0];
+        offlineFrameBuffer = offlineChoice[1];
         offlineTail = new ArrayList<>(programs.subList(offlineStart, n));
         offlineInput = inputOf(offlineTail);
         used[frameBuffer] = true; used[offlineFrameBuffer] = true;
@@ -211,7 +246,7 @@ public final class ShaderPost {
         for (String note : pack.notes) SpectralClient.LOG.info("Shader pack {}: {}", pack.name, note);
         for (Program p : programs) SpectralClient.LOG.info("Shader pack {}: {} writes {} reads {}{}", pack.name, p.pass.name,
                 java.util.Arrays.toString(p.pass.drawBuffers), p.samplers, p.unsupported ? " (" + p.why + ")" : "");
-        SpectralClient.LOG.info("Shader pack {}: offline renders run {}", pack.name,
+        SpectralClient.LOG.info("Shader pack {}: offline renders run the same passes with their depth AOV; without it {}", pack.name,
                 offlineTail.isEmpty() ? "nothing (every usable tail needs depth)" : offlineTail.get(0).pass.name + ".." + offlineTail.get(offlineTail.size() - 1).pass.name);
     }
 
@@ -253,14 +288,14 @@ public final class ShaderPost {
     /** RenderQueue.PostHook: a finished photo through the job's pack (pack: a name, or OfflineSettings.PACK_REALTIME for
      *  the real-time pack) on the render thread -> final-post.png (the render goes on meanwhile). Nothing is written when
      *  there is no such pack or it has nothing that works without depth. */
-    static void offlineImage(java.nio.file.Path file, int w, int h, float[] rgb, float exposure, String pack) {
+    static void offlineImage(java.nio.file.Path file, int w, int h, float[] rgb, float exposure, String pack, RenderQueue.PostView view) {
         String name = pack.equals(OfflineSettings.PACK_REALTIME) ? (enabled ? packName : "") : pack;
         if (name.isEmpty()) return;
         float[] scaled = new float[w * h * 3];
         for (int i = 0; i < scaled.length; ++i) scaled[i] = Math.max(0, rgb[i]) * exposure;
         MinecraftClient.getInstance().execute(() -> {
             try {
-                int[] out = processImage(scaled, w, h, name);
+                int[] out = processImage(scaled, w, h, name, view == null ? null : view.depth(), view == null ? null : view.camera());
                 if (out == null) return;
                 java.awt.image.BufferedImage img = new java.awt.image.BufferedImage(w, h, java.awt.image.BufferedImage.TYPE_INT_RGB);
                 img.setRGB(0, 0, w, h, out, 0, w);
@@ -274,7 +309,17 @@ public final class ShaderPost {
 
     /** Offline: the pack's tail (without depth readers) on a linear HDR image (exposure applied: 1 = white), written to an
      *  sRGB RGBA8 image with the pack `name`. Render thread only. Returns null if it has nothing to run. */
-    static int[] processImage(float[] rgb, int w, int h, String name) throws Exception {
+    static int[] processImage(float[] rgb, int w, int h, String name) throws Exception { return processImage(rgb, w, h, name, null, null); }
+
+    /** Near and far plane of the depth buffer and projection offline renders give the pack (blocks). */
+    private static final float OFFLINE_NEAR = .05f, OFFLINE_FAR = 256f;
+
+    /** As above with the render's view: depth = view depth of the first surface per pixel (blocks along the camera axis,
+     *  renderer row order, 0 = sky) becomes the pack's depth buffer, so the passes that read depth (depth of field, fog,
+     *  temporal anti-aliasing and whatever shares a program with them: often the tonemap) run as in the game; camera =
+     *  the frame's camera block (CameraFrame layout) gives the pack its matrices, sun, time and weather. Either may be
+     *  null: without depth only the passes that need none run, without a camera the uniforms keep the game's state. */
+    static int[] processImage(float[] rgb, int w, int h, String name, float[] depth, float[] camera) throws Exception {
         if (name.isEmpty()) return null;
         ShaderPost post;
         if (active != null && loadedName.equals(name)) post = active;          // the real-time instance
@@ -287,12 +332,29 @@ public final class ShaderPost {
             }
             post = offlineActive;
         }
-        if (post.offlineTail.isEmpty()) return null;
+        final boolean withDepth = depth != null && depth.length >= w * h && !post.tail.isEmpty();
+        if (withDepth ? post.tail.isEmpty() : post.offlineTail.isEmpty()) return null;
         int[] saved = post.saveState();
         int[] store = clientPixelStore();   // client-memory upload and readback below (see PIXEL_STORE)
         SpectralClient.LOG.info("Shader pack {}: offline post-process {}x{} (GL pixel store found: {})", name, w, h, java.util.Arrays.toString(store));
-        int source = glGenTextures(), target = glGenTextures(), targetFbo = glGenFramebuffers();
+        int source = glGenTextures(), target = glGenTextures(), targetFbo = glGenFramebuffers(), depthTexture = withDepth ? glGenTextures() : 0;
+        post.offlineCamera = camera;
         try {
+            if (withDepth) {
+                // hardware depth of a perspective projection with OFFLINE_NEAR / OFFLINE_FAR (the matrices uniforms() gives)
+                FloatBuffer d = MemoryUtil.memAllocFloat(w * h);
+                final float n = OFFLINE_NEAR, f = OFFLINE_FAR;
+                for (int i = 0; i < w * h; ++i) {
+                    float z = depth[i];
+                    d.put(i, z > 0 ? Math.clamp(.5f + .5f * ((f + n) / (f - n) - 2 * f * n / ((f - n) * Math.max(z, n))), 0f, 1f) : 1f);
+                }
+                post.offlineCenter = d.get((h / 2) * w + w / 2);
+                glBindTexture(GL_TEXTURE_2D, depthTexture);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, w, h, 0, GL_RED, GL_FLOAT, d);
+                MemoryUtil.memFree(d);
+                filter(GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            }
             FloatBuffer data = MemoryUtil.memAllocFloat(w * h * 3);
             data.put(rgb, 0, w * h * 3);                     // renderer row order = GL's (bottom up)
             data.flip();
@@ -305,7 +367,7 @@ public final class ShaderPost {
             filter(GL_NEAREST);
             glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
-            post.runOffline(source, targetFbo, w, h);
+            post.runOffline(source, depthTexture, targetFbo, w, h);
             ByteBuffer pixels = MemoryUtil.memAlloc(w * h * 4);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, targetFbo);
             glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
@@ -317,27 +379,62 @@ public final class ShaderPost {
             MemoryUtil.memFree(pixels);
             return out;
         } finally {
+            post.offlineCamera = null; post.offlineCenter = -1;
             glDeleteFramebuffers(targetFbo); glDeleteTextures(source); glDeleteTextures(target);
+            if (depthTexture != 0) glDeleteTextures(depthTexture);
             post.restoreState(saved);
             restorePixelStore(store);   // after restoreState (it rebinds the pack buffer it saved: the same one)
         }
     }
 
-    private void runOffline(int source, int targetFbo, int w, int h) {
+    /** depthTexture != 0: the real-time tail with that depth buffer; 0: the tail that needs no depth. */
+    private void runOffline(int source, int depthTexture, int targetFbo, int w, int h) {
+        final List<Program> list = depthTexture != 0 ? tail : offlineTail;
+        final int buffer = depthTexture != 0 ? frameBuffer : offlineFrameBuffer;
+        final Input mode = depthTexture != 0 ? input : offlineInput;
         ensure(w, h);
+        glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST);
+        glDepthMask(false); glColorMask(true, true, true, true);
         glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-        attach(new int[]{offlineFrameBuffer}, false);
+        attach(new int[]{buffer}, false);
         glViewport(0, 0, w, h);
         glUseProgram(capture);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, source);
         glUniform1i(captureUniforms[0], 0);
-        glUniform1i(captureUniforms[1], offlineInput == Input.SCENE ? 2 : offlineInput == Input.LINEAR ? 3 : 5);   // input: linear HDR
+        glUniform1i(captureUniforms[1], mode == Input.SCENE ? 2 : mode == Input.LINEAR ? 3 : 5);   // input: linear HDR
         glBindVertexArray(vao);
         glDrawArrays(GL_TRIANGLES, 0, 3);
-        current[offlineFrameBuffer] ^= 1;
-        clearBuffers(true, offlineFrameBuffer);
-        passes(offlineTail, 0, targetFbo, w, h, offlineFrameBuffer, offlineInput);
+        current[buffer] ^= 1;
+        clearBuffers(true, buffer);
+        final boolean blended = Math.abs(strength - 1f) > .005f && blend != 0;
+        passes(list, depthTexture, blended ? 0 : targetFbo, w, h, buffer, mode);
+        if (blended) {
+            // SpectralGI's own picture of the source (its tonemap, display-encoded) as the base of the strength blend
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            target(blendTexture);
+            glViewport(0, 0, w, h);
+            glUseProgram(capture);
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, source);
+            glUniform1i(captureUniforms[0], 0);
+            glUniform1i(captureUniforms[1], 5);
+            glBindVertexArray(vao);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+            glBindFramebuffer(GL_FRAMEBUFFER, targetFbo);
+            drawBlend(blendTexture, finalTexture, w, h);
+        }
+    }
+
+    /** base + strength x (styled - base) into the bound framebuffer (display-encoded values, clamped). */
+    private void drawBlend(int base, int styled, int w, int h) {
+        glViewport(0, 0, w, h);
+        glUseProgram(blend);
+        glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, styled);
+        glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, base);
+        glUniform1i(blendUniforms[0], 0); glUniform1i(blendUniforms[1], 1); glUniform1f(blendUniforms[2], strength);
+        glBindVertexArray(vao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
     }
 
     private void run(int mainFbo, int mainColor, int mainDepth, int w, int h, boolean live, List<Program> list) {
@@ -361,9 +458,17 @@ public final class ShaderPost {
             current[frameBuffer] ^= 1;
             clearBuffers(false, frameBuffer);
             passes(list, mainDepth, 0, w, h, frameBuffer, input);
+            // the pack's look at the chosen strength: blended with (or extrapolated from) the frame as SpectralGI drew it
+            int result = finalTexture;
+            if (Math.abs(strength - 1f) > .005f && blend != 0) {
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+                target(blendTexture);
+                drawBlend(mainColor, finalTexture, w, h);
+                result = blendTexture;
+            }
             // the result back into Minecraft's framebuffer (colour only)
             glBindFramebuffer(GL_FRAMEBUFFER, fbo);
-            target(finalTexture);
+            target(result);
             glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
             glReadBuffer(GL_COLOR_ATTACHMENT0);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, mainFbo);
@@ -459,6 +564,11 @@ public final class ShaderPost {
         }
     }
 
+    private static float encode(float linear) {
+        float c = Math.clamp(linear, 0f, 1f);
+        return c <= .0031308f ? c * 12.92f : 1.055f * (float) Math.pow(c, 1 / 2.4) - .055f;
+    }
+
     private Uniforms uniforms(int w, int h) {
         Uniforms u = new Uniforms();
         MinecraftClient client = MinecraftClient.getInstance();
@@ -468,6 +578,12 @@ public final class ShaderPost {
         u.put("frameTimeCounter", (float) (((now - start) * 1e-9) % 3600.0)); u.put("frameTime", frameTime);
         u.put("frameCounter", frameCounter % 720720);
         Matrix4f view = new Matrix4f(SpectralClient.lastView), projection = new Matrix4f(SpectralClient.lastProjection);
+        final float[] oc = offlineCamera;
+        if (oc != null) {
+            // an offline render: the frame's own camera (axes as rows: x right, y up, z towards the viewer)
+            view.set(oc[6], oc[9], -oc[3], 0f, oc[7], oc[10], -oc[4], 0f, oc[8], oc[11], -oc[5], 0f, 0f, 0f, 0f, 1f);
+            projection.setPerspective(2f * (float) Math.atan(oc[12]), oc[13] > 0 ? oc[13] : (float) w / h, OFFLINE_NEAR, OFFLINE_FAR);
+        }
         float m22 = projection.m22(), m32 = projection.m32();
         float near = Math.abs(m22 + 1) > 1e-6f ? m32 / (m22 - 1) : .05f, far = Math.abs(m22 + 1) > 1e-6f ? m32 / (m22 + 1) : 1000f;
         u.put("near", Math.abs(near)); u.put("far", Math.abs(far));
@@ -476,7 +592,35 @@ public final class ShaderPost {
         u.put("gbufferPreviousModelView", previousView); u.put("gbufferPreviousProjection", previousProjection);
         Matrix4f identity = new Matrix4f();
         u.put("shadowModelView", identity); u.put("shadowModelViewInverse", identity); u.put("shadowProjection", identity); u.put("shadowProjectionInverse", identity);
-        if (client.world != null && client.gameRenderer != null) {
+        if (oc != null) {
+            // sun, time and weather of the captured frame (CameraFrame: [14..16] direction to the sun, [25] rain, [19] under water)
+            float cosA = (float) Math.copySign(Math.sqrt(oc[15] * oc[15] + oc[16] * oc[16]), oc[15]);
+            float skyAngle = (float) (Math.atan2(-oc[14], cosA) / (2 * Math.PI));
+            skyAngle -= (float) Math.floor(skyAngle);
+            float sunAngle = skyAngle < .75f ? skyAngle + .25f : skyAngle - .75f;
+            u.put("sunAngle", sunAngle); u.put("shadowAngle", sunAngle > .5f ? sunAngle - .5f : sunAngle);
+            u.put("worldTime", (float) Math.floorMod(Math.round(skyAngle * 24000f) + 6000L, 24000L)); u.put("worldDay", 0f);
+            u.put("rainStrength", oc[25]); u.put("wetness", oc[25]); u.put("thunderStrength", 0f);
+            Vector4f sun = new Vector4f(oc[14] * 100f, oc[15] * 100f, oc[16] * 100f, 0f);
+            Vector4f sunView = view.transform(new Vector4f(sun)), moonView = view.transform(new Vector4f(-sun.x, -sun.y, -sun.z, 0f));
+            Vector4f up = view.transform(new Vector4f(0f, 100f, 0f, 0f));
+            u.put("sunPosition", sunView.x, sunView.y, sunView.z); u.put("moonPosition", moonView.x, moonView.y, moonView.z);
+            Vector4f key = sun.y >= 0 ? sunView : moonView;
+            u.put("shadowLightPosition", key.x, key.y, key.z); u.put("upPosition", up.x, up.y, up.z);
+            u.put("cameraPosition", oc[0], oc[1], oc[2]); u.put("previousCameraPosition", oc[0], oc[1], oc[2]); u.put("eyeAltitude", oc[1]);
+            u.put("isEyeInWater", oc[19] > .5f ? 1 : 0);
+            float skyLight = oc[19] > .5f ? 8 : 15;
+            u.put("eyeBrightness", 0f, skyLight * 16); u.put("eyeBrightnessSmooth", 0f, skyLight * 16);
+            u.put("screenBrightness", .5f); u.put("nightVision", 0f); u.put("blindness", 0f); u.put("hideGUI", 1);
+            // (sRGB-encoded like the game's fog and sky colours)
+            float[] sky = {encode(oc[20]), encode(oc[21]), encode(oc[22])};
+            u.put("skyColor", sky[0], sky[1], sky[2]); u.put("fogColor", sky[0], sky[1], sky[2]);
+            u.put("fogStart", OFFLINE_FAR * .75f); u.put("fogEnd", OFFLINE_FAR);
+            u.put("sgi_Fog.color", sky[0], sky[1], sky[2], 1f); u.put("sgi_Fog.start", OFFLINE_FAR * .75f); u.put("sgi_Fog.end", OFFLINE_FAR);
+            u.put("sgi_Fog.density", 1f); u.put("sgi_Fog.scale", 1f / (OFFLINE_FAR * .25f));
+            previousView.set(view); previousProjection.set(projection);
+            u.put("gbufferPreviousModelView", view); u.put("gbufferPreviousProjection", projection);
+        } else if (client.world != null && client.gameRenderer != null) {
             var camera = client.gameRenderer.getCamera();
             var pos = camera.getPos();
             Vector3f cam = new Vector3f((float) pos.x, (float) pos.y, (float) pos.z);
@@ -528,7 +672,7 @@ public final class ShaderPost {
             u.put("sgi_Fog.density", 1f); u.put("sgi_Fog.scale", fe > fs ? 1f / (fe - fs) : 0f);
             u.put("hideGUI", client.options.hudHidden ? 1 : 0);
         }
-        u.put("centerDepthSmooth", centerDepth);
+        u.put("centerDepthSmooth", offlineCenter >= 0 ? offlineCenter : centerDepth);
         previousView.set(view); previousProjection.set(projection);
         return u;
     }
@@ -577,6 +721,10 @@ public final class ShaderPost {
         }
         finalTexture = glGenTextures();
         glBindTexture(GL_TEXTURE_2D, finalTexture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, (ByteBuffer) null);
+        filter(GL_NEAREST);
+        blendTexture = glGenTextures();
+        glBindTexture(GL_TEXTURE_2D, blendTexture);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, (ByteBuffer) null);
         filter(GL_NEAREST);
         java.util.Arrays.fill(current, 0);
@@ -765,6 +913,20 @@ public final class ShaderPost {
             }
             """;
 
+    // The pack's look at a strength: 0 = SpectralGI's frame, 1 = the pack's result, above 1 the difference exaggerated
+    // (display-encoded values: equal steps look equal).
+    private static final String BLEND = """
+            #version 330 core
+            uniform sampler2D base, styled;
+            uniform float strength;
+            in vec2 uv;
+            out vec4 color;
+            void main() {
+                vec3 a = texture(base, uv).rgb, b = texture(styled, uv).rgb;
+                color = vec4(clamp(a + strength * (b - a), 0.0, 1.0), 1.0);
+            }
+            """;
+
     private int link(String name, String vertex, String fragment) {
         int vs = compile(GL_VERTEX_SHADER, name + ".vsh", vertex), fs = compile(GL_FRAGMENT_SHADER, name + ".fsh", fragment);
         if (vs == 0 || fs == 0) { if (vs != 0) glDeleteShader(vs); if (fs != 0) glDeleteShader(fs); return 0; }
@@ -827,6 +989,7 @@ public final class ShaderPost {
     private void destroyBuffers() {
         for (int b = 0; b < 16; ++b) for (int k = 0; k < 2; ++k) if (textures[b][k] != 0) { glDeleteTextures(textures[b][k]); textures[b][k] = 0; }
         if (finalTexture != 0) { glDeleteTextures(finalTexture); finalTexture = 0; }
+        if (blendTexture != 0) { glDeleteTextures(blendTexture); blendTexture = 0; }
         width = height = 0;
     }
 
@@ -835,6 +998,7 @@ public final class ShaderPost {
         for (Program p : programs) glDeleteProgram(p.id);
         if (capture != 0) glDeleteProgram(capture);
         if (copy != 0) glDeleteProgram(copy);
+        if (blend != 0) glDeleteProgram(blend);
         glDeleteFramebuffers(fbo); glDeleteVertexArrays(vao); glDeleteBuffers(depthPbo);
         if (noise != 0) glDeleteTextures(noise);
         for (int t : custom.values()) glDeleteTextures(t);

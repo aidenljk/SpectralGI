@@ -53,7 +53,7 @@ foreach ($s in $shots) {
         if (Test-Path $s.off) {
             & $SgiJava "$PSScriptRoot\Composite.java" $s.off $on "final\$($s.id)-rtx.png" 'RTX OFF' 'RTX ON' $caption 2>&1 | ForEach-Object { "$_" } | Out-File -Append -Encoding utf8 $Log
         }
-        if (Test-Path "$dirR\denoised.exr") { $post += "$Out\$dirR\denoised.exr|$Width|$Height|$eeText|$Out\final\$($s.id)" }
+        if (Test-Path "$dirR\denoised.exr") { $post += "$Out\$dirR\denoised.exr|$Width|$Height|$eeText|$Out\final\$($s.id)|$($s.scene)" }
     } else { Write-Log "no final image for $($s.id)" }
     if (Test-Path "$dirR\render.txt") { Copy-Item "$dirR\render.txt" "final\$($s.id)-render.txt" -Force }
     Write-Log "=== $($s.id) done"

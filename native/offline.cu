@@ -72,7 +72,11 @@ extern "C" __global__ void __raygen__offline() {
         // Stored relative to the pixel centre: the consumers take flow = (x + .5) - motion, which is then exactly the
         // motion of that sample's surface point (it lies up to the filter radius, 1.5 px, off the centre: the flow of a
         // 2x upscaling temporal denoiser was off by up to 3 output pixels).
-        off.motion[at]=F4{ok?px-firstDx:0.f,ok?py-firstDy:0.f,0.f,ok?1.f:0.f};
+        // z: view depth of that surface (distance along the camera axis, blocks; 0 = none, the sky): the depth buffer of
+        // shader packs' post-processing of offline renders (ShaderPost.processImage). Like the albedo and normal AOVs it
+        // is the first surface that is not a clear window or water.
+        const float viewDepth=firstValid?fmaxf(0.f,dot3(firstPoint-cameraOrigin(),read3(params.camera+3))):0.f;
+        off.motion[at]=F4{ok?px-firstDx:0.f,ok?py-firstDy:0.f,viewDepth,ok?1.f:0.f};
     }
 }
 
