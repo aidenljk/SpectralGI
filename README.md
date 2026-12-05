@@ -86,7 +86,7 @@ The DLSS bridge (`native/ngxbridge.cpp`) is the one part that needs MSVC and the
 ## Tests
 
 ```powershell
-java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-1.0.0.jar tools/OpticsCheck.java
+java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.1.0.jar tools/OpticsCheck.java
 ```
 
 `OpticsCheck` is the GPU regression suite: energy conservation, Fresnel and Beer-Lambert against closed forms,

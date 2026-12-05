@@ -16,7 +16,7 @@ foreach ($line in Get-Content -LiteralPath $List) {
     $id = $f[0]; $jar = if ($f[1]) { $f[1] } else { $SgiJar }; $view = $f[2]
     $opts = if ($f.Count -gt 3) { $f[3].Split(';') | Where-Object { $_ } } else { @() }
     if (Get-Process java, javaw -ErrorAction SilentlyContinue) { "$id skipped: a game is running"; continue }
-    Copy-Item -LiteralPath $jar (Join-Path $SgiQaGame 'mods\spectralgi-1.0.0.jar') -Force
+    Install-SgiJar $jar $SgiQaGame
     $envs = @{}
     if ($f.Count -gt 4 -and $f[4]) { foreach ($kv in $f[4].Split(';')) { $p = $kv.Split('='); $envs[$p[0]] = [Environment]::GetEnvironmentVariable($p[0]); [Environment]::SetEnvironmentVariable($p[0], $p[1]) } }
     $cap = Join-Path $Out $id

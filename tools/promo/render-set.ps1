@@ -72,7 +72,7 @@ if ($post.Count -gt 0 -and $have.Count -gt 0) {
     & $javac --release 21 -proc:none -cp $loader.FullName -d $toolDir "$PSScriptRoot\PackPost.java" 2>&1 | ForEach-Object { "$_" } | Out-File -Append -Encoding utf8 $Log
     Copy-Item "$PSScriptRoot\pack-post.mod.json" "$toolDir\fabric.mod.json" -Force
     & $jarTool --create --file "$game\mods\promo-post.jar" -C $toolDir fabric.mod.json -C $toolDir promo 2>&1 | ForEach-Object { "$_" } | Out-File -Append -Encoding utf8 $Log
-    Copy-Item $Jar "$game\mods\spectralgi-1.0.0.jar" -Force
+    Install-SgiJar $Jar $game
     foreach ($p in $have) { Copy-Item (Join-Path $SgiDeps "shaderpacks\$p") "$game\shaderpacks\$p" -Force }
     $list = Join-Path $Out 'post-list.txt'
     [IO.File]::WriteAllLines($list, [string[]]$post, [Text.UTF8Encoding]::new($false))

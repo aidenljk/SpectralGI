@@ -27,7 +27,7 @@ def install(game, instance):
     write_function(folder,"go",["tag @s add spectral_flight"])
     write_function(folder,"tick",["execute as @a[tag=spectral_flight] at @s run tp @s ~ ~ ~-0.8 180 32"])
     (game/"mods").mkdir(exist_ok=True)
-    shutil.copy2(template/"mods/spectralgi-1.0.0.jar",game/"mods/spectralgi-1.0.0.jar")
+    shutil.copy2(template/"mods"/sgienv.JAR.name,game/"mods"/sgienv.JAR.name)
     shutil.copy2(template/"options.txt",game/"options.txt")
 
 

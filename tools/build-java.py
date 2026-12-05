@@ -53,7 +53,7 @@ def main():
     p.add_argument("--instance", type=Path, default=sgienv.instance())
     p.add_argument("--cache", type=Path, default=sgienv.deps() / "java")
     p.add_argument("--jdk", type=Path, default=sgienv.jdk())
-    p.add_argument("--out", type=Path, default=ROOT / "build/libs/spectralgi-1.0.0.jar")
+    p.add_argument("--out", type=Path, default=sgienv.JAR)
     p.add_argument("--deploy", action="store_true", help="also copy the result into this instance's mods directory")
     p.add_argument("--classes-only", action="store_true", help="development packaging before building native resources")
     args = p.parse_args()
@@ -106,6 +106,9 @@ def main():
         if args.deploy:
             mods = instance/".minecraft/mods"
             mods.mkdir(parents=True, exist_ok=True)
+            for old in mods.glob("spectralgi-*.jar"):      # another version of the same mod id would stop the game
+                if old.name != output.name:
+                    old.unlink()
             shutil.copy2(output, mods/output.name)
     print(output)
 

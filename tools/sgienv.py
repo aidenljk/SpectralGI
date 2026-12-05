@@ -3,11 +3,14 @@
 Each setting is looked up as the environment variable SPECTRALGI_<NAME>, then as the line `<name>=<value>` of
 local.properties in the repository root, then falls back to its default. See local.properties.example.
 """
+import json
 import os
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-JAR = REPO / "build/libs/spectralgi-1.0.0.jar"
+# The mod version lives in fabric.mod.json; the jar is named after it.
+VERSION = json.loads((REPO / "src/main/resources/fabric.mod.json").read_text(encoding="utf-8"))["version"]
+JAR = REPO / f"build/libs/spectralgi-{VERSION}.jar"
 NATIVE_RESOURCES = REPO / "src/main/resources/native/windows-x86_64"
 
 

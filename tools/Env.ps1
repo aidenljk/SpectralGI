@@ -23,7 +23,16 @@ $SgiQaGame = Get-SgiSetting 'qaGame'                                         # t
 $SgiData = Get-SgiSetting 'data'                                             # scene snapshots, promo inputs
 $SgiJdk = Get-SgiSetting 'jdk' $env:JAVA_HOME
 $SgiJava = if ($SgiJdk) { Join-Path $SgiJdk 'bin\java.exe' } else { 'java.exe' }
-$SgiJar = Join-Path $SgiRepo 'build\libs\spectralgi-1.0.0.jar'
+# The mod version lives in fabric.mod.json; the jar is named after it.
+$SgiVersion = ([IO.File]::ReadAllText((Join-Path $SgiRepo 'src\main\resources\fabric.mod.json')) | ConvertFrom-Json).version
+$SgiJar = Join-Path $SgiRepo "build\libs\spectralgi-$SgiVersion.jar"
+# Puts a build of the mod into a game directory's mods folder as the only SpectralGI jar there.
+function Install-SgiJar([string]$Jar, [string]$Game) {
+    $mods = Join-Path $Game 'mods'
+    New-Item -ItemType Directory -Force $mods | Out-Null
+    Get-ChildItem -LiteralPath $mods -Filter 'spectralgi-*.jar' | Remove-Item -Force
+    Copy-Item -LiteralPath $Jar (Join-Path $mods "spectralgi-$SgiVersion.jar") -Force
+}
 function Assert-SgiQaGame {
     if (-not $SgiQaGame -or -not (Test-Path -LiteralPath $SgiQaGame)) {
         throw 'Set qaGame in local.properties to a throw-away copy of a game directory (never your real saves).'

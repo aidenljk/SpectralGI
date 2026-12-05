@@ -23,7 +23,7 @@ README and papers are in English.
 2. `tools/build-native.ps1`: MinGW-w64 builds `spectralgi.dll` (many unused-parameter warnings are expected).
 3. `tools/fetch-libs.py`: stages Embree / OIDN / oneTBB DLLs (only when missing).
 4. `tools/build-ngxbridge.ps1`: the DLSS bridge with the portable MSVC (only with `--ngx` or when missing).
-5. `tools/build-java.py`: javac against named Yarn, remap to intermediary, `build/libs/spectralgi-1.0.0.jar`;
+5. `tools/build-java.py`: javac against named Yarn, remap to intermediary, `build/libs/spectralgi-0.1.0.jar`;
    `--deploy` copies it into the instance's `mods` (a javac deprecation note on stderr is expected).
 
 Always check exit codes: a failed native build once kept the previous DLL for several test rounds. The PTX files
@@ -31,7 +31,7 @@ are jar resources, so rebuild the jar after the device code before running Java 
 
 ## Verify
 - GPU regression suite, must print `PASS` (about 35 s):
-  `java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-1.0.0.jar tools/OpticsCheck.java`
+  `java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.1.0.jar tools/OpticsCheck.java`
 - Offline tests: run from a scratch directory (they write `./spectralgi/...`), system properties BEFORE the source
   file (after it they are program arguments and ignored), in PowerShell quote `-D` arguments with commas or dots:
   `java --enable-native-access=ALL-UNNAMED -cp <jar> '-Dms=8000' <repo>/tests/Review3Test.java`

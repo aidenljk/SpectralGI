@@ -15,7 +15,7 @@ $list = if (Test-Path -LiteralPath $Shots) { (Resolve-Path -LiteralPath $Shots).
 if (-not (Test-Path -LiteralPath $list)) { throw "Shot list not found: $Shots" }
 New-Item -ItemType Directory -Force (Join-Path $SgiQaGame 'mods'), $Out | Out-Null
 $Out = (Resolve-Path -LiteralPath $Out).Path
-Copy-Item -LiteralPath $Jar (Join-Path $SgiQaGame 'mods\spectralgi-1.0.0.jar') -Force
+Install-SgiJar $Jar $SgiQaGame
 $env:SPECTRALGI_EXPOSURE_LOG = '1'
 $launch = Join-Path $SgiRepo 'tools\instance\Launch.ps1'
 foreach ($id in $Runs) {
