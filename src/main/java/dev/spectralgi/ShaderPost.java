@@ -493,9 +493,10 @@ public final class ShaderPost {
             u.put("sunAngle", sunAngle); u.put("shadowAngle", sunAngle > .5f ? sunAngle - .5f : sunAngle);
             float rain = client.world.getRainGradient(tick);
             u.put("rainStrength", rain); u.put("wetness", rain); u.put("thunderStrength", client.world.getThunderGradient(tick));
-            // the sun's path: Minecraft rotates it about the z axis (vanilla: no sun path tilt)
-            double a = skyAngle * Math.PI * 2;
-            Vector4f sun = new Vector4f((float) -Math.sin(a) * 100f, (float) Math.cos(a) * 100f, 0f, 0f);
+            // the sun's path: Minecraft rotates it about the z axis, tilted towards +z like the traced sun (CameraFrame)
+            double a = skyAngle * Math.PI * 2, tilt = CameraFrame.skyTiltRadians(client.world);
+            Vector4f sun = new Vector4f((float) -Math.sin(a) * 100f, (float) (Math.cos(a) * Math.cos(tilt)) * 100f,
+                    (float) (Math.cos(a) * Math.sin(tilt)) * 100f, 0f);
             Vector4f sunView = view.transform(new Vector4f(sun)), moonView = view.transform(new Vector4f(-sun.x, -sun.y, -sun.z, 0f));
             Vector4f up = view.transform(new Vector4f(0f, 100f, 0f, 0f));
             u.put("sunPosition", sunView.x, sunView.y, sunView.z); u.put("moonPosition", moonView.x, moonView.y, moonView.z);

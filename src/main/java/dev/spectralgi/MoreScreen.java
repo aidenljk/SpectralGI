@@ -20,7 +20,7 @@ final class MoreScreen extends Screen {
     @Override
     protected void init() {
         int column = Math.max(90, Math.min(180, (width - 24) / 2 - 4));
-        int rows = 5, row = Math.max(21, Math.min(24, (height - 60) / (rows + 2)));
+        int rows = 6, row = Math.max(21, Math.min(24, (height - 60) / (rows + 2)));
         int content = 22 + rows * row + 14 + row;
         int top = Math.max(4, (height - content) / 2);
         int left = width / 2 - column - 4, right = width / 2 + 4;
@@ -40,6 +40,17 @@ final class MoreScreen extends Screen {
                () -> { CameraFrame.lightLook = !CameraFrame.lightLook; Settings.put("lightLook", CameraFrame.lightLook); });
         addDrawableChild(ButtonWidget.builder(Lang.text("spectralgi.more.pack_reload"), b -> ShaderPost.reload())
                 .dimensions(right, y, column, 20).build());
+        y += row;
+        toggle(left, y, column, () -> Lang.text("spectralgi.more.far_field", ScreenTexts.onOrOff(FarField.enabled)),
+               () -> { FarField.enabled = !FarField.enabled; Settings.put("farField", FarField.enabled); });
+        toggle(right, y, column, () -> Lang.text("spectralgi.more.sun_tilt", Math.round(CameraFrame.sunTilt)),
+               () -> {
+                   float[] steps = {0, 15, 30, 45};
+                   int next = 0;
+                   for (int i = 0; i < steps.length; ++i) if (Math.abs(steps[i] - CameraFrame.sunTilt) < .5f) next = (i + 1) % steps.length;
+                   CameraFrame.sunTilt = steps[next];
+                   Settings.put("sunTilt", CameraFrame.sunTilt);
+               });
         y += row;
         addDrawableChild(ButtonWidget.builder(Lang.text("spectralgi.more.pack_folder"), b -> {
             try { java.nio.file.Files.createDirectories(ShaderPack.directory()); } catch (java.io.IOException ignored) {}

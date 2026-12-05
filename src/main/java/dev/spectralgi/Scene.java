@@ -14,8 +14,13 @@ import org.lwjgl.system.MemoryUtil;
 
 /** Worker threads publish only successful vanilla builds. All GPU ownership stays on the render thread. */
 public final class Scene {
-    private static final int RADIUS = Settings.integer("radius", 5, 1, 12);
-    private static final int Y_RADIUS = Math.min(RADIUS + 1, 8);
+    // Distance tiers. NEAR (config radius, default 5 sections) is the strict tier: full path tracing. The traced region
+    // itself follows the game's render distance (config traceRadius: 0 = auto, at most AUTO_MAX; n = fixed), so
+    // everything vanilla draws is traced; between NEAR and it the camera paths use the far tier (Params.tierBounces).
+    static final int NEAR = Settings.integer("radius", 5, 1, 16);
+    static final int AUTO_MAX = Settings.integer("traceRadiusMax", 12, 2, 16);
+    static volatile int traceSetting = Settings.integer("traceRadius", 0, 0, 16);
+    private static int RADIUS = NEAR, Y_RADIUS = Math.min(NEAR + 1, 8), renderDistance = NEAR;
     private static final int UPLOADS = Settings.integer("uploads", 4, 1, 32);
     private static final Object lock = new Object();
     private static final SectionMesh EMPTY = new SectionMesh();
@@ -186,8 +191,36 @@ public final class Scene {
         return x*x + y*y + z*z;
     }
 
+    /** World-space box of the sections the tracer may hold (min x, y, z, max x, y, z), or null before the first sync. */
+    static double[] tracedBox() {
+        if (lastX == Integer.MIN_VALUE) return null;
+        return new double[]{(lastX - RADIUS) * 16.0, (lastY - Y_RADIUS) * 16.0, (lastZ - RADIUS) * 16.0,
+                            (lastX + RADIUS + 1) * 16.0, (lastY + Y_RADIUS + 1) * 16.0, (lastZ + RADIUS + 1) * 16.0};
+    }
+
+    /** Every frame before sync: the traced radius for the game's render distance (chunks). A change re-checks residency. */
+    static void setRenderDistance(int chunks) {
+        renderDistance = Math.max(1, chunks);
+        int r = traceSetting > 0 ? traceSetting : Math.max(2, Math.min(AUTO_MAX, renderDistance));
+        r = Math.max(r, Math.min(NEAR, renderDistance));
+        if (r != RADIUS) {
+            RADIUS = r;
+            Y_RADIUS = Math.min(r + 1, 8);
+            lastX = Integer.MIN_VALUE;          // next sync evicts / queues by the new range
+        }
+    }
+    static int radius() { return RADIUS; }
+    /** The traced region reaches vanilla's render distance: nothing beyond it is drawn, the trace needs no fade-out. */
+    static boolean coversRenderDistance() { return RADIUS >= renderDistance; }
+    /** Strict-tier distance in blocks (camera paths beyond it use the far tier), or 0 when the whole region is strict. */
+    static float tierDistance() { return NEAR >= RADIUS ? 0.f : NEAR * 16.f; }
+
     static int count() { return gpu.size(); }
-    static float coverageRadius() { return RADIUS * 16.f; }
+    // Coverage fade (pathtrace.cu): ends at this max-axis distance. With the whole render distance traced it lies beyond
+    // the traced box (vanilla's fog ends the view, applied in the composite); otherwise it ends inside the box and the
+    // far field (FarField) shades what lies beyond.
+    static float coverageRadius() { return (coversRenderDistance() ? RADIUS + 4 : RADIUS) * 16.f; }
+    static float coverageBand() { return coversRenderDistance() ? 16.f : Math.max(8.f, RADIUS * 16.f * .2f); }
     static int quads() { return gpu.values().stream().mapToInt(m -> m.quadCount).sum(); }
     static boolean pending() { return !pending.isEmpty(); }
     static void dispose() {

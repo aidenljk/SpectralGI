@@ -32,6 +32,8 @@
   "spectralgi.more.restir_gi": "ReSTIR GI: %s",
   "spectralgi.more.entities": "Entities in lighting: %s",
   "spectralgi.more.self_shadow": "First-person body shadow: %s",
+  "spectralgi.more.far_field": "Far field lighting: %s",
+  "spectralgi.more.sun_tilt": "Sun path tilt: %s°",
   "spectralgi.more.look": "Light look (bloom / night): %s",
   "spectralgi.more.pack_reload": "Reload shader pack",
   "spectralgi.more.pack_folder": "Open shader pack folder",

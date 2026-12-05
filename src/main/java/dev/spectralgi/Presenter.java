@@ -30,7 +30,11 @@ final class Presenter {
                 vec4 color = texture(traced, uv);    // premultiplied: rgb + dst (1 - a)
                 if (color.a < 0.003 && max(color.r, max(color.g, color.b)) < 0.003) discard;
                 float depth = 0.0;
-                if (useDepth != 0) {
+                // Nothing traced here, only the light look's bloom: sky depth. It goes over vanilla's sky only, and it
+                // must not write the 3x3-min depth of traced neighbours: vanilla water drawn after the composite
+                // just outside the traced box failed against it (a 1-pixel row of bare floor under morning glitter).
+                if (color.a < 0.003) depth = 1.0;
+                else if (useDepth != 0) {
                     float z = texture(tracedDepth, uv).r;
                     if (z >= 1000.0) depth = 1.0;      // sky: only the light look's bloom goes over vanilla's sky
                     else if (z > 0.0) {
@@ -78,29 +82,12 @@ final class Presenter {
         return shader;
     }
 
-    /** depthM22/M32: vanilla projection terms (view z -> clip z) for the depth-tested composite. */
-    double frame(int renderW, int renderH, int width, int height, float[] camera, int flags, int bounces, int photons,
-                 float depthM22, float depthM32) {
+    /** Traces the frame and uploads image + first-hit depth (textures tracedTexture / tracedDepth). */
+    double prepare(int renderW, int renderH, int width, int height, float[] camera, int flags, int bounces, int photons) {
         // Raw GL calls are bracketed by exact restoration so Mojang's cached state stays valid.
-        int oldUnit = glGetInteger(GL_ACTIVE_TEXTURE);
-        glActiveTexture(GL_TEXTURE0);
-        int oldTex = glGetInteger(GL_TEXTURE_BINDING_2D), oldPbo = glGetInteger(GL_PIXEL_UNPACK_BUFFER_BINDING);
-        glActiveTexture(GL_TEXTURE1);
-        int oldTex1 = glGetInteger(GL_TEXTURE_BINDING_2D);
-        glActiveTexture(GL_TEXTURE0);
-        int depthFunc = glGetInteger(GL_DEPTH_FUNC);
-        int oldProgram = glGetInteger(GL_CURRENT_PROGRAM), oldVao = glGetInteger(GL_VERTEX_ARRAY_BINDING);
-        boolean depth = glIsEnabled(GL_DEPTH_TEST), blend = glIsEnabled(GL_BLEND), cull = glIsEnabled(GL_CULL_FACE);
-        boolean scissor = glIsEnabled(GL_SCISSOR_TEST);
-        boolean mask = glGetBoolean(GL_DEPTH_WRITEMASK);
-        int srcRGB=glGetInteger(GL_BLEND_SRC_RGB), dstRGB=glGetInteger(GL_BLEND_DST_RGB);
-        int srcA=glGetInteger(GL_BLEND_SRC_ALPHA), dstA=glGetInteger(GL_BLEND_DST_ALPHA);
-        int eqRGB=glGetInteger(GL_BLEND_EQUATION_RGB), eqA=glGetInteger(GL_BLEND_EQUATION_ALPHA);
-        int row = glGetInteger(GL_UNPACK_ROW_LENGTH), rows = glGetInteger(GL_UNPACK_SKIP_ROWS);
-        int pixels = glGetInteger(GL_UNPACK_SKIP_PIXELS), align = glGetInteger(GL_UNPACK_ALIGNMENT);
+        GlState state = new GlState().save();
         try {
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, 0); glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-            glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0); glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glActiveTexture(GL_TEXTURE0);
             if (width != w || height != h) resize(width, height);
             double milliseconds;
             if (interop) {
@@ -131,6 +118,24 @@ final class Presenter {
                 glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, readback);
             }
+            return milliseconds;
+        } finally {
+            state.restore();
+        }
+    }
+
+    int tracedTexture() { return texture; }
+    int tracedDepth() { return interop && depthTested ? depthTexture : 0; }
+
+    /** depthM22/M32: vanilla projection terms (view z -> clip z) for the depth-tested composite. */
+    void composite(float depthM22, float depthM32) {
+        GlState state = new GlState().save();
+        try {
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, texture);
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, depthTexture);
+            glActiveTexture(GL_TEXTURE0);
             boolean useDepth = interop && depthTested;
             if (useDepth) {
                 glEnable(GL_DEPTH_TEST);
@@ -150,23 +155,8 @@ final class Presenter {
             glUniform1i(useDepthUniform, useDepth ? 1 : 0);
             glBindVertexArray(vao);
             glDrawArrays(GL_TRIANGLES, 0, 3);
-            return milliseconds;
         } finally {
-            glPixelStorei(GL_UNPACK_ROW_LENGTH, row); glPixelStorei(GL_UNPACK_SKIP_ROWS, rows);
-            glPixelStorei(GL_UNPACK_SKIP_PIXELS, pixels); glPixelStorei(GL_UNPACK_ALIGNMENT, align);
-            glUseProgram(oldProgram);
-            glBindVertexArray(oldVao);
-            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, oldPbo);
-            glBindTexture(GL_TEXTURE_2D, oldTex);
-            glActiveTexture(GL_TEXTURE1);
-            glBindTexture(GL_TEXTURE_2D, oldTex1);
-            glActiveTexture(oldUnit);
-            glDepthFunc(depthFunc);
-            glDepthMask(mask);
-            glBlendFuncSeparate(srcRGB,dstRGB,srcA,dstA);
-            glBlendEquationSeparate(eqRGB,eqA);
-            restore(GL_DEPTH_TEST, depth); restore(GL_BLEND, blend);
-            restore(GL_CULL_FACE, cull); restore(GL_SCISSOR_TEST, scissor);
+            state.restore();
         }
     }
 

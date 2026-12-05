@@ -1,0 +1,5 @@
+ffcanopy|6000|tp @s 960.5 140 835.5 270 25;spreadplayers 960 835 0 2 false @s;tp @s ~ ~ ~ 270 25|30
+ffinside|6000|spreadplayers 975 850 0 2 false @s;tp @s ~ ~ ~ 200 2|30
+ffleaf|6000|spreadplayers 975 850 0 2 false @s;tp @s ~ ~ ~ 200 40|25
+ffmorning|1500|spreadplayers 975 850 0 2 false @s;tp @s ~ ~ ~ 200 2|30
+fffar|6000|tp @s 988.5 116 835.5 270 10|30

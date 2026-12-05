@@ -61,12 +61,17 @@ final class CameraFrame {
         result[12] = vlen / flen; result[13] = right.length() / vlen;
         vector(3, center.normalize()); vector(6, right.normalize()); vector(9, up.normalize());
         float angle = world.getSkyAngleRadians(tick);
-        result[14] = -(float)Math.sin(angle); result[15] = (float)Math.cos(angle); result[16] = 0;
+        float up = (float)Math.cos(angle);
+        // Sun path tilted towards the south (+z) by sunTilt degrees (rotation about the east-west axis, as shader packs'
+        // sunPathRotation): vanilla's sun crosses the zenith, so noon light came straight down - flat tops, unlit sides,
+        // no visible shadows. Sunrise and sunset stay due east / west; the day length is unchanged.
+        float tilt = skyTiltRadians(world);
+        result[14] = -(float)Math.sin(angle); result[15] = up * (float)Math.cos(tilt); result[16] = up * (float)Math.sin(tilt);
         float rain = world.getRainGradient(tick);
         boolean skyLight = world.getDimension().hasSkyLight();
-        result[17] = skyLight ? Math.clamp(result[15] * 5, 0, 1) * (1 - .86f * rain) : 0;
+        result[17] = skyLight ? Math.clamp(up * 5, 0, 1) * (1 - .86f * rain) : 0;
         // Moonlight follows the lunar phase; a new moon still leaves faint skyglow.
-        result[24] = skyLight ? Math.clamp(-result[15] * 5, 0, 1) * (.15f + .85f * world.getMoonSize()) * (1 - .86f * rain) : 0;
+        result[24] = skyLight ? Math.clamp(-up * 5, 0, 1) * (.15f + .85f * world.getMoonSize()) * (1 - .86f * rain) : 0;
         result[25] = rain;
         result[26] = ev;
         result[27] = manual;
@@ -86,6 +91,7 @@ final class CameraFrame {
         if ((calls++ & 7) == 0) sky = world.getSkyColor(pos, tick);
         result[20] = linear(sky.x); result[21] = linear(sky.y); result[22] = linear(sky.z);
         result[23] = Scene.coverageRadius();
+        NativeBridge.tiers(Scene.tierDistance(), farBounces, Scene.coverageBand());
         // Reference accumulation also needs a static sky: freeze sun, daylight, sky colour,
         // moon and weather at the first frame (the day cycle would otherwise reset it every tick).
         if (reference) {
@@ -97,6 +103,13 @@ final class CameraFrame {
             for (int i = 0; i < frozen.length; ++i) result[frozen[i]] = frozenSky[i];
         }
         return result;
+    }
+
+    /** Sun path tilt in degrees (config sunTilt, -Dspectralgi.sunTilt; 0 = vanilla's path through the zenith). */
+    static volatile float sunTilt = Settings.number("sunTilt", 30, -60, 60);
+    /** Tilt of the celestial sphere for the traced sun and vanilla's sky (WorldMixin); overworld-like skies only. */
+    static float skyTiltRadians(ClientWorld world) {
+        return world != null && world.getDimension().hasSkyLight() ? (float)Math.toRadians(sunTilt) : 0;
     }
 
     private static float linear(double x) { return (float)(x <= .04045 ? x / 12.92 : Math.pow((x + .055)/1.055, 2.4)); }

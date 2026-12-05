@@ -39,7 +39,7 @@ struct PathStart {
     unsigned int bits;          // band+1 (2 bits) | START_* flags << 2 | nrc mode << 12
 };
 constexpr unsigned int START_GUIDE=1, START_SKYNEE=2, START_TRACED=4, START_DEMOD=8, START_NOSUN=16,
-                       START_SCATTERONLY=32, START_LIGHT=64, START_REFLECT=128;
+                       START_SCATTERONLY=32, START_LIGHT=64, START_REFLECT=128, START_FAR=256;
 // Per-pixel values left by the primary pass for the walk and finish passes.
 struct PixelInfo { float coverage, guideBase, virtualScale, tintR, tintG, tintB, jx, jy; };
 // ReSTIR DI (real time, flag RESTIR): one reservoir per pixel for the lamps at its primary surface. The sample is a lamp
@@ -328,6 +328,11 @@ struct Params {
     float giRadius;             // spatial radius (pixels)
     int foliageOff;             // tests (SPECTRALGI_FOLIAGE=0): leaf faces all tested by light rays (scene.cuh foliageTested)
     int leafOff;                // tests (SPECTRALGI_LEAF=0): leaf texels scatter on their face plane (no leaf orientation)
+    // Distance tiers (real time, NativeBridge.tiers): camera paths whose primary hit lies beyond tierDistance (blocks; a
+    // 16-block stochastic transition) are capped at tierBounces scattering vertices (START_FAR). 0 = no tiers.
+    float tierDistance;
+    int tierBounces;
+    float coverageBand;         // width of the coverage fade before camera[C_RADIUS] (0: the old max(4, .42 radius))
 };
 // Floating-origin phase offsets of the procedural water waves (waterNormal in optics.cuh): with world = local + origin
 // the waves at a local point equal those at the world point if each sine gets the origin's phase, reduced mod 2 pi

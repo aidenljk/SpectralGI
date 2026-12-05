@@ -25,6 +25,7 @@ public final class SpectralClient {
     private static int atlasWidth, atlasHeight;
     private static boolean atlasDirty;
     private static final Presenter presenter = new Presenter();
+    private static final FarField farField = new FarField();
     private static final CameraFrame cameraFrame = new CameraFrame();
     private static final Resolution resolution = new Resolution();
     private static final float scale = Settings.number("scale", .80f, .2f, 1);
@@ -115,7 +116,9 @@ public final class SpectralClient {
     private static boolean initialized, enabled = true, failed, toggleDown, presented, logged;
     private static boolean fillingTranslucency;
     private static int width, height;
-    private static double lastGpu;
+    private static double lastGpu, gpuEma;
+    /** Smoothed GPU time per traced frame (QA statistics). */
+    static double lastGpuMs() { return gpuEma; }
     private static final Benchmark qa = Boolean.getBoolean("spectralgi.qa") ? new Benchmark() : null;
 
     public static void atlasReady(SpriteAtlasTexture atlas, SpriteLoader.StitchResult layout) {
@@ -202,6 +205,7 @@ public final class SpectralClient {
             }
             if (atlasDirty) uploadAtlas();
             SunTexture.ensure(client);
+            Scene.setRenderDistance(client.options.getClampedViewDistance());
             Scene.sync(camera.getBlockPos());
             if (Scene.count() == 0) return;
             LiveEntities.frame();                     // entities: shadows, reflections, moving held lights
@@ -221,8 +225,13 @@ public final class SpectralClient {
             lastLens = lens.clone(); lastOriginX = cameraFrame.originX(); lastOriginZ = cameraFrame.originZ();
             lastExposure = NativeBridge.exposure();
             if (Cinema.recording()) Cinema.recordFrame(lens, lastOriginX, lastOriginZ, lastExposure);
-            // Draw the vanilla base for resident water before blending the outer
-            // tracing ring. Far translucent sections still draw at their normal stage.
+            lastGpu = presenter.prepare(width, height, outW, outH, lens, flags | (reference ? 32 : denoiser > 0 ? 8 : 0) | (neuralCache && !reference ? 128 : 0) | (restir && !reference ? 256 : 0) | (restirGi && !reference ? 512 : 0), bounces, photons);
+            if (lastGpu > 0 && lastGpu < 500) gpuEma = gpuEma <= 0 ? lastGpu : gpuEma * .95 + lastGpu * .05;
+            // Far field: vanilla's opaque terrain beyond the traced sections, re-lit with a model fitted to the trace
+            // (before vanilla's water / glass of those sections is blended over it).
+            if (!reference) farField.apply(client, camera, view, projection, lens, presenter.tracedTexture(), presenter.tracedDepth());
+            // Draw the vanilla water / glass of the sections outside the traced ring (resident ones are traced; the
+            // remaining translucent sections still draw at their normal stage).
             boolean depthMask = glGetBoolean(GL_DEPTH_WRITEMASK);
             fillingTranslucency = true;
             try {
@@ -232,8 +241,7 @@ public final class SpectralClient {
                 glDepthMask(depthMask);
                 fillingTranslucency = false;
             }
-            lastGpu = presenter.frame(width, height, outW, outH, lens, flags | (reference ? 32 : denoiser > 0 ? 8 : 0) | (neuralCache && !reference ? 128 : 0) | (restir && !reference ? 256 : 0) | (restirGi && !reference ? 512 : 0), bounces, photons,
-                                      projection.m22(), projection.m32());
+            presenter.composite(projection.m22(), projection.m32());
             presented = true;
             if (dlssOn && !NativeBridge.dlssActive()) {
                 // DLSS failed inside the renderer: stay on the OptiX path (no retry every frame).
@@ -267,6 +275,13 @@ public final class SpectralClient {
     /** Tracing on / off (F8 does the same; the promo capture uses it for the vanilla "RTX OFF" frames). */
     static void setEnabled(boolean on) { enabled = on; }
     public static void openRenderQueue(Screen parent) { MinecraftClient.getInstance().setScreen(new RenderQueueScreen(parent)); }
+
+    /** Sky tilt (radians) for vanilla's sky pass: the traced sun's path while tracing (sky is drawn before terrain, so
+     *  this is the previous frame's state), vanilla's otherwise. */
+    public static float skyTilt() {
+        MinecraftClient client = MinecraftClient.getInstance();
+        return tracing() ? CameraFrame.skyTiltRadians(client.world) : 0;
+    }
 
     /** Whether the world is currently being path traced (last frame was presented). */
     public static boolean tracing() { return enabled && initialized && !failed && presented; }
@@ -389,7 +404,7 @@ public final class SpectralClient {
 
     public static void close() {
         if (initialized) {
-            try { presenter.close(); } finally { NativeBridge.close(); }
+            try { farField.close(); presenter.close(); } finally { NativeBridge.close(); }
         }
         Scene.dispose();
         initialized = false;

@@ -135,7 +135,7 @@ final class PbrAtlas {
         if (name.startsWith("prismarine") || name.startsWith("dark_prismarine")) return spec(130, 10, 0);
         if (name.endsWith("_planks") || name.endsWith("_log") || name.endsWith("_log_top") || name.endsWith("_wood")
                 || name.endsWith("_stem") || name.endsWith("_stem_top") || name.startsWith("stripped_")) return spec(60, 10, 0);
-        if (name.endsWith("_leaves")) return spec(50, 10, 200);
+        if (name.endsWith("_leaves")) return spec(50, 10, 255);   // translucency .5: transmits what it reflects
         if (PLANTS.contains(name) || name.startsWith("large_fern_") || name.startsWith("kelp") || name.startsWith("seagrass")
                 || name.startsWith("tall_seagrass") || name.startsWith("wheat_stage") || name.startsWith("carrots_stage")
                 || name.startsWith("potatoes_stage") || name.startsWith("beetroots_stage") || name.endsWith("_tulip")

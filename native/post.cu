@@ -29,7 +29,26 @@ struct DisplayArgs {
     int width, height, outW, outH;
     LookArgs look;
     float dlssScale;                     // the DLSS output is pre-exposed (radiance x this)
+    unsigned long long diffuseTex, specularTex;   // render-size DLSS albedo guides (NGX rows: top down), or 0
+    int reflected;                       // 1: meter reflected luminance (SPECTRALGI_METER=reflected, tests)
 };
+// Illumination metering (an incident-light meter): the histogram gets the luminance a grey card (METER_GREY) would have
+// under each pixel's light, i.e. the pixel's luminance over its albedo. Metering reflected luminance let dark textures
+// set the exposure: a view centred on dark green leaves at noon was exposed 3x brighter than the open view next to it,
+// which blew the sunlit ground out to white while the leaves stayed dark. Pixels without a usable albedo (sky, black)
+// are not metered.
+constexpr float METER_GREY=.18f, METER_ALBEDO_MIN=.03f;
+__device__ float meterAlbedo(const DisplayArgs& a,int x,int y) {
+    if(a.reflected) return METER_GREY;
+    const int rx=min(a.width-1,int((x+.5f)*a.width/float(a.outW))), ry=min(a.height-1,int((y+.5f)*a.height/float(a.outH)));
+    if(a.diffuseTex) {
+        const float4 d=tex2D<float4>(a.diffuseTex,rx+.5f,a.height-ry-.5f);
+        const float4 s=a.specularTex?tex2D<float4>(a.specularTex,rx+.5f,a.height-ry-.5f):make_float4(0.f,0.f,0.f,0.f);
+        return luminance(vec(d.x+s.x,d.y+s.y,d.z+s.z));
+    }
+    if(a.albedo && a.outW==a.width && a.outH==a.height) return luminance(color3(a.albedo[y*a.outW+x]));
+    return METER_GREY;   // no guide: reflected-light metering
+}
 
 __device__ float exposureOf(const DisplayArgs& a) {
     if(a.manual>0.f) return a.manual;
@@ -69,9 +88,10 @@ extern "C" __global__ void display(DisplayArgs a) {
     float alpha=0.f;
     const V c=inside?sourceColor(a,x,y,alpha):gray(0.f);
     // Exposure follows the reconstructed image (sparse 1/16 subset, centre weighted).
-    const bool metered=inside && a.histogram && !(x&3) && !(y&3);
+    const float albedoY=inside && a.histogram && !(x&3) && !(y&3)?meterAlbedo(a,x,y):0.f;
+    const bool metered=albedoY>=METER_ALBEDO_MIN;
     if(metered) {   // lanes of a warp that fall into the same bin add their weights with one atomic
-        const float Y=luminance(c);
+        const float Y=luminance(c)*(METER_GREY/fminf(albedoY,1.f));
         const float cx=(x+.5f)/a.outW-.5f, cy=(y+.5f)/a.outH-.5f;
         const int bin=exposureBin(log2f(fmaxf(Y,1e-12f)));
         const unsigned active=__activemask(), group=__match_any_sync(active,bin);

@@ -311,6 +311,11 @@ SG V octUnpack(unsigned w) {
     return unit(n);
 }
 SG ReservoirGI giEmpty() { ReservoirGI r{}; return r; }
+// x2 on a leaf: the lowest bit of its packed shading normal (1/65535 of the octahedral u coordinate). Exact reconnection
+// needs reflection = transmission (translucency .5, the vanilla-leaf default of PbrAtlas): see the walk.
+SG bool giLeafExact(const Bsdf& m) { return m.leaf && m.translucency>=.499f; }
+SG unsigned giPackNs(V ns,bool leaf) { return (octPack(ns)&~1u)|(leaf?1u:0u); }
+SG bool giLeaf(const ReservoirGI& r) { return r.ns&1u; }
 SG unsigned short f2h(float f) { unsigned short h; asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f)); return h; }
 SG float h2f(unsigned short h) { float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h)); return f; }
 SG void giSetDt(ReservoirGI& r,V dt,float M) {
@@ -371,7 +376,8 @@ SG V giIntegrand(const Scatter& v,V p,unsigned m,const ReservoirGI& r,V& wi,floa
     const float d2=dot3(delta,delta);
     if(!(d2>1e-8f)) return gray(0.f);
     dist=sqrtf(d2); wi=delta*(1.f/dist);
-    const float c2=-dot3(octUnpack(r.ng),wi), nv2=-dot3(octUnpack(r.ns),wi);
+    float c2=-dot3(octUnpack(r.ng),wi), nv2=-dot3(octUnpack(r.ns),wi);
+    if(giLeaf(r)) nv2=fabsf(nv2);          // two-sided leaf with reflection = transmission
     if(c2<=0.f || nv2<=1e-4f) return gray(0.f);
     const BsdfEval e=evalScatter(v,wi);
     if(maximum(e.diffuse)<=0.f) return gray(0.f);
@@ -598,19 +604,22 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
             vertex.bsdf=makeBsdf(s,vertex.wo);
             // ReSTIR GI: the primary vertex's continuation reached x2 straight (no interface, no medium vertex) on a plain
             // opaque surface whose shading normal needs no fallback for this direction: a GI sample (see giIntegrand).
-            // Not a leaf: its outgoing diffuse light is reflection or transmission depending on the side of the leaf a
-            // receiver is on, not a function of coupling(ns.wo) alone (reconnection would not be exact).
+            // A leaf only with translucency .5 (reflection = transmission, giLeafExact): then the light its diffuse lobes
+            // send towards x1 is the same on both sides of the leaf, a function of coupling(|ns.wo|) alone. With any other
+            // translucency it depends on the side of the leaf a receiver is on (reconnection would not be exact).
             if(giState==1) {
                 giState=3;
                 const float side=dot3(vertex.wo,s.ng)>=0.f?1.f:-1.f;
-                if(scatterCount==1 && chain==0 && !bent && !entered && !transmissive(s.material) && !s.leaf && dot3(s.ns*side,vertex.wo)>1e-4f) {
+                const bool x2ok=s.leaf?giLeafExact(vertex.bsdf) && dot3(vertex.bsdf.ns,vertex.wo)>1e-4f
+                                      :dot3(s.ns*side,vertex.wo)>1e-4f;
+                if(scatterCount==1 && chain==0 && !bent && !entered && !transmissive(s.material) && x2ok) {
                     ReservoirGI& r=params.giCandidate[pixel];
                     const V span=p-prevPos;
                     const float d2=dot3(span,span);
                     const float pdf=giScratchPdf(r)*fabsf(dot3(s.ng,dir))/fmaxf(d2,1e-12f)*segKeep;
                     if(pdf>0.f && isfinite(pdf)) {
                         const float k=1.f/fmaxf(coupling(dot3(vertex.bsdf.ns,vertex.wo)),1e-6f);
-                        r.x=p.x; r.y=p.y; r.z=p.z; r.ng=octPack(vertex.bsdf.ng); r.ns=octPack(vertex.bsdf.ns);
+                        r.x=p.x; r.y=p.y; r.z=p.z; r.ng=octPack(vertex.bsdf.ng); r.ns=giPackNs(vertex.bsdf.ns,s.leaf);
                         giScratchArrive(r,pdf,vec(throughput.x>0.f?k/throughput.x:0.f,throughput.y>0.f?k/throughput.y:0.f,
                                                   throughput.z>0.f?k/throughput.z:0.f));
                         giState=2; giVertex=true;
@@ -1378,6 +1387,10 @@ extern "C" __global__ void __raygen__camera() {
     const bool nrcWarm=params.nrcReady && params.nrcValid && *params.nrcValid>=200000u;
     if((params.flags&NRC) && !reference && params.nrcParams && maxScatter>=3)
         nrc=hash32(unsigned(at)*9781u^unsigned(params.frame)*6271u)%24u==0u?1:nrcWarm?2:0;
+    // Distance tier: a primary hit beyond tierDistance (16-block stochastic transition, no ring) gets the far tier's
+    // bounce cap (walkPass). Its sun / sky / lamp light at the first vertices stays exact; deeper bounces are cut.
+    const bool farTier=!reference && params.tierDistance>0.f && hitSomething &&
+                       h.t>params.tierDistance+16.f*(random01(seed)-.5f);
     // Queue the starts for the walk pass (one atomic per pixel).
     unsigned base=atomicAdd(params.startCount,unsigned(count));
     for(int j=0;j<count;++j) {
@@ -1392,7 +1405,7 @@ extern "C" __global__ void __raygen__camera() {
         q.pixel=unsigned(at);
         const int mode=s.demod?(nrc==1?(nrcWarm?3:1):nrc):(nrc==1?1:0);
         q.bits=unsigned(s.band+1)|((s.guide?START_GUIDE:0u)|(s.skyNee?START_SKYNEE:0u)|(s.traced?START_TRACED:0u)|
-               (s.demod?START_DEMOD:0u)|(s.noSun?START_NOSUN:0u)|(s.scatterOnly?START_SCATTERONLY:0u)|(s.light?START_LIGHT:0u)|(s.reflect?START_REFLECT:0u))<<2|
+               (s.demod?START_DEMOD:0u)|(s.noSun?START_NOSUN:0u)|(s.scatterOnly?START_SCATTERONLY:0u)|(s.light?START_LIGHT:0u)|(s.reflect?START_REFLECT:0u)|(farTier?START_FAR:0u))<<2|
                unsigned(mode)<<12;
         params.starts[base+j]=q;
     }
@@ -1401,7 +1414,7 @@ extern "C" __global__ void __raygen__camera() {
     if(hitSomething) {
         V travel=dir*h.t;
         float edge=fmaxf(fabsf(travel.x),fmaxf(fabsf(travel.z),fabsf(travel.y)));
-        float fade=sat((radius-edge)/fmaxf(4.f,radius*.42f));
+        float fade=sat((radius-edge)/(params.coverageBand>0.f?params.coverageBand:fmaxf(4.f,radius*.42f)));
         coverage=fade*fade*(3.f-2.f*fade);
         normal=dot3(dir,first.ng)<0.f?first.ng:-first.ng;
         guideClass=kind(first.material)==3?2.f:dielectric(first.material)?1.5f:1.f;
@@ -1468,6 +1481,7 @@ SG void walkPass() {
         int maxScatter=reference?(1<<20):max(1,min(12,params.bounces));
         // Real time: mirror images in glass and water get two scattering vertices (the main view keeps all).
         if(!reference && (flags&START_REFLECT)) maxScatter=min(maxScatter,2);
+        if(!reference && (flags&START_FAR)) maxScatter=min(maxScatter,params.tierBounces);
         V guideAlbedo=gray(-1.f);
         Demod demod{gray(0.f),gray(0.f),false,false};
         GuideSurface behind{};

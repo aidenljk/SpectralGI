@@ -34,6 +34,17 @@ abstract class WorldMixin {
                 spectralgi$drawLayer(RenderLayer.getTranslucent(),eye.x,eye.y,eye.z,view,projection));
     }
 
+    // Vanilla's celestial bodies: push, Y(-90), X(sky angle x 360), sun / moon / stars. The traced sun's path is tilted
+    // towards +z (CameraFrame.sunTilt): the same world-space rotation about x goes in front of the Y(-90) rotation
+    // (4th MatrixStack.multiply of renderSky), so the sun disc, moon and stars move with it.
+    @Redirect(method = "method_3257", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/class_4587;method_22907(Lorg/joml/Quaternionf;)V", ordinal = 3), remap = false)
+    private void spectralgi$tiltSky(net.minecraft.client.util.math.MatrixStack stack, org.joml.Quaternionf rotation) {
+        float tilt = SpectralClient.skyTilt();
+        if (tilt != 0) stack.multiply(new org.joml.Quaternionf().rotationX(tilt));
+        stack.multiply(rotation);
+    }
+
     @Redirect(method = "method_3251", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/class_846$class_849;method_3641(Lnet/minecraft/class_1921;)Z"), remap = false)
     private boolean spectralgi$skipTracedTranslucency(ChunkBuilder.ChunkData data, RenderLayer layer) {

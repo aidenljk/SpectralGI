@@ -230,11 +230,21 @@ SG Surface unpack(Hit h,V origin,V dir) {
         const int at0=atlasIndex(u,t), tx=(at0%params.atlasWidth)>>1, ty=(at0/params.atlasWidth)>>1;
         unsigned h=hash32((unsigned(ty)*65536u+unsigned(tx))*6u+face);
         h=hash32(h^unsigned(bx)*73856093u^unsigned(by)*19349663u^unsigned(bz)*83492791u);
-        const float c=sqrtf((h&65535u)*(1.f/65536.f)+.5f/65536.f), phi=(h>>16)*(2.f*PI/65536.f);
+        // cos^3 lobe around the face normal (c = u^(1/4), mean .8): the cosine lobe of a full spherical distribution
+        // (mean .67) made close canopies a patchwork of sunlit and sky-lit (grey) squares; with the tilted sun path the
+        // faces' own orientation already lights every side by reflection or transmission.
+        const float c=sqrtf(sqrtf((h&65535u)*(1.f/65536.f)+.5f/65536.f)), phi=(h>>16)*(2.f*PI/65536.f);
         const float r=sqrtf(fmaxf(0.f,1.f-c*c));
         const Frame f=frameOf(n);
         s.ns=unit(toWorld(f,vec(r*cosf(phi),r*sinf(phi),c)));
         s.leaf=true;
+        // The leaf texture is what a leaf REFLECTS (vanilla shows it as the lit leaf); a real leaf transmits about as much
+        // as it reflects (green: R ~ T ~ .1-.15). Reading the texture as reflection + transmission together halved the
+        // reflected part: canopies read dark and grey next to vanilla's. Total = reflectance / (1 - translucency).
+        if(s.translucency>0.f && s.translucency<1.f) {
+            const float k=1.f/(1.f-s.translucency);
+            s.albedo=vec(fminf(s.albedo.x*k,ALBEDO_CAP),fminf(s.albedo.y*k,ALBEDO_CAP),fminf(s.albedo.z*k,ALBEDO_CAP));
+        }
     }
     return s;
 }

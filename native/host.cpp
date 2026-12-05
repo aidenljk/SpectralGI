@@ -31,6 +31,7 @@
 static int optixUsers=0;
 static std::string offlinePtxCode;     // offline.ptx (offline programs, separate module)
 static float lookBloom=0, lookNight=0; // light look strengths (NativeBridge.look; 0 = off)
+static float tierDistance=0, coverageBand=0; static int tierBounces=3;   // distance tiers (NativeBridge.tiers)
 namespace offline {
 void fitRgbTable(std::vector<float>& table);   // offline.cpp
 struct CpuScene {
@@ -1432,6 +1433,7 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         p.histogram=histogram.as<unsigned>(); p.exposure=exposureState.as<float>();
         p.width=w; p.height=h; p.frame=int(rendered&0x7fffffffULL);
         p.flags=flags; p.bounces=bounces; p.photonGrid=grid;
+        p.tierDistance=tierDistance; p.tierBounces=tierBounces; p.coverageBand=coverageBand;
         p.photonMask=photonCapacity-1;
         p.historyValid=historyValid ? 1 : 0;
         std::copy(camera.begin(),camera.end(),p.camera);
@@ -2949,11 +2951,20 @@ struct DisplayArgs {
     float manual; unsigned* output; float* outputDepth; const float* compositeDepth; int width,height,outW,outH;
     LookArgs look;
     float dlssScale;
+    unsigned long long diffuseTex, specularTex;
+    int reflected;
 };
+// SPECTRALGI_METER=reflected: the old metering of reflected luminance (tests).
+static bool meterReflected() {
+    static const bool v=[]{ const char* e=std::getenv("SPECTRALGI_METER"); return e && std::string(e)=="reflected"; }();
+    return v;
+}
 void Renderer::runDisplay(const Params& p,int outW,int outH,bool dlssPath) {
     if (!postDisplay) { launch(Display,unsigned(outW),unsigned(outH)); return; }
     DisplayArgs a{dlssPath ? p.dlssOutput : 0ull,p.denoised,p.albedo,p.histogram,p.exposure,p.camera[27],
-                  p.output,p.outputDepth,p.compositeDepth,p.width,p.height,outW,outH,{},dlssPath ? p.dlssPreExposure : 1.f};
+                  p.output,p.outputDepth,p.compositeDepth,p.width,p.height,outW,outH,{},dlssPath ? p.dlssPreExposure : 1.f,
+                  dlssPath ? (unsigned long long)dlss.diffuse.tex : 0ull,dlssPath ? (unsigned long long)dlss.specular.tex : 0ull};
+    a.reflected=meterReflected() ? 1 : 0;
     a.look.bloom=lookBloom; a.look.night=lookNight;
     if (lookBloom>0 && postBloomSource) {
         // Bloom of the light above the threshold: pyramid down from half display size, then the weighted sum of the
@@ -3316,6 +3327,13 @@ JNIEXPORT jfloat JNICALL Java_dev_spectralgi_NativeBridge_exposure(JNIEnv* env,j
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_look(JNIEnv*,jclass,jfloat bloom,jfloat night) {
     lookBloom=std::isfinite(bloom) ? std::clamp(float(bloom),0.f,4.f) : 0.f;
     lookNight=std::isfinite(night) ? std::clamp(float(night),0.f,1.f) : 0.f;
+}
+// Distance tiers of the real-time camera paths (Params.tierDistance): beyond `distance` blocks at most `bounces`
+// scattering vertices; band = width of the coverage fade before camera[C_RADIUS]. Global like the light look.
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_tiers(JNIEnv*,jclass,jfloat distance,jint bounces,jfloat band) {
+    tierDistance=std::isfinite(distance) ? std::max(0.f,float(distance)) : 0.f;
+    tierBounces=std::clamp(int(bounces),1,12);
+    coverageBand=std::isfinite(band) ? std::max(0.f,float(band)) : 0.f;
 }
 // Light look for photos and cinema frames (CPU, no renderer needed): linear radiance (3 floats per pixel) at an
 // exposure -> display-relative linear colour with the same bloom and night look as the real-time display.
