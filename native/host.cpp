@@ -358,6 +358,7 @@ static void cameraMatrices(const CameraBlock& c, float* view, float* clip) {
 // tests: SPECTRALGI_FOLIAGE=0 makes light rays test every leaf face again (scene.cuh foliageTested)
 // tests: SPECTRALGI_LEAF=0 drops the leaf orientation of foliage texels (scene.cuh unpack, Bsdf::leaf)
 static int leafOff() { static const int off=std::getenv("SPECTRALGI_LEAF") && std::getenv("SPECTRALGI_LEAF")[0]=='0' ? 1 : 0; return off; }
+static int serOff() { static const int off=std::getenv("SPECTRALGI_SER") && std::getenv("SPECTRALGI_SER")[0]=='0' ? 1 : 0; return off; }
 static int foliageOff() { static const int off=std::getenv("SPECTRALGI_FOLIAGE") && std::getenv("SPECTRALGI_FOLIAGE")[0]=='0' ? 1 : 0; return off; }
 static float halton(unsigned i, unsigned base) {
     float f=1, r=0;
@@ -655,6 +656,14 @@ static void optixLog(unsigned level, const char* tag, const char* message, void*
     if (level <= verbose) std::fprintf(stderr, "[SpectralGI/OptiX %s] %s\n", tag, message);
 }
 
+// SPECTRALGI_OPTIX_LOG=4: the continuation stack a raygen program needs = its largest state kept alive across a trace
+// (the bytes saved and restored at every optixTrace / optixReorder of that program).
+static void logLiveState(OptixProgramGroup group, OptixPipeline pipeline, const char* name) {
+    OptixStackSizes s{};
+    if (optixProgramGroupGetStackSize(group, &s, pipeline) == OPTIX_SUCCESS)
+        std::fprintf(stderr, "[SpectralGI] live state %-24s %5u bytes\n", name, s.cssRG);
+}
+
 static int registerLimit() {
     char value[16]{};
     const DWORD n = GetEnvironmentVariableA("SPECTRALGI_REGISTERS", value, sizeof(value));
@@ -675,7 +684,7 @@ void Renderer::initialize(const char* ptx, std::size_t bytes) {
     compiler.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_NONE;
     OptixPipelineCompileOptions stages{};
     stages.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
-    stages.numPayloadValues = 4;
+    stages.numPayloadValues = 1;        // the ray length for the any-hit program (scene.cuh trace)
     stages.numAttributeValues = 2;
     stages.pipelineLaunchParamsVariableName = "params";
     stages.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
@@ -697,11 +706,8 @@ void Renderer::initialize(const char* ptx, std::size_t bytes) {
         desc[i].raygen.entryFunctionName = rays[i];
     }
     desc[Miss].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
-    desc[Miss].miss.module = module;
-    desc[Miss].miss.entryFunctionName = "__miss__trace";
+    // no miss and no closest-hit program: trace() reads the hit object (scene.cuh)
     desc[Hit].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    desc[Hit].hitgroup.moduleCH = module;
-    desc[Hit].hitgroup.entryFunctionNameCH = "__closesthit__trace";
     desc[Hit].hitgroup.moduleAH = module;
     desc[Hit].hitgroup.entryFunctionNameAH = "__anyhit__trace";
     OptixProgramGroupOptions groupOptions{};
@@ -721,6 +727,7 @@ void Renderer::initialize(const char* ptx, std::size_t bytes) {
     checkOptix(result, "optixPipelineCreate", log);
     OptixStackSizes stack{};
     for (auto group : groups) OX(optixUtilAccumulateStackSizes(group, &stack, pipeline));
+    if (options.logCallbackLevel>=4) for (int i=0; i<Miss; ++i) logLiveState(groups[i], pipeline, rays[i]);
     unsigned traversal{}, state{}, continuation{};
     OX(optixUtilComputeStackSizes(&stack, 1, 0, 0, &traversal, &state, &continuation));
     OX(optixPipelineSetStackSize(pipeline, traversal, state, continuation, 2));
@@ -1439,7 +1446,7 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) {
             p.specAtlas=specAtlas.as<unsigned>(); p.normalAtlas=normalAtlas.as<unsigned>();
         }
-        wavePhases(originX,originZ,camera[18],p.wavePhase); p.foliageOff=foliageOff(); p.leafOff=leafOff();   // waves: world position (floating origin) + time, in double
+        wavePhases(originX,originZ,camera[18],p.wavePhase); p.foliageOff=foliageOff(); p.leafOff=leafOff(); p.serOff=serOff();   // waves: world position (floating origin) + time, in double
         // Static = same camera block, resolution and scene as last frame. Real time ignores the wave
         // phase (animated water keeps its own short history); reference accumulation must restart.
         bool still=historyValid && !sceneChanged && prevWidth==w && prevHeight==h;
@@ -1790,7 +1797,7 @@ void Renderer::fillShared(Params& p) const {
 Params Renderer::offlineLaunch(int w,int h,const CameraBlock& camera) const {
     Params p{};
     fillShared(p);
-    wavePhases(originX,originZ,camera[18],p.wavePhase); p.foliageOff=foliageOff(); p.leafOff=leafOff();
+    wavePhases(originX,originZ,camera[18],p.wavePhase); p.foliageOff=foliageOff(); p.leafOff=leafOff(); p.serOff=serOff();
     p.width=w; p.height=h; p.flags=1|(offline.strict?32:0); p.bounces=12;
     std::copy(camera.begin(),camera.end(),p.camera);
     std::copy(camera.begin(),camera.end(),p.previous);
@@ -1806,7 +1813,7 @@ void Renderer::initializeOffline() {
     compiler.debugLevel=OPTIX_COMPILE_DEBUG_LEVEL_NONE;
     OptixPipelineCompileOptions stages{};
     stages.traversableGraphFlags=OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING;
-    stages.numPayloadValues=4; stages.numAttributeValues=2;
+    stages.numPayloadValues=1; stages.numAttributeValues=2;
     stages.pipelineLaunchParamsVariableName="params";
     stages.usesPrimitiveTypeFlags=OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
     char log[8192]{}; size_t logSize=sizeof(log);
@@ -1819,9 +1826,7 @@ void Renderer::initializeOffline() {
     OptixProgramGroupDesc desc[OfflinePrograms+2]{};
     for (int k=0;k<OfflinePrograms;++k) { desc[k].kind=OPTIX_PROGRAM_GROUP_KIND_RAYGEN; desc[k].raygen.module=offlineModule; desc[k].raygen.entryFunctionName=names[k]; }
     desc[OfflinePrograms].kind=OPTIX_PROGRAM_GROUP_KIND_MISS;
-    desc[OfflinePrograms].miss.module=offlineModule; desc[OfflinePrograms].miss.entryFunctionName="__miss__trace";
     desc[OfflinePrograms+1].kind=OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    desc[OfflinePrograms+1].hitgroup.moduleCH=offlineModule; desc[OfflinePrograms+1].hitgroup.entryFunctionNameCH="__closesthit__trace";
     desc[OfflinePrograms+1].hitgroup.moduleAH=offlineModule; desc[OfflinePrograms+1].hitgroup.entryFunctionNameAH="__anyhit__trace";
     OptixProgramGroupOptions groupOptions{};
     for (int k=0;k<OfflinePrograms+2;++k) {
@@ -1833,6 +1838,8 @@ void Renderer::initializeOffline() {
     checkOptix(optixPipelineCreate(optix,&stages,&link,offlineGroups,OfflinePrograms+2,log,&logSize,&offlinePipeline),"optixPipelineCreate (offline)",log);
     OptixStackSizes stack{};
     for (auto g : offlineGroups) OX(optixUtilAccumulateStackSizes(g,&stack,offlinePipeline));
+    if (std::getenv("SPECTRALGI_OPTIX_LOG") && std::atoi(std::getenv("SPECTRALGI_OPTIX_LOG"))>=4)
+        for (int k=0;k<OfflinePrograms;++k) logLiveState(offlineGroups[k],offlinePipeline,names[k]);
     unsigned traversal{}, state{}, continuation{};
     OX(optixUtilComputeStackSizes(&stack,1,0,0,&traversal,&state,&continuation));
     OX(optixPipelineSetStackSize(offlinePipeline,traversal,state,continuation,2));

@@ -10,7 +10,7 @@ README and papers are in English.
 - `native/`: device code shared by the GPU (NVRTC) and CPU (MinGW + Embree) builds (`*.cu`, `*.cuh`), the JNI host
   (`host.cpp`, `offline.cpp`, `bidir.h`) and the DLSS bridge (`ngxbridge.cpp`, MSVC).
 - `src/main/java/dev/spectralgi/`: the Fabric client mod. `src/main/resources/`: mod metadata, language files.
-  `src/main/resources/native/` is build output (PTX, DLLs) and ignored by git.
+  `src/main/resources/native/` is build output (OptiX IR, PTX, DLLs) and ignored by git.
 - `tools/`: `build.py` (everything), the per-step build scripts, `OpticsCheck.java` (GPU regression suite),
   `instance/` (development instance and launcher), `qa/` (scripted in-game shots), `promo/`, `bench/`.
 - `tests/`: headless Java test programs, `native/probe.cpp` (CPU build of the device code), `shaderpacks/` (test packs).
@@ -19,14 +19,15 @@ README and papers are in English.
 
 ## Build
 `python tools/build.py [--deploy] [--ngx]` runs, and stops at the first failure:
-1. `tools/build-device.py`: NVRTC compiles `pathtrace.cu`, `nrc.cu`, `post.cu`, `offline.cu` to PTX.
+1. `tools/build-device.py`: NVRTC compiles `pathtrace.cu` to OptiX IR and `nrc.cu`, `post.cu`, `offline.cu` to PTX
+   (`--ptx`: `pathtrace.cu` as PTX under the same name, for A/B measurements).
 2. `tools/build-native.ps1`: MinGW-w64 builds `spectralgi.dll` (many unused-parameter warnings are expected).
 3. `tools/fetch-libs.py`: stages Embree / OIDN / oneTBB DLLs (only when missing).
 4. `tools/build-ngxbridge.ps1`: the DLSS bridge with the portable MSVC (only with `--ngx` or when missing).
 5. `tools/build-java.py`: javac against named Yarn, remap to intermediary, `build/libs/spectralgi-0.1.0.jar`;
    `--deploy` copies it into the instance's `mods` (a javac deprecation note on stderr is expected).
 
-Always check exit codes: a failed native build once kept the previous DLL for several test rounds. The PTX files
+Always check exit codes: a failed native build once kept the previous DLL for several test rounds. The device files
 are jar resources, so rebuild the jar after the device code before running Java tests (build.py does).
 
 ## Verify
@@ -47,6 +48,17 @@ are jar resources, so rebuild the jar after the device code before running Java 
 ## Rules that were learned the hard way
 - Keep a single `optixTrace` call site per loop (walk, shadowRay); values kept alive across a trace are as expensive
   as extra call sites (7-30% measured).
+- `trace()` is `optixTraverse` + reading the hit object (no closest-hit / miss program); the walk's own segment is
+  followed by `optixReorder` (SER, `SPECTRALGI_SER=0` off). Reordering pays where the state across the trace is small:
+  real-time walk (480 bytes) 1.7-2.5x, bidirectional walks 20-25%, the offline path tracer (2 kB) 1.4-2x SLOWER.
+- `SPECTRALGI_OPTIX_LOG=4` prints `live state <program> N bytes` (state saved at every trace) and the compiler's
+  register / spill statistics. Outputs carried to the end of a path cost state at every segment: write them to their
+  buffers where they arise. Packing flags into one word gained nothing (the compiler already does).
+- OptiX IR is not a drop-in for PTX: `offline.cu` as IR is 12x slower (register spills), and the real-time camera pass
+  lost a `bool` member of a brace-initialised struct array (`Start`: sky light sampling silently off, no test failed).
+  After changing how the device code is compiled, compare DLSS-path images and the adapted exposure against the old
+  build (`tests/RtDlss.java -Dpng=`, `tests/ImageDiff.java`), not only OpticsCheck. 128 registers (the default) is the
+  fastest limit for the real-time module (96, 160, 200, 255 measured).
 - Per-pixel ratios are meaningless for noisy estimators: compare region totals (OpticsCheck does).
 - OpticsCheck: variable names in `main()` must be unique (source-launch mode rejects redeclaration); rebuild the scene
   between `frames()` / `snapshots()` calls with a changed camera block (the temporal history is kept otherwise).

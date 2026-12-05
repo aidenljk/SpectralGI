@@ -80,19 +80,26 @@ SG bool foliageTested(const Quad& q,V o,V d,float t,float limit) {
     return here==min(inId,outId);
 }
 #ifdef SPECTRALGI_OPTIX
-SG Hit trace(V o,V d,float limit=FAR_RAY,unsigned flags=OPTIX_RAY_FLAG_NONE,unsigned mask=RAY_LIGHT) {
-    unsigned t=__float_as_uint(-1.f),prim=0,inst=0,uv=__float_as_uint(limit);   // uv carries the length to the any-hit
-    if(params.scene) optixTrace(params.scene,o,d,.00015f,limit,0.f,mask,flags,0,1,0,t,prim,inst,uv);
-    return {__uint_as_float(t),prim,inst,uv};
-}
-extern "C" __global__ void __miss__trace() { optixSetPayload_0(__float_as_uint(-1.f)); }
-extern "C" __global__ void __closesthit__trace() {
-    float2 b=optixGetTriangleBarycentrics();
-    optixSetPayload_0(__float_as_uint(optixGetRayTmax()));
-    optixSetPayload_1(optixGetPrimitiveIndex());
-    optixSetPayload_2(optixGetInstanceId());
-    optixSetPayload_3(__float2uint_rn(sat(b.x)*65535.f) |
-                     (__float2uint_rn(sat(b.y)*65535.f)<<16));
+// One traversal per ray and no closest-hit or miss program: the hit is read from the hit object (optixTraverse).
+// sort (a constant at every call site): shader execution reordering. The thread is regrouped with the threads whose
+// rays ended the same way (miss, or the kind of material hit) before the caller shades the hit, so a warp runs one
+// shading branch instead of all of them. The hint is all there is to sort by (one hit group for every triangle).
+// Walk pass, coast / lake / hall at 853x533 on an RTX 5060: 9.1 / 5.3 / 3.1 ms without, 3.6 / 2.6 / 1.8 ms with it
+// (SPECTRALGI_SER=0 turns it off). A GPU without the feature runs the threads in their old order.
+SG Hit trace(V o,V d,float limit=FAR_RAY,unsigned flags=OPTIX_RAY_FLAG_NONE,unsigned mask=RAY_LIGHT,bool sort=false) {
+    Hit h={-1.f,0,0,__float_as_uint(limit)};
+    if(!params.scene) return h;
+    unsigned length=h.uv;                       // payload: the ray's length for the any-hit program
+    optixTraverse(params.scene,o,d,.00015f,limit,0.f,mask,flags,0,1,0,length);
+    if(optixHitObjectIsHit()) {
+        h.t=optixHitObjectGetRayTmax();
+        h.primitive=optixHitObjectGetPrimitiveIndex();
+        h.instance=optixHitObjectGetInstanceId();
+        h.uv=__float2uint_rn(sat(__uint_as_float(optixHitObjectGetAttribute_0()))*65535.f) |
+            (__float2uint_rn(sat(__uint_as_float(optixHitObjectGetAttribute_1()))*65535.f)<<16);
+    }
+    if(sort && !params.serOff) optixReorder(h.t<0.f?0u:1u+min(kind(params.sections[h.instance][h.primitive>>1].material),6u),3u);
+    return h;
 }
 #endif
 SG int atlasIndex(float u,float v) {
@@ -123,7 +130,7 @@ extern "C" __global__ void __anyhit__trace() {
     if(kind(q.material)!=4 && !maskedEmitter(q.material)) return;
     if(kind(q.material)==4 && (q.material&FOLIAGE) && !params.foliageOff && !(optixGetRayVisibilityMask()&VIS_LOOK)) {
         const float3 o=optixGetObjectRayOrigin(), d=optixGetObjectRayDirection();
-        if(!foliageTested(q,vec(o.x,o.y,o.z),vec(d.x,d.y,d.z),optixGetRayTmax(),__uint_as_float(optixGetPayload_3()))) { optixIgnoreIntersection(); return; }
+        if(!foliageTested(q,vec(o.x,o.y,o.z),vec(d.x,d.y,d.z),optixGetRayTmax(),__uint_as_float(optixGetPayload_0()))) { optixIgnoreIntersection(); return; }
     }
     float2 b=optixGetTriangleBarycentrics();
     if((textureAt(q,i&1,b.x,b.y)>>24)<96) optixIgnoreIntersection();

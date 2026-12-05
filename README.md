@@ -79,7 +79,7 @@ Open Image Denoise, Fabric's mappings.
 
 ```powershell
 python tools/instance/prepare_runtime.py     # Minecraft 1.21.1 + Fabric + a Java 21 runtime in an isolated instance
-python tools/build.py --deploy               # PTX, native DLL, runtime libraries, jar -> build/libs, instance mods
+python tools/build.py --deploy               # device code, native DLL, runtime libraries, jar -> build/libs, instance mods
 powershell -ExecutionPolicy Bypass -File tools/instance/Launch.ps1 -Menu
 ```
 

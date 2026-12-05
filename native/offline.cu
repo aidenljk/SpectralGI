@@ -13,7 +13,10 @@ extern "C" { __constant__ Params params; }
 
 // ---------------------------------------------------------------- Offline (photo / cinema / reference)
 // look: a ray that looks at the scene (camera chain, connection to the camera): foliage as drawn (scene.cuh VIS_LOOK)
-struct OptixTracer { Hit closest(V o,V d,float tmax,bool look=false) const { return trace(o,d,tmax,OPTIX_RAY_FLAG_NONE,look?255u:RAY_LIGHT); } };
+// sort: shader execution reordering before the caller shades the hit (scene.cuh trace); the walks' own segments ask for it
+struct OptixTracer {
+    Hit closest(V o,V d,float tmax,bool look=false,bool sort=false) const { return trace(o,d,tmax,OPTIX_RAY_FLAG_NONE,look?255u:RAY_LIGHT,sort); }
+};
 // One thread per pixel of the current tile, samplesPerLaunch camera samples each. The pixel filter is a
 // truncated Gaussian sampled by importance (filtered image estimated without bias), or a box (radius .5).
 extern "C" __global__ void __raygen__offline() {

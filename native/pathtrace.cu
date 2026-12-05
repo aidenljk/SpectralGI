@@ -387,13 +387,9 @@ SG V giIntegrand(const Scatter& v,V p,unsigned m,const ReservoirGI& r,V& wi,floa
 }
 
 
-// What the first, camera-visible surface contributes through its diffuse lobe (albedo
-// still included), its albedo, and whether the photon map lit it.
-struct Demod { V diffuse,albedo; bool valid,caustic; };
-
 // First diffuse-like surface along a camera path, for denoiser guides (primary surface
 // replacement: through clear glass or water the guides describe what is seen behind it).
-struct GuideSurface { V point,normal,albedo,f0; float alpha,distance; bool valid; };
+SG void guideBehind(unsigned pixel,V normal,V albedo,V f0,float alpha,float travelled);
 
 // Iterative camera path. The only recursive transport is represented explicitly
 // in this loop, keeping OptiX trace depth equal to one for every path length.
@@ -405,8 +401,14 @@ struct GuideSurface { V point,normal,albedo,f0; float alpha,distance; bool valid
 // GI_WALK: the build with the ReSTIR GI bookkeeping (__raygen__walkGi); the other build has none of it.
 template<bool GI_WALK>
 SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int maxScatter,
-          V* guideAlbedo,bool skyNee,Demod* demod,int nrc,GuideSurface* surface=nullptr,unsigned pixel=0,
+          bool guideAlbedo,bool skyNee,bool demod,int nrc,bool surface,unsigned pixel,
           bool sunDisc=true,bool scatterOnly=false) {
+    // The walk's outputs besides its radiance go to their buffers where they arise (guide albedo, reflectance, the
+    // surface behind glass): carried to the end of the path they were saved and restored at every segment.
+    bool surfaceSeen=false;
+    // demod: what the first, camera-visible surface contributes through its diffuse lobe (albedo still included,
+    // accumDiffuse), its albedo (reflectance), and whether the photon map lit it (demodMark 2, else 1; 0: no split)
+    float demodMark=0.f;
     float travelled=0.f;
     int recordSlot=-1;                 // NRC training record of this path (second vertex only)
     bool frozen=false;
@@ -463,7 +465,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
         // the walk's only closest-hit call site; before the first scattering vertex the ray still looks (VIS_LOOK: foliage
         // as drawn, see scene.cuh foliageTested), after it it carries light
         const bool eyeSegment=traced;        // the camera's own ray (the primary pass traced it)
-        if(!traced) h=trace(o,dir,FAR_RAY,OPTIX_RAY_FLAG_NONE,scatterCount?RAY_LIGHT:255u);
+        if(!traced) h=trace(o,dir,FAR_RAY,OPTIX_RAY_FLAG_NONE,scatterCount?RAY_LIGHT:255u,true);
         traced=false;
         if(!scatterCount && h.t>0.f) travelled+=h.t;
         Surface s;
@@ -475,9 +477,10 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
             if(dielectric(s.material) && kind(s.material)!=3 && !front && !incident) incident=s.material;
             // Denoiser guide: the first opaque surface along the camera path, recorded before any
             // random decision of this segment (medium scattering, coverage) so it is the same every frame.
-            if(surface && !scatterCount && !surface->valid && (!transmissive(s.material) || s.coverage>=.5f)) {
+            if(surface && !scatterCount && !surfaceSeen && (!transmissive(s.material) || s.coverage>=.5f)) {
                 Bsdf gb=makeBsdf(s,-dir);
-                *surface={s.point,gb.ns,gb.diffuse,s.f0,s.alpha,travelled,true};
+                surfaceSeen=true;
+                guideBehind(pixel,gb.ns,gb.diffuse,s.f0,s.alpha,travelled);
             }
         }
         // Free flight. Only SCATTERING collisions are sampled (density sigmaS exp(-sigmaS t));
@@ -630,7 +633,10 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                     }
                 }
             }
-            if(guideAlbedo && !scatterCount) *guideAlbedo=vec(sat(s.albedo.x+s.f0.x),sat(s.albedo.y+s.f0.y),sat(s.albedo.z+s.f0.z));
+            if(guideAlbedo && !scatterCount) {
+                F4& a=params.albedo[pixel];
+                a.x=sat(s.albedo.x+s.f0.x); a.y=sat(s.albedo.y+s.f0.y); a.z=sat(s.albedo.z+s.f0.z);
+            }
         }
         // The terminal segment ends at the next scattering event (its emission is already counted).
         if(last) break;
@@ -659,14 +665,14 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
         KeyLight k=strict?keyLight():keyLightIn(media);
         if(!inMedium) {
             const Bsdf& m=vertex.bsdf;
-            if(split) { demod->valid=true; demod->albedo=m.diffuse; }
+            if(split) { demodMark=1.f; if(params.accumDiffuse) params.reflectance[pixel]=four(m.diffuse,0.f); }
             float nv=dot3(m.ns,vertex.wo);
             V c=gray(0.f);
             mapped=k.sun && !strict?photonCoverage(p):0.f;
             if(mapped>0.f) {
                 // Caustic photons arrive along the (refracted) key-light direction they replace.
                 c=diffuseBrdf(m,nv,fabsf(dot3(m.ns,k.dir)))*photonFilter(p,m.ng,gray(0.f),false)*(mapped*(1.f-m.translucency));
-                if(split) demod->caustic=true;
+                if(split) demodMark=2.f;
             }
             // Optional artistic floor (off in reference mode) so sealed caves are not pure black.
             if(!scatterCount && !strict && params.camera[C_AMBIENT]>0.f)   // (< 0 in old eye-model snapshots)
@@ -886,7 +892,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
         dir=wi;
         o=inMedium?p:offsetPoint(p,ng,dir);
     }
-    if(demod) demod->diffuse=frozen?imageDiffuse:diffuseRadiance;
+    if(demodMark>0.f && params.accumDiffuse) params.accumDiffuse[pixel]=four(finite3(frozen?imageDiffuse:diffuseRadiance),demodMark);
     V giSpecular=gray(0.f);      // the routed light's share through x1's specular lobe: the pixel's (path traced)
     if(giState>=0) {             // the frame's GI candidate (W = 0: none; the candidate still counts in M)
         ReservoirGI& r=params.giCandidate[pixel];
@@ -1222,7 +1228,7 @@ extern "C" __global__ void __raygen__restir() {
     }
     params.restirFinal[at]=resEnd(b,(params.restirMode&4)?Z:b.r.M);
 }
-struct Start { V origin,dir,weight; Media media; int band; bool guide,skyNee,traced,demod,noSun,scatterOnly,light,reflect; };
+struct Start { V origin,dir,weight; Media media; int band; unsigned flags; };    // flags: START_* (shared.h)
 extern "C" __global__ void __raygen__camera() {
     uint3 id=optixGetLaunchIndex();
     int at=id.y*params.width+id.x;
@@ -1281,7 +1287,7 @@ extern "C" __global__ void __raygen__camera() {
     float virtualScale=1.f, slabDepth=0.f;
     V guideTint=gray(1.f);
     Boundary b{};
-    if(!glassy) starts[count++]={eye,dir,gray(1.f),medium,-1,false,true,true,true};
+    if(!glassy) starts[count++]={eye,dir,gray(1.f),medium,-1,START_SKYNEE|START_TRACED|START_DEMOD};
     else {
         bool front=dot3(dir,first.ng)<0.f;
         b=boundary(medium,first.material,front,first.contact);
@@ -1366,24 +1372,24 @@ extern "C" __global__ void __raygen__camera() {
                 float keep=fminf(1.f,luminance(spec*key.E)*currentExposure()*25.f);
                 // The shadow ray runs in the walk pass (its single call site): a light-only start.
                 if(keep>0.f && random01(seed)<keep)
-                    starts[count++]={offsetPoint(first.point,first.ng,l),l,spec*key.E*through*(1.f/keep),medium,1,
-                                     false,false,false,false,false,false,true};
+                    starts[count++]={offsetPoint(first.point,first.ng,l),l,spec*key.E*through*(1.f/keep),medium,1,START_LIGHT};
             }
         }
         starts[count++]={offsetPoint(first.point,first.ng,green.reflected),green.reflected,fresnel*through,
-                         {b.from,medium.outer},reference?-1:1,mirror,true,false,false,glitter,false,false,true};
+                         {b.from,medium.outer},reference?-1:1,
+                         (mirror?START_GUIDE:0u)|START_SKYNEE|(glitter?START_NOSUN:0u)|START_REFLECT};
         // A prism refracts each band differently: all three bands are traced (each on its own channel),
         // so the colour is exact every frame. A single random band with weight 3 put pure-colour noise
         // into the 1-sample reconstruction input (neon speckles on glass edges).
         guideTint=slab?slabT*(1.f/fmaxf(green.eta*green.eta,1e-6f))*through:through*(1.f-bands[1].fresnel);
-        if(slab) starts[count++]={slabOrigin,slabDir,slabT*through,slabMedia,reference?-1:1,!mirror,true,false,false};
+        if(slab) starts[count++]={slabOrigin,slabDir,slabT*through,slabMedia,reference?-1:1,(mirror?0u:START_GUIDE)|START_SKYNEE};
         else for(int k=split?0:1;k<=(split?2:1);++k) if(bands[k].fresnel<1.f)
             starts[count++]={offsetPoint(first.point,first.ng,bands[k].refracted),bands[k].refracted,
                              (split?vec(k==0?1.f:0.f,k==1?1.f:0.f,k==2?1.f:0.f):gray(1.f))*through*((1.f-bands[k].fresnel)*bands[k].eta*bands[k].eta),
-                             b.next,split?k:(reference?-1:1),!mirror && (!split || k==1),true,false,false};
+                             b.next,split?k:(reference?-1:1),(!mirror && (!split || k==1)?START_GUIDE:0u)|START_SKYNEE};
         // The in-scattering companion is smooth: real time traces it for one pixel in four (weight 4).
         if(cameraScatters && (reference || random01(seed)<.25f))
-            starts[count++]={eye,dir,gray(reference?1.f:4.f),medium,-1,false,true,true,false,false,true};
+            starts[count++]={eye,dir,gray(reference?1.f:4.f),medium,-1,START_SKYNEE|START_TRACED|START_SCATTERONLY};
     }
     // Neural radiance cache: ~1/24 of the pixels trace full training paths each frame (a different
     // subset every frame); the rest stop at their second vertex once the cache is warm.
@@ -1407,10 +1413,8 @@ extern "C" __global__ void __raygen__camera() {
         q.media[0]=s.media.current; q.media[1]=s.media.outer;
         q.hit[0]=__float_as_uint(h.t); q.hit[1]=h.primitive; q.hit[2]=h.instance; q.hit[3]=h.uv;
         q.pixel=unsigned(at);
-        const int mode=s.demod?(nrc==1?(nrcWarm?3:1):nrc):(nrc==1?1:0);
-        q.bits=unsigned(s.band+1)|((s.guide?START_GUIDE:0u)|(s.skyNee?START_SKYNEE:0u)|(s.traced?START_TRACED:0u)|
-               (s.demod?START_DEMOD:0u)|(s.noSun?START_NOSUN:0u)|(s.scatterOnly?START_SCATTERONLY:0u)|(s.light?START_LIGHT:0u)|(s.reflect?START_REFLECT:0u)|(farTier?START_FAR:0u))<<2|
-               unsigned(mode)<<12;
+        const int mode=(s.flags&START_DEMOD)?(nrc==1?(nrcWarm?3:1):nrc):(nrc==1?1:0);
+        q.bits=unsigned(s.band+1)|(s.flags|(farTier?START_FAR:0u))<<2|unsigned(mode)<<12;
         params.starts[base+j]=q;
     }
     float coverage=1.f, distance=0.f, guideClass=1.f, gloss=1.f;
@@ -1468,6 +1472,19 @@ extern "C" __global__ void __raygen__camera() {
     }
 }
 
+// Primary surface replacement: the guides describe the surface seen through the glass or
+// water, at its virtual position along the camera ray, with the interface's tint.
+SG void guideBehind(unsigned pixel,V normal,V albedo,V f0,float alpha,float travelled) {
+    const PixelInfo info=params.pixelInfo[pixel];
+    const uint3 id=make_uint3(pixel%unsigned(params.width),pixel/unsigned(params.width),0u);
+    const V eye=cameraOrigin(), view=rayDirection(params.camera,id.x+info.jx,id.y+info.jy);
+    const V n=dot3(normal,view)<0.f?normal:-normal;
+    const float distance=info.guideBase+travelled*info.virtualScale, rough=sqrtf(alpha);
+    const V tint=vec(info.tintR,info.tintG,info.tintB);
+    writeDlssGuides(id,int(pixel),info.jx,info.jy,eye+view*distance,false,albedo*tint,
+                    specularAlbedo(f0,rough,fabsf(dot3(view,n)))*tint,n,rough,distance*dot3(view,read3(params.camera+3)));
+}
+
 // Walk pass: one thread per queued start. Light-only starts (water glitter) trace their shadow ray here,
 // so the whole frame has two trace call sites per loop (walk, shadowRay) and no primary-pass state.
 template<bool GI_WALK>
@@ -1480,7 +1497,6 @@ SG void walkPass() {
     const int band=int(q.bits&3u)-1, mode=int(q.bits>>12);
     unsigned seed=hash32(index^hash32(q.pixel*0x9e3779b9u^unsigned(params.frame)*0x85ebca6bu));
     const V origin=vec(q.origin[0],q.origin[1],q.origin[2]), dir=vec(q.dir[0],q.dir[1],q.dir[2]);
-    const V weight=vec(q.weight[0],q.weight[1],q.weight[2]);
     const Media media={q.media[0],q.media[1]};
     V result;
     if(flags&START_LIGHT) {
@@ -1495,34 +1511,16 @@ SG void walkPass() {
         // Far tier: capped, except the neural cache's training paths (modes 1 / 3): their targets must keep every bounce,
         // or the cache would learn the far region too dark and pass that on to every query there.
         if(!reference && (flags&START_FAR) && mode!=1 && mode!=3) maxScatter=min(maxScatter,params.tierBounces);
-        V guideAlbedo=gray(-1.f);
-        Demod demod{gray(0.f),gray(0.f),false,false};
-        GuideSurface behind{};
         const bool guide=flags&START_GUIDE, skyNee=flags&START_SKYNEE;
         result=walk<GI_WALK>(origin,dir,h,flags&START_TRACED,media,band,seed,maxScatter,
-                    guide && params.albedo?&guideAlbedo:nullptr,skyNee,(flags&START_DEMOD)?&demod:nullptr,mode,
-                    guide && skyNee && params.dlssOn?&behind:nullptr,q.pixel,!(flags&START_NOSUN),flags&START_SCATTERONLY);
-        if(guideAlbedo.x>=0.f) { F4& a=params.albedo[q.pixel]; a.x=guideAlbedo.x; a.y=guideAlbedo.y; a.z=guideAlbedo.z; }
-        if(demod.valid && params.accumDiffuse) {
-            params.accumDiffuse[q.pixel]=four(finite3(demod.diffuse),demod.caustic?2.f:1.f);
-            params.reflectance[q.pixel]=four(demod.albedo,0.f);
-        }
-        if(behind.valid) {
-            // Primary surface replacement: the guides describe the surface seen through the glass or
-            // water, at its virtual position along the camera ray, with the interface's tint.
-            const PixelInfo info=params.pixelInfo[q.pixel];
-            const uint3 id=make_uint3(q.pixel%unsigned(params.width),q.pixel/unsigned(params.width),0u);
-            const V eye=cameraOrigin(), view=rayDirection(params.camera,id.x+info.jx,id.y+info.jy);
-            const V n=dot3(behind.normal,view)<0.f?behind.normal:-behind.normal;
-            const float distance=info.guideBase+behind.distance*info.virtualScale, rough=sqrtf(behind.alpha);
-            const V tint=vec(info.tintR,info.tintG,info.tintB);
-            writeDlssGuides(id,int(q.pixel),info.jx,info.jy,eye+view*distance,false,behind.albedo*tint,
-                            specularAlbedo(behind.f0,rough,fabsf(dot3(view,n)))*tint,n,rough,distance*dot3(view,read3(params.camera+3)));
-        }
+                    guide && params.albedo,skyNee,flags&START_DEMOD,mode,
+                    guide && skyNee && params.dlssOn,q.pixel,!(flags&START_NOSUN),flags&START_SCATTERONLY);
     }
-    const V c=finite3(weight*result);
+    // (read again: kept from before the walk, the pixel and the weight would be part of every segment's saved state)
+    const PathStart& done=params.starts[index];
+    const V c=finite3(vec(done.weight[0],done.weight[1],done.weight[2])*result);
     if(maximum(c)>0.f) {
-        F4* a=params.accum+q.pixel;
+        F4* a=params.accum+done.pixel;
         atomicAdd(&a->x,c.x); atomicAdd(&a->y,c.y); atomicAdd(&a->z,c.z);
     }
 }

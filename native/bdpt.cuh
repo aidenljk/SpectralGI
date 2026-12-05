@@ -267,7 +267,7 @@ struct Hitinfo { V p; Surface sf; Scatter sc; float dist; bool front, medium, fi
 // (SPECULAR), opaque surface or medium scattering (VERTEX), or escape.
 template<class T,class S> Event advance(const T& tracer,State& st,S& rng,Hitinfo& hi) {
     for (int films=0;;) {
-        const Hit h=tracer.closest(st.o,st.d,offlineFar(),st.look);
+        const Hit h=tracer.closest(st.o,st.d,offlineFar(),st.look,true);
         const bool hit=h.t>=0.f;
         const MediumSpec ms=mediumSpectral(st.media.current,st.w);
         const FreeFlight ff=freeFlight(ms,st.media.current,st.o,st.d,hit,h.t,st.beta,st.w,rng);

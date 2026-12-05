@@ -1,4 +1,4 @@
-"""Fetch build-only SDK headers/NVRTC, then compile the OptiX device code to PTX.
+"""Fetch build-only SDK headers/NVRTC, then compile the device code (OptiX IR for the OptiX programs, PTX for the CUDA kernels).
 
 Run: python tools/build-device.py [--sdk <cache-directory>]     (default: <deps>/sdk, see sgienv.py)
 The released mod only needs the NVIDIA display driver. No NVRTC DLL is bundled.
@@ -82,7 +82,11 @@ def prepare(sdk):
     (sdk/"ready-12.9-8.1").touch()
 
 
-def compile_ptx(sdk):
+# Jar resources. pathtrace.ptx is the output of builds before the OptiX IR: removed, or it would be packed into the jar.
+OUTPUTS={"pathtrace.cu":"pathtrace.optixir","nrc.cu":"nrc.ptx","post.cu":"post.ptx","offline.cu":"offline.ptx"}
+
+
+def compile_device(sdk,all_ptx=False):
     bin_dir=sdk/"cuda"/"bin"
     os.environ["PATH"]=str(bin_dir)+os.pathsep+os.environ.get("PATH","")
     with os.add_dll_directory(str(bin_dir)):
@@ -90,15 +94,21 @@ def compile_ptx(sdk):
         api=ctypes.CDLL(str(bin_dir/"nvrtc64_120_0.dll"))
         def checked(result):
             if result: raise RuntimeError(f"NVRTC error {result}")
-        # pathtrace.cu: OptiX programs. nrc.cu: plain CUDA kernels (neural radiance cache training).
-        # compute_75 PTX: JIT-compiled by the driver for every RTX GPU (Turing and newer).
-        for source,extra,arch in (("pathtrace.cu",["--device-as-default-execution-space"],"compute_75"),("nrc.cu",[],"compute_75"),
-                                  ("post.cu",[],"compute_75"),("offline.cu",["--device-as-default-execution-space"],"compute_75")):
+        # pathtrace.cu: the real-time OptiX programs, compiled to OptiX IR. offline.cu: the offline OptiX programs, PTX
+        # (as OptiX IR its programs need far more registers: 12x slower at the default limit, 3x at 255; devlog
+        # 2026-12-05). nrc.cu, post.cu: plain CUDA kernels. PTX is compute_75: the driver compiles it for every RTX
+        # GPU (Turing and newer). Both forms go through optixModuleCreate, which tells them apart.
+        resources=PROJECT/"src/main/resources/native/windows-x86_64"
+        resources.mkdir(parents=True,exist_ok=True)
+        (resources/"pathtrace.ptx").unlink(missing_ok=True)
+        for source,optix,ir in (("pathtrace.cu",True,not all_ptx),("nrc.cu",False,False),("post.cu",False,False),
+                                ("offline.cu",True,False)):
             p=ctypes.c_void_p()
             code=PROJECT/"native"/source
             checked(api.nvrtcCreateProgram(ctypes.byref(p),code.read_bytes(),source.encode(),0,None,None))
             try:
-                opts=["--std=c++17","--gpu-architecture="+arch,"--use_fast_math",*extra,
+                opts=["--std=c++17","--gpu-architecture=compute_75","--use_fast_math",
+                      *(["--device-as-default-execution-space"] if optix else []),*(["--optix-ir"] if ir else []),
                       "-I"+str(PROJECT/"native"),"-I"+str(sdk/"optix"/"include"),"-I"+str(sdk/"cuda"/"include")]
                 args=(ctypes.c_char_p * len(opts))(*[str.encode(s) for s in opts])
                 result=api.nvrtcCompileProgram(p,len(opts),args)
@@ -108,13 +118,20 @@ def compile_ptx(sdk):
                 checked(api.nvrtcGetProgramLog(p,log))
                 if log.value: print(log.value.decode(errors="replace"),flush=True)
                 checked(result)
-                checked(api.nvrtcGetPTXSize(p,ctypes.byref(size)))
-                ptx=ctypes.create_string_buffer(size.value)
-                checked(api.nvrtcGetPTX(p,ptx))
-                output=PROJECT/"src/main/resources/native/windows-x86_64"/source.replace(".cu",".ptx")
-                output.parent.mkdir(parents=True,exist_ok=True)
-                output.write_bytes(ptx.value)
-                print(f"Compiled {output} ({len(ptx.value):,} bytes)")
+                if ir:
+                    checked(api.nvrtcGetOptiXIRSize(p,ctypes.byref(size)))
+                    if not size.value: raise RuntimeError(f"NVRTC produced no OptiX IR for {source}")
+                    binary=ctypes.create_string_buffer(size.value)
+                    checked(api.nvrtcGetOptiXIR(p,binary))
+                    data=binary.raw
+                else:
+                    checked(api.nvrtcGetPTXSize(p,ctypes.byref(size)))
+                    text=ctypes.create_string_buffer(size.value)
+                    checked(api.nvrtcGetPTX(p,text))
+                    data=text.value
+                output=resources/OUTPUTS[source]
+                output.write_bytes(data)
+                print(f"Compiled {output} ({len(data):,} bytes{', PTX' if all_ptx and source=='pathtrace.cu' else ''})")
             finally:
                 api.nvrtcDestroyProgram(ctypes.byref(p))
 
@@ -123,7 +140,8 @@ if __name__=="__main__":
     arg=argparse.ArgumentParser()
     arg.add_argument("--sdk",type=Path,default=sgienv.deps()/"sdk")
     arg.add_argument("--prepare",action="store_true")
+    arg.add_argument("--ptx",action="store_true",help="pathtrace.cu as PTX too, under the same name (measurements)")
     args=arg.parse_args()
     cache=args.sdk.resolve()
     prepare(cache)
-    if not args.prepare: compile_ptx(cache)
+    if not args.prepare: compile_device(cache,args.ptx)

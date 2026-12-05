@@ -23,7 +23,7 @@ public final class NativeBridge {
     public static synchronized void loadOffline() {
         try {
             loadLibrary();
-            offlineSetup(resource("pathtrace.ptx"), resource("offline.ptx"));
+            offlineSetup(resource("pathtrace.optixir"), resource("offline.ptx"));
         } catch (IOException | NoSuchAlgorithmException e) {
             throw new IllegalStateException("Could not load the SpectralGI native renderer", e);
         }
@@ -34,7 +34,7 @@ public final class NativeBridge {
     public static synchronized void load() {
         try {
             loadLibrary();
-            init(resource("pathtrace.ptx"));
+            init(resource("pathtrace.optixir"));
             try {
                 nrcModule(resource("nrc.ptx"));
             } catch (RuntimeException | IOException e) {

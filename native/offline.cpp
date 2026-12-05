@@ -152,7 +152,7 @@ static void* embreeScene{};
 static thread_local float rayLimit=1e30f;
 struct EmbreeTracer {
     // look: see scene.cuh VIS_LOOK (carried to the filter in the ray's id field)
-    Hit closest(V o,V d,float tmax,bool look=false) const {
+    Hit closest(V o,V d,float tmax,bool look=false,bool /*sort: GPU only*/=false) const {
         RTCRayHit rh{};
         rayLimit=tmax;
         rh.ray.org_x=o.x; rh.ray.org_y=o.y; rh.ray.org_z=o.z; rh.ray.tnear=.00015f;

@@ -333,6 +333,7 @@ struct Params {
     float giRadius;             // spatial radius (pixels)
     int foliageOff;             // tests (SPECTRALGI_FOLIAGE=0): leaf faces all tested by light rays (scene.cuh foliageTested)
     int leafOff;                // tests (SPECTRALGI_LEAF=0): leaf texels scatter on their face plane (no leaf orientation)
+    int serOff;                 // tests (SPECTRALGI_SER=0): no shader execution reordering (scene.cuh trace)
     // Distance tiers (real time, NativeBridge.tiers): camera paths whose primary hit lies beyond tierDistance (blocks; a
     // 16-block stochastic transition) are capped at tierBounces scattering vertices (START_FAR). 0 = no tiers.
     float tierDistance;

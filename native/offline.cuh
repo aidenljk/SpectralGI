@@ -1,6 +1,6 @@
 #pragma once
 // Offline integrators shared by the GPU (OptiX raygen in pathtrace.cu) and the CPU workers (offline.cpp,
-// Embree). Tracing goes through a Tracer: `Hit closest(V o,V d,float tmax) const` (alpha cutouts already
+// Embree). Tracing goes through a Tracer: `Hit closest(V o,V d,float tmax,bool look,bool sort) const` (alpha cutouts already
 // resolved like the real-time any-hit program).
 //
 // Spectral path tracing with multiple importance sampling, unbiased with respect to the scene model when
@@ -888,6 +888,8 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
         for(int events=0;;++events) {
             // no deterministic event cap: very long chains end by compensated roulette (unbiased)
             if(events>=4096) { if(random01(seed)>=.95f) break; s.beta=s.beta*(1.f/.95f); }
+            // (not reordered: the path tracer's state across a trace is ~2 kB, and sorting it cost more than the coherence
+            // gave: 1.4-2x per sample; the bidirectional walks, bdpt.cuh advance, gain 20-25%)
             Hit h=tracer.closest(s.o,s.d,offlineFar(),s.depth==0);   // the camera chain looks (VIS_LOOK)
             const bool hit=h.t>=0.f;
             const MediumSpec ms=mediumSpectral(s.media.current,s.w);

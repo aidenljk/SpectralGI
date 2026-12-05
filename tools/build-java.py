@@ -92,7 +92,7 @@ def main():
                              os.pathsep.join(map(str, [named, *libraries])), "-d", classes, *sources], work)
         resources = ROOT/"src/main/resources"
         if not args.classes_only:
-            for filename in ("spectralgi.dll", "pathtrace.ptx"):
+            for filename in ("spectralgi.dll", "pathtrace.optixir"):
                 if not (resources/"native/windows-x86_64"/filename).is_file():
                     raise RuntimeError("Build native resource first: " + filename)
         with ZipFile(work/"dev.jar", "w", ZIP_DEFLATED) as z:

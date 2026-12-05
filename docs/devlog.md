@@ -1070,3 +1070,44 @@ JDK: `C:\Program Files\Java\jdk-25.0.5.0.3`. Scripts need `powershell -NoProfile
   the "one verdict per family" argument had a gap. (2) Canonical anchor closure (anchor = lane of the smallest
   wavelength): hero polish + 6 solves instead of 13. A/B 60 s 640x360: coast relMSE .0345 -> .0184 (85.4% reconnected),
   lake .0139 -> .0063 (6.0%). OpticsCheck PASS; ReconTest Adaptive vs PT within the PT reference's noise.
+
+### 2026-12-05 (night): OptiX IR, hit objects + shader execution reordering, live state
+- Measured on the RTX 5060 Laptop, driver 621.40, headless tests/RtTime (2560x1600 DLSS Ultra Performance, 853x533, flags
+  137), walk-pass ms from SPECTRALGI_PROFILE (minimum of the 120-frame reports of a 1200-frame run; run-to-run +-3%),
+  scenes coast-113400 / lake2 / hall-c. Before: 12.5 / 6.4 / 3.0 ms. After: 3.6 / 2.6 / 1.8 ms. Whole frame (GPU, DLSS
+  4.5 ms included): 18.4 / 14.0 / 9.5 -> 10.9 / 9.2 / 8.2 ms. Same source as PTX: 5.0 / 3.0 / 2.1; as IR with
+  SPECTRALGI_SER=0: 9.1 / 5.3 / 3.1.
+- OptiX IR (tools/build-device.py: NVRTC --optix-ir, nvrtcGetOptiXIR; pathtrace.optixir replaces pathtrace.ptx in the
+  jar, optixModuleCreate takes either). Real-time module only. offline.cu stays PTX: as IR __raygen__offline needs far
+  more registers (direct spills 19 kB at the default 128 registers, 12 kB at 255; PTX 4.8 kB / 0.4 kB): OfflineTest
+  1024 spp 0.9 s (PTX) -> 11.8 s (IR), 2.5 s (IR, SPECTRALGI_REGISTERS=255). The IR module also takes ~6 min to
+  compile on first load (PTX ~5). Register limit for the real-time module: 128 (default) is the fastest for both forms
+  (IR walk on coast: 96: 3.9, 128: 3.05, 160: 3.9, 200: 5.2, 255: 5.0 ms - measured before the Start fix below).
+- IR pitfall, found only by comparing DLSS-path images with the old jar: struct Start (camera pass) had eight bool
+  members filled by brace initialisers into a local array; compiled as IR the skyNee member arrived as false in the
+  walk pass (guide arrived). Sky light sampling at the first vertex was off (unbiased by MIS, noisier), the walk did not
+  write the surface behind water into the DLSS guides, incident-light metering then metered the sand only: exposure
+  0.39 instead of 2.33 on coast. OpticsCheck passed, reference stills matched. Start now carries the START_* word.
+  With the fix: RtDlss images (coast, lake, hall, reef; flags 137 and 911) and exposures equal the old jar's within
+  the repeat spread; RtStill flags 0 / 1 / 9 / 33 equal.
+- trace() (scene.cuh): optixTraverse, the hit read from the hit object; no closest-hit and no miss program, one payload
+  value (the ray length for the any-hit program). Alone: neutral (walk 8.6 -> 8.7 / 6.7 -> 5.8 / 2.76 -> 2.70 ms with
+  the broken Start; offline PT unchanged).
+- Shader execution reordering: optixReorder after the walk's own segment, hint = miss or 1 + kind of the material hit
+  (3 bits). The hint hardly matters (miss / hit only, or kind + first-vertex bit: the same times): the gain is from
+  regrouping live and finished paths. Rejected: reordering after shadow rays too (+8 / +3 / +16% frame time);
+  reading the hit object after the reorder instead of before (no gain). Runtime switch SPECTRALGI_SER=0
+  (Params.serOff; the branch costs ~3% of the walk pass). Offline: on in the bidirectional walks (bdpt.cuh advance;
+  Adaptive photo job 640x360, cost per bidirectional pixel .33 -> .27 ms coast, .32 -> .25 lake, light pass 7 -> 5 ms
+  coast), off in the path tracer (offlineSample: state across a trace ~2 kB; per PT sample .17 -> .25 ms coast,
+  .12 -> .16 lake, OfflineTest 0.93 -> 1.95 s).
+- Live state (SPECTRALGI_OPTIX_LOG=4 now prints "live state <program> N bytes" = the program's continuation stack;
+  PTX before: camera 576, walk 704, walkGi 736; IR: 160, 576, 608). Walk 576 -> 480, walkGi 608 -> 512: the guide
+  albedo, the demodulation record (reflectance; accumDiffuse at the end) and the surface behind glass / water
+  (guideBehind, DLSS guides) are written to their buffers where they arise instead of being carried in caller structs
+  to the end of the path; the pixel and the weight are read again after the walk. -6% / -3% / 0% walk time (measured
+  with the broken Start). Rejected: one bit-field word for the walk's 20 flags and small counters (480 bytes and the
+  times unchanged). Not done: tracing the shadow ray after the continuation is sampled (the vertex's BSDF would not be
+  live across it): the lamp-behind-a-slab connection evaluates the BSDF after the ray.
+- Checks: OpticsCheck PASS; Review3Test BDPT / VCM / MLT within 0.5% of PT; OfflineTest ratio 1.0000. Not run: the
+  in-game QA suite, any GPU without SER (RTX 20 / 30: optixReorder should be a no-op there, unmeasured).
