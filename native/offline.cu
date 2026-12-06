@@ -26,6 +26,8 @@ extern "C" __global__ void __raygen__offline() {
     if(x>=params.width || y>=params.height) return;
     const int at=y*params.width+x;
     F4 sum=off.sum[at], sq=off.sumSq[at], alb=off.albedo[at], nor=off.normal[at];
+    // (state kept across the traces costs at every segment: the motion's ray is the first sample's (sky) or the first
+    // surface's, rebuilt from its film offset after the loop; the specular sums go to their buffer per sample)
     V firstPoint=gray(0.f); bool firstValid=false; float firstDx=0.f, firstDy=0.f;
     for(int k=0;k<off.samplesPerLaunch;++k) {
         unsigned seed=hash32(unsigned(at)*0x9e3779b9u^hash32(off.seed*0x85ebca6bu+off.pass+unsigned(k)));
@@ -38,9 +40,11 @@ extern "C" __global__ void __raygen__offline() {
                 if(fx*fx+fy*fy<=off.filterRadius*off.filterRadius) break;
             }
         }
+        fx+=off.filmShift[0]; fy+=off.filmShift[1];        // (offsets from the unshifted pixel centre from here on)
         const V dir=rayDirection(params.camera,x+.5f+fx,y+.5f+fy);
+        if(k==0) { firstDx=fx; firstDy=fy; }
         const Media medium={cameraMediumOf(),0u};
-        OfflineAov aov{gray(0.f),gray(0.f),gray(0.f),false};
+        OfflineAov aov{gray(0.f),gray(0.f),gray(0.f),false,gray(0.f),1.f};
         V c=finite3(offlineSample(OptixTracer{},cameraOrigin(),dir,medium,seed,&aov));
         if(off.clampRadiance>0.f && !off.strict) {
             const float m=maximum(c);
@@ -56,15 +60,26 @@ extern "C" __global__ void __raygen__offline() {
             nor.x+=aov.normal.x; nor.y+=aov.normal.y; nor.z+=aov.normal.z;
             if(!firstValid) { firstPoint=aov.position; firstValid=true; firstDx=fx; firstDy=fy; }
         }
+        if(off.specular) {   // (sky: no surface; Ray Reconstruction's sky guides, as the real-time pass writes them: roughness 1)
+            F4& spe=off.specular[at];
+            spe.x+=aov.specular.x; spe.y+=aov.specular.y; spe.z+=aov.specular.z; spe.w+=aov.valid?aov.roughness:1.f;
+        }
         alb.w+=1.f; nor.w+=1.f;
     }
     off.sum[at]=sum; off.sumSq[at]=sq; off.albedo[at]=alb; off.normal[at]=nor;
     if(off.motion && off.pass==0) {
-        // Cinema: where the first surface of this pixel was in the previous frame (OptiX flow input).
+        // Cinema: where the first surface of this pixel was in the previous frame (OptiX flow input); a pixel that sees
+        // the sky: where its direction was (the sky moves with the camera's rotation).
         float px=0.f, py=0.f; bool ok=false;
-        if(firstValid) {
+        const V firstDir=rayDirection(params.camera,x+.5f+firstDx,y+.5f+firstDy);
+        // The surface's virtual position: on the sample's camera ray at the surface's distance (primary surface
+        // replacement, as the real-time guides): the surface itself where it is seen directly; behind water or glass the
+        // AOV surface lies off the ray (refraction), and its own reprojection put that offset into the motion (the
+        // pool's flow was off by tens of pixels and Ray Reconstruction rejected or smeared its history there).
+        if(firstValid) firstPoint=cameraOrigin()+firstDir*sqrtf(dot3(firstPoint-cameraOrigin(),firstPoint-cameraOrigin()));
+        {
             const float* c=off.prevCamera;
-            V rel=firstPoint-read3(c);
+            V rel=firstValid?firstPoint-read3(c):firstDir;
             float z=dot3(rel,read3(c+3));
             if(z>1e-4f) {
                 px=(.5f+.5f*dot3(rel,read3(c+6))/(z*c[12]*c[13]))*params.width;
@@ -340,7 +355,7 @@ struct GridMerger {
 template<class F> SG void reconFilm(float x,float y,F&& add) {
     const float R=BI.filterRadius;
     if (!(R>.5f)) {
-        const int i=int(floorf(x)), j=int(floorf(y));
+        const int i=int(floorf(x-BI.filmShift[0])), j=int(floorf(y-BI.filmShift[1]));
         if (i>=0 && j>=0 && i<params.width && j<params.height) add(i,j,1.f);
         return;
     }

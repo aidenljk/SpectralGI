@@ -7,7 +7,7 @@ import java.nio.ByteOrder;
  *  A  coloured textures + a tilted LabPBR normal map: PT vs BDPT / VCM / MLT per channel (spectral BSDF, shading normals);
  *  B  a lamp under water, its face marked with the water outside (EmitterMedia): PT vs BDPT / VCM;
  *  C  the same lamp unmarked (vanilla alpha 255, older snapshots): the native probe finds the water.
- * Run from a scratch directory: java -cp <jar> Review3Test.java ['-Dms=8000'] ['-Dcpu=true']
+ * Run from a scratch directory: java -cp <jar> Review3Test.java ['-Dms=8000'] ['-Dcpu=true'] ['-DfilmShift=.3,-.2']
  */
 public final class Review3Test {
     static final int W = 160, H = 108;
@@ -63,6 +63,13 @@ public final class Review3Test {
         boolean cpu = Boolean.getBoolean("cpu");
         NativeBridge.load();
         try {
+            // -DfilmShift=sx,sy: every technique on a film shifted by a sub-pixel jitter (Ray Reconstruction cinema frames)
+            String shift = System.getProperty("filmShift");
+            if (shift != null) {
+                String[] s = shift.split(",");
+                NativeBridge.offlineFilm(Float.parseFloat(s[0]), Float.parseFloat(s[1]), true);
+                System.out.println("film shifted by " + shift + " px (specular guides on)");
+            }
             // atlas: 4 texels: red, green, light grey, glass
             ByteBuffer atlas = buffer(16);
             atlas.putInt(0xff2020d8).putInt(0xff30c830).putInt(0xffbbbbbb).putInt(0x60ffffff).flip();

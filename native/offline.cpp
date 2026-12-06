@@ -80,7 +80,7 @@ void fitRgbTable(std::vector<float>& table) {
 // The same integrator (offline.cuh) runs on CPU threads with Embree; `params` below is the host Params the
 // shared headers read. Sums are kept per pixel and merged with the GPU accumulation by sample count, so both
 // devices contribute independent samples of the same estimator.
-#include <windows.h>
+#include "platform.h"
 #include <thread>
 #include <atomic>
 #include <mutex>
@@ -237,9 +237,9 @@ static void worker(unsigned id,unsigned threads) {
                         if (fx*fx+fy*fy<=cpuOffline.filterRadius*cpuOffline.filterRadius) break;
                     }
                 }
-                const V dir=rayDirection(params.camera,x+.5f+fx,row+.5f+fy);
+                const V dir=rayDirection(params.camera,x+.5f+cpuOffline.filmShift[0]+fx,row+.5f+cpuOffline.filmShift[1]+fy);
                 const Media medium={cameraMediumOf(),0u};
-                OfflineAov aov{gray(0.f),gray(0.f),gray(0.f),false};
+                OfflineAov aov{gray(0.f),gray(0.f),gray(0.f),false,gray(0.f),1.f};
                 V c=finite3(offlineSample(EmbreeTracer{},cameraOrigin(),dir,medium,seed,&aov));
                 if (cpuOffline.clampRadiance>0.f && !cpuOffline.strict) { const float m=maximum(c); if (m>cpuOffline.clampRadiance) c=c*(cpuOffline.clampRadiance/m); }
                 std::lock_guard<std::mutex> guard(readLock);
@@ -265,7 +265,7 @@ static void aovPass(int threads) {
         for (int y=t;y<H;y+=threads) for (int x=0;x<W;++x) {
             bidir::Rng rng{hash32(unsigned(y*W+x)*0x9e3779b9u^0xa0761d65u)};
             bidir::State st{};
-            st.o=read3(params.camera); st.d=rayDirectionSized(params.camera,x+.5f,y+.5f,W,H);
+            st.o=read3(params.camera); st.d=rayDirectionSized(params.camera,x+.5f+cpuOffline.filmShift[0],y+.5f+cpuOffline.filmShift[1],W,H);
             st.w=sampleWavelengths(.5f); st.media={cameraMediumOf(),0u};
             st.len=1; st.finite=true; st.beta=sp(1.f); st.look=true;
             bidir::Hitinfo hi;

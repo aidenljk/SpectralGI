@@ -624,9 +624,11 @@ template<class S> PixelPos pixelSample(S& rng,int x,int y) {
             if (fx*fx+fy*fy<=R*R) break;
         }
     }
-    return {x+.5f+fx,y+.5f+fy};
+    return {x+.5f+OFF.filmShift[0]+fx,y+.5f+OFF.filmShift[1]+fy};
 }
+// (film position -> the frame of unshifted pixel centres: pixel i's filter is centred at i + .5 + filmShift)
 template<class F> void filteredSplat(float x,float y,int W,int H,F&& add) {
+    x-=OFF.filmShift[0]; y-=OFF.filmShift[1];
     const float R=OFF.filterRadius;
     if (!(R>.5f)) { add(min(W-1,max(0,int(x))),min(H-1,max(0,int(y))),1.f); return; }
     const float sigma=.5f*R, inv=1.f/(2.f*sigma*sigma), Z=2.f*PI*sigma*sigma*(1.f-expf(-R*R*inv));

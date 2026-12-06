@@ -1,7 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <chrono>
 #include <random>
-#include <windows.h>
+#include "platform.h"
 #include <GL/gl.h>
 #include <cuda.h>
 #include <cudaGL.h>
@@ -22,6 +22,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <condition_variable>
+#include <thread>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -451,6 +453,18 @@ public:
     std::string adaptiveSummary() const;
     void setAdaptiveWarm(int warm) { adaptiveWarm=warm; }
     void readOffline(float* sum,float* sumSq,float* albedo,float* normal,float* motion);
+    // Ray Reconstruction post-process of cinema frames: the next prepareOffline shifts the film by (sx, sy) pixels (the
+    // frame's jitter - .5) and, with guides, sums the specular albedo + roughness AOV (read with readSpecular).
+    float filmShift[2]{}; bool rrGuides{};
+    Buffer oSpecular;
+    void setFilm(float sx,float sy,bool guides) { filmShift[0]=sx; filmShift[1]=sy; rrGuides=guides; }
+    void readSpecular(float* out);
+    // DLSS Ray Reconstruction on host frames (NGX row order: top row first): colour rgba (pre-exposed), diffuse /
+    // specular albedo rgba, normal + roughness rgba (world), linear view depth, motion (render pixels, to the previous
+    // frame) -> output rgba (pre-exposed). Input size must be the mode's optimal render size for the output size.
+    void rrDenoise(int w,int h,int outW,int outH,int quality,const float* color,const float* diffuse,const float* specular,
+                   const float* normals,const float* depth,const float* motion,float jitterX,float jitterY,const CameraBlock& camera,
+                   float frameMs,float preExposure,bool reset,float* output);
     offline::CpuScene exportCpuScene();
     // Cinema: OptiX temporal denoiser on float RGB frames (flow from the motion AOV, previous denoised frame).
     void denoiseTemporal(int w,int h,const float* color,const float* albedo,const float* normal,const float* motion,
@@ -664,6 +678,40 @@ static void logLiveState(OptixProgramGroup group, OptixPipeline pipeline, const 
         std::fprintf(stderr, "[SpectralGI] live state %-24s %5u bytes\n", name, s.cssRG);
 }
 
+// Module compile split into OptiX tasks run on all cores (a cold compile of the 16 MB offline module takes tens of
+// minutes on one slow core; the disk cache still serves warm loads instantly).
+static OptixResult createModule(OptixDeviceContext ctx, const OptixModuleCompileOptions* compiler, const OptixPipelineCompileOptions* stages,
+                                const char* ptx, size_t bytes, char* log, size_t* logSize, OptixModule* module) {
+    OptixTask first{};
+    OptixResult result = optixModuleCreateWithTasks(ctx, compiler, stages, ptx, bytes, log, logSize, module, &first);
+    if (result != OPTIX_SUCCESS) return result;
+    std::mutex lock; std::condition_variable changed;
+    std::vector<OptixTask> queue{first}; int running = 0; OptixResult failure = OPTIX_SUCCESS;
+    auto worker = [&] {
+        std::unique_lock<std::mutex> hold(lock);
+        for (;;) {
+            changed.wait(hold, [&] { return !queue.empty() || running == 0; });
+            if (queue.empty()) return;
+            OptixTask task = queue.back(); queue.pop_back(); ++running;
+            hold.unlock();
+            OptixTask more[64]; unsigned created = 0;
+            OptixResult r = optixTaskExecute(task, more, 64, &created);
+            hold.lock();
+            if (r != OPTIX_SUCCESS) failure = r;
+            queue.insert(queue.end(), more, more + created); --running;
+            changed.notify_all();
+        }
+    };
+    const unsigned threads = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> pool;
+    for (unsigned k = 0; k < threads; ++k) pool.emplace_back(worker);
+    for (auto& t : pool) t.join();
+    if (failure != OPTIX_SUCCESS) return failure;
+    OptixModuleCompileState state{};
+    result = optixModuleGetCompilationState(*module, &state);
+    if (result != OPTIX_SUCCESS) return result;
+    return state == OPTIX_MODULE_COMPILE_STATE_COMPLETED ? OPTIX_SUCCESS : OPTIX_ERROR_INTERNAL_COMPILER_ERROR;
+}
 static int registerLimit() {
     char value[16]{};
     const DWORD n = GetEnvironmentVariableA("SPECTRALGI_REGISTERS", value, sizeof(value));
@@ -690,7 +738,7 @@ void Renderer::initialize(const char* ptx, std::size_t bytes) {
     stages.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
     char log[8192]{};
     size_t logSize = sizeof(log);
-    auto result = optixModuleCreate(optix, &compiler, &stages, ptx, bytes, log, &logSize, &module);
+    auto result = createModule(optix, &compiler, &stages, ptx, bytes, log, &logSize, &module);
     log[sizeof(log)-1] = 0;
     if (options.logCallbackLevel>=4 && log[0]) std::fprintf(stderr,"[SpectralGI/OptiX module] %s\n",log);
     checkOptix(result, "optixModuleCreate", log);
@@ -1817,7 +1865,7 @@ void Renderer::initializeOffline() {
     stages.pipelineLaunchParamsVariableName="params";
     stages.usesPrimitiveTypeFlags=OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
     char log[8192]{}; size_t logSize=sizeof(log);
-    checkOptix(optixModuleCreate(optix,&compiler,&stages,offlinePtxCode.data(),offlinePtxCode.size(),log,&logSize,&offlineModule),
+    checkOptix(createModule(optix,&compiler,&stages,offlinePtxCode.data(),offlinePtxCode.size(),log,&logSize,&offlineModule),
                "optixModuleCreate (offline)",log);
     const char* names[OfflinePrograms]={"__raygen__offline","__raygen__bdpt","__raygen__accumulate","__raygen__vcmLight",
         "__raygen__vcmCamera","__raygen__sppmCamera","__raygen__sppmGrid","__raygen__sppmPhoton","__raygen__sppmUpdate",
@@ -1869,6 +1917,7 @@ void Renderer::prepareOffline(int w,int h,const OfflineParams& settings,const Ca
         }
         offlineW=w; offlineH=h;
         offline.pass=0;
+        if (rrGuides) { oSpecular.reserve(gpu,bytes); CU(cuMemsetD8Async(oSpecular.get(),0,bytes,gpu.stream)); }
         bidirIterations=0; mltReady=false; adaptive.ready=false;
         // subsampling counts describe one job (an older bidirectional job must not show up in this one's manifest)
         bOverflow.reserve(gpu,16); CU(cuMemsetD32Async(bOverflow.get(),0,4,gpu.stream));
@@ -1916,7 +1965,53 @@ void Renderer::prepareOffline(int w,int h,const OfflineParams& settings,const Ca
     offline.emitterHash=emitterCount>0?emitterHash.as<unsigned>():nullptr;
     offline.sum=oSum.as<F4>(); offline.sumSq=oSumSq.as<F4>(); offline.albedo=oAlbedo.as<F4>(); offline.normal=oNormal.as<F4>();
     offline.motion=oMotion.as<F4>();
+    offline.filmShift[0]=filmShift[0]; offline.filmShift[1]=filmShift[1];
+    if (rrGuides && oSpecular.size()<bytes) { oSpecular.reserve(gpu,bytes); CU(cuMemsetD8Async(oSpecular.get(),0,bytes,gpu.stream)); }
+    offline.specular=rrGuides?oSpecular.as<F4>():nullptr;
     CU(cuStreamSynchronize(gpu.stream));
+}
+void Renderer::readSpecular(float* out) {
+    const size_t bytes=size_t(offlineW)*offlineH*sizeof(F4);
+    if (!out) return;
+    if (!rrGuides || oSpecular.size()<bytes) { std::fill(out,out+4*size_t(offlineW)*offlineH,0.f); return; }
+    CU(cuMemcpyDtoH(out,oSpecular.get(),bytes));
+}
+void Renderer::rrDenoise(int w,int h,int outW,int outH,int quality,const float* color,const float* diffuse,const float* specular,
+                         const float* normals,const float* depth,const float* motion,float jitterX,float jitterY,
+                         const CameraBlock& camera,float frameMs,float preExposure,bool reset,float* output) {
+    int sizes[6]{};
+    if (!configureDlss(outW,outH,quality,sizes)) throw std::runtime_error("DLSS Ray Reconstruction: "+dlss.status);
+    if (dlss.renderW!=w || dlss.renderH!=h)
+        throw std::runtime_error("DLSS Ray Reconstruction renders "+std::to_string(dlss.renderW)+"x"+std::to_string(dlss.renderH)+
+                                 " for "+std::to_string(outW)+"x"+std::to_string(outH)+" in this mode, the frames are "+
+                                 std::to_string(w)+"x"+std::to_string(h));
+    const auto put=[&](const TexArray& t,const float* src) {
+        CUDA_MEMCPY2D c{};
+        c.srcMemoryType=CU_MEMORYTYPE_HOST; c.srcHost=src; c.srcPitch=size_t(w)*t.pixel;
+        c.dstMemoryType=CU_MEMORYTYPE_ARRAY; c.dstArray=t.array;
+        c.WidthInBytes=size_t(w)*t.pixel; c.Height=size_t(h);
+        CU(cuMemcpy2D(&c));
+    };
+    put(dlss.color,color); put(dlss.diffuse,diffuse); put(dlss.specular,specular);
+    put(dlss.normals,normals); put(dlss.depth,depth); put(dlss.motion,motion);
+    NgxbInputs in{};
+    in.color=dlss.color.tex; in.output=dlss.output.surf; in.depth=dlss.depth.tex; in.motion=dlss.motion.tex;
+    in.diffuseAlbedo=dlss.diffuse.tex; in.specularAlbedo=dlss.specular.tex;
+    in.normals=dlss.normals.tex; in.roughness=dlss.normals.tex;
+    in.jitterX=jitterX; in.jitterY=jitterY;
+    in.frameMs=frameMs; in.preExposure=preExposure;
+    in.reset=(reset || dlss.reset) ? 1 : 0;
+    in.renderWidth=unsigned(w); in.renderHeight=unsigned(h);
+    cameraMatrices(camera,in.worldToView,in.viewToClip);
+    CU(cuCtxSynchronize());                 // inputs complete before NGX reads them on the legacy stream
+    if (!dlss.evaluate(&in)) throw std::runtime_error(std::string("DLSS Ray Reconstruction: ")+dlss.message());
+    dlss.reset=false;
+    CU(cuCtxSynchronize());
+    CUDA_MEMCPY2D c{};
+    c.srcMemoryType=CU_MEMORYTYPE_ARRAY; c.srcArray=dlss.output.array;
+    c.dstMemoryType=CU_MEMORYTYPE_HOST; c.dstHost=output; c.dstPitch=size_t(outW)*dlss.output.pixel;
+    c.WidthInBytes=size_t(outW)*dlss.output.pixel; c.Height=size_t(outH);
+    CU(cuMemcpy2D(&c));
 }
 double Renderer::renderOffline(int samples,int tileX,int tileY,int tileW,int tileH) {
     require(offlinePipeline && offlineW>0,"offline renderer is not prepared");
@@ -3635,6 +3730,23 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineRead(JNIEnv* env,
     withOffline(env,[&](Renderer& r) {
         auto ptr=[&](jobject b) { return b ? static_cast<float*>(env->GetDirectBufferAddress(b)) : nullptr; };
         r.readOffline(ptr(sum),ptr(sumSq),ptr(albedo),ptr(normal),ptr(motion));
+    });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineFilm(JNIEnv* env,jclass,jfloat shiftX,jfloat shiftY,jboolean guides) {
+    withOffline(env,[&](Renderer& r) { r.setFilm(shiftX,shiftY,guides!=JNI_FALSE); });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineReadSpecular(JNIEnv* env,jclass,jobject out) {
+    withOffline(env,[&](Renderer& r) { r.readSpecular(out?static_cast<float*>(env->GetDirectBufferAddress(out)):nullptr); });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_rrDenoise(JNIEnv* env,jclass,jint w,jint h,jint outW,jint outH,jint quality,
+        jobject color,jobject diffuse,jobject specular,jobject normals,jobject depth,jobject motion,jfloat jitterX,jfloat jitterY,
+        jfloatArray camera,jfloat frameMs,jfloat preExposure,jboolean reset,jobject output) {
+    withOffline(env,[&](Renderer& r) {
+        auto ptr=[&](jobject b) { return b ? static_cast<float*>(env->GetDirectBufferAddress(b)) : nullptr; };
+        for (jobject b : {color,diffuse,specular,normals,depth,motion,output})
+            if (!ptr(b)) throw std::runtime_error("rrDenoise needs direct buffers for every input and the output");
+        r.rrDenoise(w,h,outW,outH,quality,ptr(color),ptr(diffuse),ptr(specular),ptr(normals),ptr(depth),ptr(motion),
+                    jitterX,jitterY,readCamera(env,camera),frameMs,preExposure,reset!=JNI_FALSE,ptr(output));
     });
 }
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_denoiseOidn(JNIEnv* env,jclass,jint w,jint h,jobject color,

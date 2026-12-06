@@ -1111,3 +1111,136 @@ JDK: `C:\Program Files\Java\jdk-25.0.5.0.3`. Scripts need `powershell -NoProfile
   live across it): the lamp-behind-a-slab connection evaluates the BSDF after the ray.
 - Checks: OpticsCheck PASS; Review3Test BDPT / VCM / MLT within 0.5% of PT; OfflineTest ratio 1.0000. Not run: the
   in-game QA suite, any GPU without SER (RTX 20 / 30: optixReorder should be a no-op there, unmeasured).
+
+### 2026-12-06: Ray Reconstruction as the denoiser of offline cinema frames (promo videos)
+Goal (maintainer): promo clips at 1440p from the offline renderer with a short, unconverged time per frame, denoised by
+the same DLSS RR feature (DLAA) as the real-time path instead of OIDN, which flattens effects.
+- Cinema `-Dspectralgi.cinemaRr=<output scale>`: one Halton (2, 3) jitter per frame (max(8, ceil(8 scale^2)) phases),
+  applied as a film shift (`OfflineParams.filmShift`, `NativeBridge.offlineFilm`) to every technique: camera rays
+  (raygen, CPU worker and aovPass), `bidir::pixelSample`, `filteredSplat`, `reconFilm`. The .aov dump appends
+  magic 0x31305252, the jitter, the camera block and the specular albedo / roughness AOV (`OfflineAov.specular`,
+  `roughness`; summed per sample into `OfflineParams.specular`); older readers (CinemaUpscale) ignore the tail.
+- `tools/promo/RrDenoise.java` (JNI `rrDenoise`: the real-time NGX feature fed from host buffers): guides as
+  `writeDlssGuides` (rows top first, world normals + roughness, linear view depth 1e4 for the sky, diffuse = albedo -
+  specular, motion = previous position - jittered sample, jitter (.5 - jx, jy - .5)), colour x exposure capped at 64,
+  frames in order. ~45 ms per 1280x720 frame. `tools/promo/render-rr.ps1`: render + RR + H.264.
+- `tests/FilmShiftCheck.java`: a 1 px shift must move PT and BDPT images by 1 px (median |diff| = the seed noise
+  floor). `Review3Test -DfilmShift=.3,-.2`: BDPT / VCM / MLT within 0.5% of PT.
+- Two input bugs found by the A/B (RR was softer and smeared on the pool):
+  1. Motion behind water / glass: the AOV surface is the one behind the interface (refracted, off the camera ray);
+     reprojecting it put the refraction offset into the motion (pool flow off by tens of pixels, max 3052 px).
+     Now the virtual position on the sample's camera ray at that surface's distance (primary surface replacement, as
+     `guideBehind`): max |motion| 9.7 px. Also corrects the flow given to CinemaUpscale's OptiX temporal denoiser.
+  2. Pixel filter: the job's Gaussian (radius 1.5, sigma .75 px) blurred each frame before RR resampled it again.
+     RR frames use the box (`-Dspectralgi.cinemaRrFilter`, default .5).
+- A/B, atrium orbit (promo1/rec-overview, video-nowd.job), 48 frames, 6 s per frame, data/promo/rr/ab:
+  temporal instability = mean |L(t) - L(t-1) warped by the motion AOV| (display 0..255, corrected motion for all):
+  RR first run .77, RR motion fixed .64, RR motion fixed + box 0.85 (sharper), OIDN 1x 2.09; OIDN on 640x360 +
+  OptiX temporal 2x 2.90 (its own, old motion). Stills: RR (motion + box) as sharp as OIDN on textures, keeps distant
+  sand texture and dispersion fringes on glass edges that OIDN smooths; OIDN keeps crisper caustic pattern on the
+  pool floor. Verdict for video: RR; for stills: OIDN (no temporal accumulation to gain from).
+- Cost: the AOV and motion state first added 64 bytes of raygen live state (2112 -> 2176) and ~15-25% to OfflineTest;
+  the motion ray is now rebuilt from the film offset after the loop and the specular sums go to their buffer per
+  sample: 2144 bytes, OfflineTest 975-1059 ms vs 933-1044 ms before (within run-to-run spread).
+- Checks: OpticsCheck PASS; FilmShiftCheck PASS; OfflineTest cpuTest 1.0005; motion / specular AOVs of a re-render
+  after the refactor equal the previous build's exactly.
+
+### 2026-12-06: Headless showcase scenes for the intro video
+- Goal: several strong scenes with camera moves for the intro video (1440p, RR / DLAA), built without the game.
+  `tools/promo/showcase/` (README there): `Scenes.java` models block maps in code (`Voxel`), `Baker.java` bakes them
+  into SceneSnapshot section quads with the vanilla block models from `client.jar`, `Track.java` writes Cinema
+  keyframe tracks, `Showcase.java build` writes one Cinema recording per shot (base.sgscene, track.txt, shot.job,
+  stills), `preview.ps1` renders stills (OIDN), `render-shot.ps1` renders a shot with `render-rr.ps1` (`-Preview`:
+  640x360, 1 s per frame, as a motion check; default 2560x1440, 8 s per frame).
+- Baker: blockstate variants (defaults for missing properties) and multipart, parent merging, element rotation with
+  rescale, block rotation and uvlock, cullface by rotated direction, vanilla's UV shrink (4 / max(atlas width, rows)),
+  water / lava (8/9 top, flow sprite on sides, faces inset .001), pane / fence / wall connections, grass / foliage /
+  water tints, material words as `Materials` (foliage bit, dye colours, emitter scale and masked bit, waterlogged
+  plants as emitters into water). Medium alphas go through `Contacts.add / mark` by reflection. Atlases (block
+  textures, generated PBR maps) are copied from a captured scene; sprite positions are found by matching the jar's
+  PNGs against the atlas (raster samples: `getRGB` brightened grey-scale PNGs; interpolated animations by nearest SSD).
+  Check: the atrium's build function baked headlessly gives 3344 of 3350 non-leaf quads identical to the game's
+  capture (the leaf difference is the old capture's missing foliage bit). Bake time 0.3-2 s, 7.3 M blocks need -Xmx12g.
+- Scenes: cathedral (stained-glass shafts in fog, rose window), lagoon (reef and island, under water and aerial),
+  harbor at night (moon, lanterns, lit village windows), ice grotto (froglights, frozen stream, lava cavern).
+- Lessons from the previews (640x360, 15 s): light that reaches the scene only through refraction stays noisy at
+  video budgets. The grotto with froglights behind clear-ice crystals and sea lanterns under its stream had noise
+  1.6-2.6 and rainbow speckle everywhere (glass / ice dispersion); emitters facing the tunnel directly, a quarter of
+  the clear ice and `dispersion=false` for that shot: 0.5-0.7. Night: exposure 14 under a low moon read as dusk;
+  6 gives a blue night with warm windows (shroomlight + lantern inside). Radial island slopes show concentric
+  terraces: noise on the radius makes irregular shore lines. Camera paths are checked against the blocks by the
+  stills (a first harbour move went through the boathouse).
+- Cathedral: the coloured confetti on walls and pews (RR could not hide it: blotches in the 1 s-per-frame preview)
+  is sun light through the stained-glass clerestory scattered in the fog (a volume caustic): fog off 0.79 -> 0.27
+  noise; MNEE off or the radiance clamp changed nothing measurable (the clamp is not applied to Adaptive's paths).
+  The clerestory lancets are now open (white shafts through the fog, clean); colour comes from the aisle lancets,
+  the rose and the apse windows, whose light lands on surfaces.
+- Bug (fixed): a cinema frame with a short time limit could end inside Adaptive's measuring iterations, which never
+  enter the image: black frames every 24th frame (the cinema decides again there) and runs of them after (the warm
+  start needs finished decisions, so the next frames started cold and measured again). 1 s per frame at 640x360:
+  45 of 193 frames black. `RenderQueue.progressiveLoop` now ends a time-limited Adaptive render only once the image
+  has iterations (`offlinePasses() > 0`, at most 10x the limit + 60 s). Re-run: 0 black frames. OpticsCheck PASS.
+  `render-rr.ps1` also had `$frames` (the frame folder) shadowing `-Frames` (PowerShell names are case-insensitive).
+- Motion preview: `render-shot.ps1 -Preview` (640x360, 1 s per frame, RR DLAA) renders an 8 s move in 3.8 min on
+  the RTX 5060 laptop GPU; RR takes 13-40 ms per frame at that size.
+- Grotto, the RR motion preview still sparkled everywhere after the first fixes. The source was the
+  transmissive blocks, by elimination on stills (640x360, 15 s, noise of t00 / t05 / t10):
+  - as built (clear-ice crystals and icicles, a water stream): .41 / .43 / .50.
+  - clear ice and water both replaced: .19 / .22 / .25.
+  - only the water replaced: .36 / .43 / .47.
+  - only the ice replaced: .44 / .44 / .51.
+  - two to three times as many single-block lights: .57 -> .41 (t00).
+  - fewer, larger light patches: worse.
+  The stream is now blue ice, the crystals blue ice and the icicles packed ice: .21 / .23 / .25.
+  A few clear blocks near the lights are enough to double the noise of the whole tunnel (light reaching the walls
+  through them is caustic).
+- Under RR the grotto still sparkled at 1 s per preview frame even with snow walls (not glossiness: the tunnel is lit
+  almost only indirectly); at 4 s per frame it is clean. 1 s at 640x360 is about the per-pixel budget of 16 s at
+  2560x1440, so the final budget per scene (`Def.frameSeconds` -> `frame-seconds.txt`, read by render-shot.ps1) is
+  16x a preview budget seen clean: harbour and lagoon aerial 16 (clean at 1 s), cathedral 32 and lagoon reef 48
+  (checked at 2 s / 3 s), grotto 64 (clean at 4 s). Six clips, 1206 frames: ~11 h.
+- Grotto camera shake (fixed): the push sampled the tunnel's centre line at `Math.round(z)` for the camera and for its
+  look-at point, so both moved in block steps: the per-frame yaw step swung between .3 and .87 degrees every ~6 frames
+  (change of the per-frame rotation up to .31 degrees = 5 px at 1440p, 60 of 241 frames above 2 px; the other five
+  tracks: below .005 degrees). The centre line is now a function of the continuous z (`DoubleUnaryOperator`): .021
+  degrees (.4 px), the camera within .17 blocks of the old path (nearest block 1.33, was 1.28), geometry unchanged
+  (sections identical). Measured on the RR preview frames (640x360, image shift of the central window between
+  consecutive frames, its change per frame): rms .47 px before, .07 px after (`grotto-push-smooth`). Evaluate paths on
+  continuous parameters; a `build` of one scene writes the sections in another order than `build all` (same content).
+
+### 2026-12-06: final showcase renders on rented GPUs (vast.ai, Linux)
+- The offline renderer builds headless on Linux: `native/platform.h` maps the Win32 subset host.cpp / offline.cpp use
+  (LoadLibrary -> dlopen with "x.dll" -> "libx.so" in the same folder, GetModuleFileName via dladdr, CreateDirectoryW,
+  _wfopen, GetEnvironmentVariableA); a stub `native/linux/GL/gl.h` (no GL interop headless); `ngxbridge.cpp` exports
+  through visibility attributes and links the Linux DLSS SDK (`libnvsdk_ngx.a`, `libnvidia-ngx-dlssd.so.*` as the
+  feature library). `NativeBridge` loads `libspectralgi.so` from `-Dspectralgi.nativeDir`. `tools/build-linux.sh`
+  builds both (18 s); the PTX / OptiX IR come from the jar. Scripts: `tools/promo/showcase/{render-shot,encode-shot,
+  render-stills}.sh` (README there).
+- First cinema frame hung for 25+ min: the cold compile of offline.ptx (now 16 MB, 20 raygens) on one core of a
+  2.4 GHz Xeon. Modules are now compiled with `optixModuleCreateWithTasks`, the tasks run on all cores
+  (`createModule` in host.cpp, also used for the main module): ~8 min there, cached afterwards.
+- DLSS RR through the NGX CUDA API works on Linux (driver 580 / 595), but crashed the JVM in `NVSDK_NGX_CUDA_Init`
+  (a standalone C++ test passed): the JVM's 1 MB thread stack. `-Xss16m` fixes it. OIDN needs `LD_LIBRARY_PATH` to
+  the native folder (its core library is not found through the RPATH).
+- Fleet: 4x RTX 4070 SUPER on three hosts (KR 1, ID 2, US 1; $0.41/h together). Budgets per frame are ~8x the laptop
+  plan (`frame-seconds.txt` x 8, reef x 10): harbour / aerial / glide 128 s, cathedral 256, reef 480, grotto 512 (split
+  over the two GPUs of one host); ~25 h per GPU. Stills 2560x1440, 900 s, OIDN.
+
+
+### 2026-12-06 (later): promo shots reworked — lagoon dropped, "sakura-stream" added
+
+- After a look at RR-denoised samples the two lagoon shots were dropped (flat daylight, no beauty). Replacement, under
+  the promo's theme "when light takes shape": `Scenes.sakura()` / shot `sakura-stream` (10 s) — a clear stream through
+  a cherry grove; the camera starts on the floor of a 5-block pool (a stone lantern and a lantern on a fallen trunk,
+  coral, seagrass), rises through the surface (the surface falls midway between two frames) and glides upstream.
+  Refraction (caustics on the sand, the surface seen from below), scattering (mist on the water, slight in-water
+  turbidity), translucent blossoms. Sun from the left at 32 degrees.
+- Found on the way: Baker tinted cherry / azalea leaves with the foliage colour (their model has tint indices but vanilla
+  registers no colour) — fixed; stills of a camera under water were rendered as if in air (the snapshot's
+  `cameraMedium` was always 0) — `Showcase.build` now sets it; under water, sun glints through the wavy surface sparkle
+  at video budgets wherever they are in view (sun ahead of the camera: the whole surface sparkled; to the side: clean);
+  mist lit from the front glared white. Preview stills were rendered on a rented host (`preview.sh`), not locally.
+- The night shots were noisy at 128 s: harbor-village is redone at 256 s (split over both Indonesia GPUs), harbor-glide
+  rendered at 256 s. Final budgets: cathedral 256, harbour 256, grotto 512, sakura 480 s per 2560x1440 frame; grotto
+  and sakura split over 3 / 4 GPUs (FIRST / frame count, raw frames rsynced to one host, `merge.sh` runs RR + encode).
+- `edit-promo.py`: five shots, title "When light takes shape" / "当光拥有了形状".

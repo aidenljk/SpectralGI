@@ -58,6 +58,14 @@ public final class NativeBridge {
     /** Extracts (content-checked) and loads the native library and its companions, once per process. */
     private static void loadLibrary() throws IOException, NoSuchAlgorithmException {
         if (libraryLoaded) return;
+        // Linux (headless offline rendering on rented GPUs): libspectralgi.so and its companions (libngxbridge.so,
+        // the DLSS feature library) from a folder; the device code (PTX) still comes from the jar.
+        String nativeDir = System.getProperty("spectralgi.nativeDir");
+        if (nativeDir != null && !nativeDir.isEmpty()) {
+            System.load(Path.of(nativeDir, "libspectralgi.so").toAbsolutePath().toString());
+            libraryLoaded = true;
+            return;
+        }
         byte[] library = resource("spectralgi.dll");
         byte[] digest = MessageDigest.getInstance("SHA-256").digest(library);
         Path cache = Path.of(".spectralgi", "native", HexFormat.of().formatHex(digest)).toAbsolutePath();
@@ -206,6 +214,18 @@ public final class NativeBridge {
     /** Iterations run so far (bidirectional / Adaptive; the seed and radius index of the next one). */
     public static native int offlineIteration();
     public static native void offlineRead(ByteBuffer sum, ByteBuffer sumSq, ByteBuffer albedo, ByteBuffer normal, ByteBuffer motion);
+    /** Ray Reconstruction post-process of cinema frames: from the next offlineBegin on, every pixel's filter centre moves by
+     *  (shiftX, shiftY) pixels (the frame's jitter - .5) and, with guides, the specular albedo + roughness AOV is summed. */
+    public static native void offlineFilm(float shiftX, float shiftY, boolean guides);
+    /** The specular AOV sums (r, g, b specular albedo, roughness per pixel; counts as the albedo's w); zeros without guides. */
+    public static native void offlineReadSpecular(ByteBuffer out);
+    /** DLSS Ray Reconstruction on host frames (row 0 = top): colour rgba (pre-exposed), diffuse and specular albedo rgba,
+     *  normal (world) + roughness rgba, linear view depth (1 float), motion to the previous frame (2 floats, render
+     *  pixels) -> output rgba (outW x outH, pre-exposed). Input size: the optimal render size of the mode (see dlss). */
+    public static native void rrDenoise(int width, int height, int outWidth, int outHeight, int quality, ByteBuffer color,
+                                        ByteBuffer diffuse, ByteBuffer specular, ByteBuffer normals, ByteBuffer depth,
+                                        ByteBuffer motion, float jitterX, float jitterY, float[] camera, float frameMs,
+                                        float preExposure, boolean reset, ByteBuffer output);
     public static native void offlineClose();
     /** CPU workers (Embree) running the same offline integrator on the prepared scene; read adds their sums. */
     public static native void offlineCpuStart(int threads);

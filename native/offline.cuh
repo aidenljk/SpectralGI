@@ -310,7 +310,9 @@ SG int pickEmitter(int cell,unsigned& seed) {
     return min(params.emitterCount-1,upperBound(OFF.emitterCdf,params.emitterCount,random01(seed)));
 }
 
-struct OfflineAov { V albedo, normal, position; bool valid; };
+// first surface behind the camera's specular chain: albedo = diffuse + specular albedo (OIDN / OptiX guides), the
+// specular part and roughness separately for Ray Reconstruction
+struct OfflineAov { V albedo, normal, position; bool valid; V specular; float roughness; };
 // Water plane that manifold sampling solves on for one vertex (deterministic in the vertex, see mneePlane), and the
 // disc of surface points it accepts roots in: the support of mneeSun(). A BSDF path is owned by it exactly when it
 // leaves the water through this plane inside this disc.
@@ -1085,7 +1087,9 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                 vertex.medium=false; vertex.wo=-s.d; vertex.bsdf=makeBsdf(sf,vertex.wo); vertex.cell=guideFind(p);
                 if(aov && (s.flags&PATH_SPECULAR) && !aov->valid) {
                     const Bsdf& m=vertex.bsdf;
-                    aov->albedo=m.diffuse+specularAlbedo(m.f0,sqrtf(m.alpha),fabsf(dot3(m.ns,vertex.wo)));
+                    const float rough=sqrtf(m.alpha);
+                    aov->specular=specularAlbedo(m.f0,rough,fabsf(dot3(m.ns,vertex.wo)));
+                    aov->albedo=m.diffuse+aov->specular; aov->roughness=rough;
                     aov->normal=m.ns; aov->position=sf.point; aov->valid=true;
                 }
                 if(vertex.bsdf.alpha>.0025f) s.flags&=~PATH_SPECULAR;

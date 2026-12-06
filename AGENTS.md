@@ -13,6 +13,9 @@ README and papers are in English.
   `src/main/resources/native/` is build output (OptiX IR, PTX, DLLs) and ignored by git.
 - `tools/`: `build.py` (everything), the per-step build scripts, `OpticsCheck.java` (GPU regression suite),
   `instance/` (development instance and launcher), `qa/` (scripted in-game shots), `promo/`, `bench/`.
+  `promo/showcase/`: promo scenes modelled in code and baked headlessly from vanilla block models (no game),
+  with camera tracks and render scripts (see its README; `*.sh` render on rented Linux GPUs, built by
+  `tools/build-linux.sh`).
 - `tests/`: headless Java test programs, `native/probe.cpp` (CPU build of the device code), `shaderpacks/` (test packs).
 - `local.properties` (not in git, see `local.properties.example`): `deps`, `instance`, `qaGame`, `data`, `jdk`, `gxx`.
   Python tools read it through `tools/sgienv.py`, PowerShell tools through `tools/Env.ps1`.
@@ -73,6 +76,11 @@ are jar resources, so rebuild the jar after the device code before running Java 
   used by Adaptive.
 - Exposure adaptation, DLSS history and the neural cache make consecutive real-time captures differ: compare
   repeated captures of one setting before reading a difference between settings.
+- Offline film shift (`OfflineParams.filmShift`, set by `NativeBridge.offlineFilm`): cinema frames for the Ray
+  Reconstruction post-process (`-Dspectralgi.cinemaRr`, `tools/promo/RrDenoise.java`) move every pixel's filter centre
+  by the frame's jitter. Any code that maps between film positions and pixels (camera rays, splats, reconnection) must
+  go through `bidir::pixelSample` / `filteredSplat` / `reconFilm` or apply the shift itself; check with
+  `Review3Test -DfilmShift=.3,-.2`.
 
 ## Repository
 - `main` is pushed to `github.com/aidenljk/SpectralGI` (SHA-256 object format). The papers and their benchmark code

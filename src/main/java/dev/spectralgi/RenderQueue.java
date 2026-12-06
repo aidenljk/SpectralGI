@@ -431,7 +431,11 @@ public final class RenderQueue {
             job.samples = pass;
             double seconds = (System.nanoTime() - start) * 1e-9;
             boolean done = s.samples > 0 && pass >= s.samples;
-            if (s.timeLimit > 0 && seconds >= s.timeLimit) done = true;
+            // a time limit stops only once the image has samples: Adaptive's measuring iterations (20 at a cold start or
+            // a cinema frame that decides again) never enter the image, and a short cinema frame (1 s per frame previews)
+            // used to end inside them as a black frame (also the next frames: the warm start needs finished decisions)
+            if (s.timeLimit > 0 && seconds >= s.timeLimit && (!(gpu && s.adaptive) || NativeBridge.offlinePasses() > 0
+                    || seconds >= 10 * s.timeLimit + 60)) done = true;
             job.seconds = seconds;
             // Error estimates (and the error threshold): GPU and CPU accumulations together (CPU integrators keep
             // their own sums), every 2 s (also the live preview); the threshold counts from 16 passes on.

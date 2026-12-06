@@ -5,6 +5,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include "nvsdk_ngx_helpers_dlssd_cuda.h"
+#ifndef _WIN32
+#define __declspec(x) __attribute__((visibility("default")))      // Linux build (rented GPUs): plain exports
+#endif
 
 namespace {
 NVSDK_NGX_Parameter* params = nullptr;

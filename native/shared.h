@@ -220,6 +220,11 @@ struct OfflineParams {
     int ptSample;                   // the sample index this __raygen__tilePT launch takes (its tiles have k > ptSample)
     const unsigned char* tileRecon; // per tile: 1 = its path-traced pixels run the reconnection (null: every one does)
     unsigned int* reconTileCount;   // per tile: reconnected samples while the host decides tileRecon (else null)
+    // Ray Reconstruction post-process of a cinema render (Cinema, -Dspectralgi.cinemaRr): every pixel's filter centre moves
+    // to x + .5 + filmShift (the frame's jitter - .5) for every technique (camera rays, splats, reconnection), and the
+    // first-surface AOV also sums the specular albedo (rgb) and roughness (w) per sample (null: not collected).
+    float filmShift[2];
+    F4* specular;
     float prevCamera[CAMERA_FLOATS];
     float probe[3];                 // mediumAt query point (__raygen__mediumAt)
     unsigned int* probeResult;

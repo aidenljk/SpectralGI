@@ -224,19 +224,72 @@ final class Cinema {
     /** Raw frame data for a post-process denoiser (-Dspectralgi.cinemaAov=true): little-endian int w, h, float exposure,
      *  then beauty (3wh), albedo (3wh), camera-space normal (3wh), motion (4wh) floats in the renderer row order (bottom row first). */
     static void writeAov(Path file, int w, int h, RenderQueue.Accumulation acc, float[] viewNormal, float exposure) throws IOException {
+        writeAov(file, w, h, acc, viewNormal, exposure, null, null, null);
+    }
+    /** With Ray Reconstruction data (-Dspectralgi.cinemaRr) the dump continues after the motion plane (readers of the
+     *  plain layout stop before it): int RR_MAGIC, float jitter x, y (the frame's sub-pixel sample position, 0..1), the
+     *  camera block (CAMERA_FLOATS), then specular albedo (rgb) + roughness per pixel (4wh), the first surface's means. */
+    static void writeAov(Path file, int w, int h, RenderQueue.Accumulation acc, float[] viewNormal, float exposure,
+                         float[] jitter, float[] camera, float[] specRough) throws IOException {
         int n = w * h;
-        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(12 + 4 * 13 * n).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+        boolean rr = jitter != null && camera != null && specRough != null;
+        java.nio.ByteBuffer b = java.nio.ByteBuffer.allocate(12 + 4 * 13 * n + (rr ? 12 + 4 * CAMERA_FLOATS + 16 * n : 0))
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN);
         b.putInt(w).putInt(h).putFloat(exposure);
         for (float[] plane : new float[][]{acc.beauty(), acc.albedo(), viewNormal}) for (int i = 0; i < 3 * n; ++i) b.putFloat(plane[i]);
         float[] m = acc.motion();
         for (int i = 0; i < 4 * n; ++i) b.putFloat(m != null && i < m.length ? m[i] : 0f);
+        if (rr) {
+            b.putInt(RR_MAGIC).putFloat(jitter[0]).putFloat(jitter[1]);
+            for (int i = 0; i < CAMERA_FLOATS; ++i) b.putFloat(i < camera.length ? camera[i] : 0f);
+            for (int i = 0; i < 4 * n; ++i) b.putFloat(specRough[i]);
+        }
         Files.write(file, b.array());
     }
+    static final int RR_MAGIC = 0x31305252;          // "RR01"
+    static final int CAMERA_FLOATS = 32;
 
     static final boolean RESUME = Boolean.getBoolean("spectralgi.cinemaResume");
+    /** -Dspectralgi.cinemaRr=<output scale> (1 = DLAA, 1.5 = Quality, 2 = Performance ...): frames for the Ray Reconstruction
+     *  post-process (tools/promo/RrDenoise.java): each frame is rendered with one sub-pixel jitter of the Halton (2, 3)
+     *  sequence NVIDIA recommends (8 x scale^2 phases), and its .aov dump (with -Dspectralgi.cinemaAov=true) carries the
+     *  jitter, the camera and the specular albedo / roughness guides. 0 (default): off. */
+    static final float RR_SCALE = Float.parseFloat(System.getProperty("spectralgi.cinemaRr", "0"));
+    /** -Dspectralgi.cinemaRrFilter=<radius>: pixel filter of Ray Reconstruction frames. Default .5, the box: RR wants each
+     *  pixel to be the image at its jittered position (the real-time pass gives it point samples) and resamples the
+     *  history itself; the job's Gaussian (radius 1.5, sigma .75 px) blurred every frame before RR blurred it again. */
+    static final float RR_FILTER = Float.parseFloat(System.getProperty("spectralgi.cinemaRrFilter", ".5"));
+
+    static float halton(int i, int base) {
+        float f = 1, r = 0;
+        for (; i > 0; i /= base) { f /= base; r += f * (i % base); }
+        return r;
+    }
+
+    /** Means of the specular AOV (r, g, b, roughness per pixel) of the frame just rendered (GPU sums / sample counts). */
+    private static float[] specularMeans(int w, int h) {
+        int n = w * h;
+        java.nio.ByteBuffer spec = java.nio.ByteBuffer.allocateDirect(16 * n).order(java.nio.ByteOrder.nativeOrder());
+        java.nio.ByteBuffer alb = java.nio.ByteBuffer.allocateDirect(16 * n).order(java.nio.ByteOrder.nativeOrder());
+        NativeBridge.offlineReadSpecular(spec);
+        NativeBridge.offlineRead(null, null, alb, null, null);
+        java.nio.FloatBuffer s = spec.asFloatBuffer(), a = alb.asFloatBuffer();
+        float[] out = new float[4 * n];
+        for (int i = 0; i < n; ++i) {
+            float count = a.get(4 * i + 3);
+            if (count > 0) for (int c = 0; c < 4; ++c) out[4 * i + c] = s.get(4 * i + c) / count;
+            else out[4 * i + 3] = 1f;
+        }
+        return out;
+    }
 
     // ---- offline rendering of a recording (queue worker thread)
     static void render(RenderQueue.Job job, BooleanSupplier stop) throws IOException {
+        try { renderFrames(job, stop); }
+        finally { if (RR_SCALE > 0) NativeBridge.offlineFilm(0f, 0f, false); }   // also after a failure: photos stay unshifted
+    }
+
+    private static void renderFrames(RenderQueue.Job job, BooleanSupplier stop) throws IOException {
         Path dir = job.scene;                          // a recording directory
         SceneSnapshot base = SceneSnapshot.load(dir.resolve("base.sgscene"));
         List<Frame> frames = readFrames(dir);
@@ -244,6 +297,7 @@ final class Cinema {
         List<TimedPatch> textures = readTextures(dir);          // entity textures that appeared while recording
         int texturesApplied = 0;
         OfflineSettings s = job.settings.copy();            // what this run uses, whatever an open editor does
+        if (RR_SCALE > 0) s.filterRadius = RR_FILTER;
         int w = s.width > 0 ? s.width : base.width, h = s.height > 0 ? s.height : base.height;
         base.upload();
         // a track of one key is a fixed camera over the whole recording (its time alone cut the clip to one frame)
@@ -304,6 +358,12 @@ final class Cinema {
             }
             // Adaptive across frames: guides and tile decisions carry over; every 24th frame decides again (keeping guides)
             NativeBridge.offlineWarmAdaptive(!s.adaptive || rendered++ == 0 ? 0 : f % 24 == 0 ? 2 : 1);
+            float[] jitter = null;
+            if (RR_SCALE > 0) {
+                int phases = Math.max(8, (int)Math.ceil(8 * RR_SCALE * RR_SCALE));
+                jitter = new float[]{halton(f % phases + 1, 2), halton(f % phases + 1, 3)};
+            }
+            NativeBridge.offlineFilm(jitter != null ? jitter[0] - .5f : 0f, jitter != null ? jitter[1] - .5f : 0f, jitter != null);
             NativeBridge.offlineBegin(w, h, s.toNative(medium), camera, prev, true);
             RenderQueue.Accumulation acc = RenderQueue.progressive(job, w, h, s);
             last = acc;
@@ -311,7 +371,8 @@ final class Cinema {
             ExrWriter.write(out.resolve(name + ".exr"), w, h, acc.beauty());
             float[] viewNormal = NativeDenoise.cameraSpace(acc.normal(), camera);
             if (Boolean.getBoolean("spectralgi.cinemaAov")) writeAov(out.resolve(name + ".aov"), w, h, acc, viewNormal,
-                    cameraFrame != null ? cameraFrame.exposure() : base.exposure);
+                    cameraFrame != null ? cameraFrame.exposure() : base.exposure,
+                    jitter, jitter != null ? camera : null, jitter != null ? specularMeans(w, h) : null);
             float[] shown = acc.beauty();
             if (s.denoiser == OfflineSettings.Denoiser.OPTIX_TEMPORAL) {
                 shown = NativeDenoise.temporal(w, h, acc.beauty(), acc.albedo(), viewNormal, acc.motion(), previousDenoised, f == 0);
