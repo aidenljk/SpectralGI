@@ -4,6 +4,7 @@
   "version": "0.1.0",
   "name": "Spectral GI",
   "description": "OptiX path tracing of Minecraft terrain, glass and fluids.",
+  "icon": "assets/spectralgi/icon.png",
   "environment": "client",
   "mixins": ["spectralgi.mixins.json"],
   "depends": { "fabricloader": ">=0.16.0", "minecraft": "1.21.1", "java": ">=21" }
