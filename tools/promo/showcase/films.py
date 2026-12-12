@@ -1,12 +1,14 @@
-"""After dusk (32 s) and How light travels (44 s). Picture and music share a 24 fps clock."""
+"""After dusk (32 s), How light travels (44 s) and the v0.2 launch cut (84 s), at 24 fps."""
 import argparse
 import shutil
 import subprocess
+from itertools import chain
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
+from launch import bridge, forest, matched_burst
 from plates import DARK, end_card, opening, smooth, walkthrough
 from score import score
 
@@ -59,7 +61,7 @@ def waterline(size, t):
     return Image.fromarray((255*m*m*(3-2*m)).astype('uint8')).resize(size, Image.Resampling.BILINEAR)
 
 
-def showcase(args):
+def showcase(args, edition=None):
     night = Image.new('RGB', args.size, DARK)
     at = 0
     for shot, first, length, crop in CUTS:
@@ -79,7 +81,7 @@ def showcase(args):
                     mask = waterline(im.size, t)
                 im = Image.composite(im, next(outgoing), mask)
             if n < 156:
-                opening(im, n)
+                opening(im, n, edition)
             if 495 < n < 512:
                 im = Image.blend(night, im, .19+.81*smooth(abs(n-503.5)/8))
             if n >= 671:
@@ -126,45 +128,62 @@ def main():
     ap.add_argument('--reef', type=Path, help='ReefBench parent with control and beam folders')
     ap.add_argument('--noon', type=Path, help='Stairwell parent with legacy-beam, beam and three PT references')
     ap.add_argument('--flight', type=Path, help='Adaptive benchmark directory with frames.csv and minecraft.png')
+    ap.add_argument('--launch', type=Path, nargs=4, metavar=('LEAVES_OLD', 'LEAVES_NEW', 'PAN_OLD', 'PAN_NEW'),
+                    help='Make the bilingual launch cut using two pairs of in-game QA result directories')
     args = ap.parse_args()
     tech = args.edition != 'film'
+    if args.launch and (not tech or args.web):
+        ap.error('--launch requires zh or en and is separate from the two --web films')
     if tech and not all((args.reef, args.noon, args.flight)):
         ap.error('the measured cut needs --reef, --noon and --flight')
     if args.width < 640 or args.width % 32:
         ap.error('width must be a multiple of 32, at least 640')
     args.size = args.width, args.width*9//16
     args.out.mkdir(exist_ok=True, parents=True)
-    name = 'SpectralGI-' + ('Explained-'+args.edition if tech else 'After-Dusk')
-    base = args.out / name
-    duration = 44 if tech else 32
-    score(base.with_suffix('.wav'), duration, tech)
-    frames = walkthrough(args, decode) if tech else showcase(args)
+    if args.launch:
+        leaves = matched_burst(*args.launch[:2], pan=1)
+        pines = matched_burst(*args.launch[2:], pan=4)
+        name, duration = 'SpectralGI-v0.2-' + args.edition, 84
+        title = 'SpectralGI v0.2 / ' + ('暮色之后' if args.edition == 'zh' else 'After dusk')
+        frames = chain(showcase(args, args.edition), bridge(args), walkthrough(args, decode),
+                       forest(args, leaves, pines))
+    else:
+        name = 'SpectralGI-' + ('Explained-'+args.edition if tech else 'After-Dusk')
+        duration = 44 if tech else 32
+        title = 'SpectralGI / ' + ('How light travels' if tech else 'After dusk')
+        frames = walkthrough(args, decode) if tech else showcase(args)
+    base = args.out / (name + '.mp4')
+    score(base.with_suffix('.wav'), duration, tech, launch=bool(args.launch))
     partial = base.with_suffix('.part.mp4')
     cmd = [args.ffmpeg, '-nostdin', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24',
            '-s', '%dx%d' % args.size, '-r', '24', '-i', '-', '-i', str(base.with_suffix('.wav')),
            '-vf', 'scale=in_range=pc:out_range=tv:out_color_matrix=bt709,format=yuv420p,'
                   'setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709',
            '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709',
-           '-c:v', 'libx264', '-threads', '8', '-preset', 'fast', '-crf', str(args.crf), '-movflags', '+faststart',
-           '-c:a', 'aac', '-b:a', '256k', '-af', 'loudnorm=I=-16:TP=-2:LRA=10,aresample=48000',
-           '-metadata', 'title=SpectralGI / '+('How light travels' if tech else 'After dusk'), str(partial)]
+           '-c:v', 'libx264', '-threads', '8', '-preset', 'medium' if args.launch else 'fast',
+           '-crf', str(args.crf), '-movflags', '+faststart',
+           '-c:a', 'aac', '-b:a', '320k' if args.launch else '256k',
+           '-af', 'loudnorm=I=-16:TP=-2:LRA=10,aresample=48000', '-metadata', 'title='+title]
+    if args.launch:
+        cmd += ['-g', '48', '-force_key_frames', '0,2,6.5,10,15,21,25,29,32,38,44,50,55,62,67,73,77,81']
+    cmd.append(str(partial))
     with subprocess.Popen(cmd, stdin=subprocess.PIPE) as writer:
         for n, frame in enumerate(frames, 1):
-            if n == (96 if tech else 111):
+            if not args.launch and n == (96 if tech else 111):
                 frame.resize((1600, 900), Image.Resampling.LANCZOS).save(base.with_suffix('.webp'), quality=92)
             if n % 120 == 0:
                 print(f'{name}: {n}/{duration*24}', flush=True)
             writer.stdin.write(frame.tobytes())
         if n != duration*24 - 72:
             raise ValueError(f'Unexpected cut length: {n}')
-        for frame in end_card(args.size, args.edition):
+        for frame in end_card(args.size, args.edition, launch=bool(args.launch)):
             writer.stdin.write(frame.tobytes())
         writer.stdin.close()
         if writer.wait():
             raise RuntimeError('FFmpeg encode failed')
-    partial.replace(base.with_suffix('.mp4'))
+    partial.replace(base)
     if args.web:
-        web_copy(base.with_suffix('.mp4'), args.web, args.ffmpeg)
+        web_copy(base, args.web, args.ffmpeg)
 
 
 if __name__ == '__main__':

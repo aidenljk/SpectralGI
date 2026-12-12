@@ -4,13 +4,15 @@
 set -u
 shot=$1; out=$2; w=${3:-2560}; h=${4:-1440}; fps=24
 SGI=${SGI:-/opt/sgi}
+jar=${SGI_JAR:-$SGI/src/spectralgi-0.2.0.jar}
+[ -f "$jar" ] || { echo "Missing SpectralGI jar: $jar" >&2; exit 1; }
 export LD_LIBRARY_PATH=$SGI/native${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}     # OIDN core / device libraries
 java="$SGI/jdk/bin/java -Xss16m --enable-native-access=ALL-UNNAMED -Dspectralgi.nativeDir=$SGI/native"
 cd "$out"
 log=$out/render.log
 dir=spectralgi/renders/$shot
 frames=$(ls "$dir"/frame-*.aov 2>/dev/null | wc -l)
-$java -Dquality=5 -Dfps=$fps -cp "$SGI/src/spectralgi-0.1.0.jar" "$SGI/src/tools/promo/RrDenoise.java" "$dir" rr 1.0 2>&1 |
+$java -Dquality=5 -Dfps=$fps -cp "$jar" "$SGI/src/tools/promo/RrDenoise.java" "$dir" rr 1.0 2>&1 |
     grep -E 'RrDenoise|Exception|Error' >> "$log"
 n=$(ls rr/frame-*.png 2>/dev/null | wc -l)
 if [ "$n" -ge "$frames" ] && [ "$n" -gt 0 ]; then

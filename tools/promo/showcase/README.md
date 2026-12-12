@@ -81,6 +81,8 @@ The offline renderer also builds headless on Linux (`tools/build-linux.sh <out> 
 `libspectralgi.so` from host.cpp + offline.cpp through `native/platform.h`, `libngxbridge.so` with the Linux DLSS SDK;
 the device code is the jar's). Layout on a host (`SGI`, default `/opt/sgi`): `jdk/`, `ffmpeg`, `native/` (the two
 libraries, `libnvidia-ngx-dlssd.so.*`, the OIDN and TBB libraries), `src/` (jar, `tools/promo`), `scenes/showcase/<shot>/`.
+The shot, still and encoding scripts expect `src/spectralgi-0.2.0.jar`. Set `SGI_JAR` to an absolute path
+to render with a different build.
 
 - `render-shot.sh <shot> <seconds per frame> [frames] [w] [h]`: raw frames (resumable) -> `encode-shot.sh`
   (RR DLAA -> crf 12 and crf 4 4:4:4 videos, then the AOV dumps are deleted). `FIRST=n` renders frames n.. only

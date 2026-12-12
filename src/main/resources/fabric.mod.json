@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "spectralgi",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "name": "Spectral GI",
   "description": "OptiX path tracing of Minecraft terrain, glass and fluids.",
   "icon": "assets/spectralgi/icon.png",

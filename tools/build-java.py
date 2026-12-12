@@ -14,6 +14,7 @@ from urllib.request import urlopen
 from zipfile import ZipFile, ZIP_DEFLATED
 
 import sgienv
+from instance.install_jar import install
 
 ROOT = Path(__file__).resolve().parents[1]
 FABRIC = "https://maven.fabricmc.net/net/fabricmc/"
@@ -104,12 +105,7 @@ def main():
         output.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(work/"prod.jar", output)
         if args.deploy:
-            mods = instance/".minecraft/mods"
-            mods.mkdir(parents=True, exist_ok=True)
-            for old in mods.glob("spectralgi-*.jar"):      # another version of the same mod id would stop the game
-                if old.name != output.name:
-                    old.unlink()
-            shutil.copy2(output, mods/output.name)
+            install(output, instance/".minecraft")
     print(output)
 
 if __name__ == "__main__":

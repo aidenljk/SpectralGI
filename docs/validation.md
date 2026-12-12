@@ -1,9 +1,11 @@
 # Forests, Adaptive rendering and underwater validation
 
-12 December 2026, Windows, RTX 5060 Laptop GPU. The v0.1.0 download predates these changes. Final test
-jar SHA-256: `f0fb975b43ce5a40196362fa011df442e923c9a2e6cd483ce1723286137c4f7e`. This identifies one
-build, not a reproducible archive hash. The water tables are separate timed runs with the corrected
-surface kernel, not a benchmark of the public binary.
+12 December 2026, Windows, RTX 5060 Laptop GPU. The baseline is v0.1.0. The final v0.2 test build
+(`f0fb975b43ce5a40196362fa011df442e923c9a2e6cd483ce1723286137c4f7e`) predates the version bump.
+Comparing uncompressed jar entries with `spectralgi-0.2.0.jar`
+(`e083d66d3f5866d377e0a50422970944ea635298b090d5cd9a38c21ddf420c94`) found one change:
+the version in `fabric.mod.json`. All 97 classes and 13 native binaries match. Both hashes are SHA-256
+identifiers for specific builds. The water tables are separate timed runs with the corrected surface kernel.
 
 ## Real-time forests
 
@@ -25,7 +27,7 @@ Custom, 7 chunks, 12 bounces, cache on, flags 1, 2560 x 1600 output, 853 x 533 i
 noted. World time 3400, animation time 12, 260 measured frames per view. Each row compares the last N
 consecutive screenshots. The tests reject frame gaps, unexpected camera movement and resolution changes.
 
-| View / crop (left, top, right, bottom) | N | Release edge MAD | Development edge MAD |
+| View / crop (left, top, right, bottom) | N | v0.1.0 edge MAD | v0.2 edge MAD |
 | --- | ---: | ---: | ---: |
 | Still, distant pines (1730,630,2140,960) | 32 | 10.43 | 0.46 |
 | Pan 4 degrees/s, pines (1400,630,1750,920) | 32 | 14.96 | 1.65 |
@@ -170,14 +172,14 @@ distance as the forest captures, CUDA/GL. Widths are measured inside the segment
 
 | Run | Width | Frames | Missed ticks | FPS | Wall P50 / P95 | GPU P50 / P95 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Release Custom | 853 | 770 | 0 | 76.91 | 11.28 / 28.74 | 11.81 / 13.03 |
-| Development Custom | 853 | 683 | 0 | 68.43 | 14.01 / 20.20 | 11.60 / 14.07 |
-| Release Adaptive | 1280 then 853 | 549 | 1 | 54.89 | 16.85 / 40.90 | 16.78 / 19.13 |
-| Development Adaptive | 853 | 673 | 0 | 67.31 | 14.31 / 20.53 | 11.74 / 14.46 |
-| Development Custom, DLSS Auto | 853 | 684 | 0 | 68.52 | 14.07 / 20.17 | 11.58 / 14.19 |
+| v0.1.0 Custom | 853 | 770 | 0 | 76.91 | 11.28 / 28.74 | 11.81 / 13.03 |
+| v0.2 Custom | 853 | 683 | 0 | 68.43 | 14.01 / 20.20 | 11.60 / 14.07 |
+| v0.1.0 Adaptive | 1280 then 853 | 549 | 1 | 54.89 | 16.85 / 40.90 | 16.78 / 19.13 |
+| v0.2 Adaptive | 853 | 673 | 0 | 67.31 | 14.31 / 20.53 | 11.74 / 14.46 |
+| v0.2 Custom, DLSS Auto | 853 | 684 | 0 | 68.52 | 14.07 / 20.17 | 11.58 / 14.19 |
 
 The new default limits queued tracing to one frame. Custom traded average throughput for shorter long
-frames. The release preset stayed at 1280 for 360 measured frames; the new preset had already stepped down
+frames. The v0.1.0 preset stayed at 1280 for 360 measured frames; the v0.2 preset had already stepped down
 in warm-up. This is **not** a same-quality speedup. The GPU budget is not a wall-time guarantee. The film's
 chart uses the full 900-frame Adaptive run, including the parts outside the matched segment.
 
@@ -204,3 +206,22 @@ The walkthrough distinguishes ray diagrams, seed-difference heatmaps (not estima
 linear EXR measurements and a GPU-time trace over the final still. Reproducing the exact film requires
 these private inputs. The script synthesizes the stereo score, titles and posters. The showcase runs
 32 s, each walkthrough 44 s. Omit `--web` for masters only; the site copies are 1080p with chapter keyframes.
+
+### v0.2 launch film
+
+The 84 s cut opens with the graded offline film, crosses into the walkthrough at 0:29 and shows an in-game
+comparison at 1:13. `$leavesOld`, `$leavesNew`, `$panOld` and `$panNew` are the capture result directories
+for the matched 1 and 4 degree/s pans above, in v0.1.0 / v0.2 order. Each needs `frames.csv` and 32
+consecutive `burst-NNN.png` files. The canopy wipe uses the last frame. Each pine crop is enlarged 3x
+by nearest neighbour at 1440p, holding each frame for three film frames without optical flow.
+
+```powershell
+foreach ($cut in 'zh','en') {
+    python $edit $clips $out $cut --crf 14 --reef $reef --noon $noon --flight $adaptive `
+        --launch $leavesOld $leavesNew $panOld $panNew
+}
+python "$repo/tools/promo/showcase/covers.py" $clips $out $fonts
+```
+
+The launch titles also use `simsun.ttc`. For the covers, `$fonts` contains the variable fonts `Archivo.ttf`
+and `NotoSansSC.ttf`. The covers combine the two sides of the waterline for a poster, not a test image.

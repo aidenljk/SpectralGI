@@ -26,12 +26,12 @@ $SgiJava = if ($SgiJdk) { Join-Path $SgiJdk 'bin\java.exe' } else { 'java.exe' }
 # The mod version lives in fabric.mod.json; the jar is named after it.
 $SgiVersion = ([IO.File]::ReadAllText((Join-Path $SgiRepo 'src\main\resources\fabric.mod.json')) | ConvertFrom-Json).version
 $SgiJar = Join-Path $SgiRepo "build\libs\spectralgi-$SgiVersion.jar"
-# Puts a build of the mod into a game directory's mods folder as the only SpectralGI jar there.
+# Use the selected jar's Fabric version, not the checkout's version, for QA baselines.
 function Install-SgiJar([string]$Jar, [string]$Game) {
-    $mods = Join-Path $Game 'mods'
-    New-Item -ItemType Directory -Force $mods | Out-Null
-    Get-ChildItem -LiteralPath $mods -Filter 'spectralgi-*.jar' | Remove-Item -Force
-    Copy-Item -LiteralPath $Jar (Join-Path $mods "spectralgi-$SgiVersion.jar") -Force
+    $install = Join-Path $SgiRepo 'tools\instance\install_jar.py'
+    if (Get-Command py.exe -ErrorAction SilentlyContinue) { & py -3 $install $Jar $Game }
+    else { & python $install $Jar $Game }
+    if ($LASTEXITCODE -ne 0) { throw "Failed to install SpectralGI from $Jar" }
 }
 function Assert-SgiQaGame {
     if (-not $SgiQaGame -or -not (Test-Path -LiteralPath $SgiQaGame)) {

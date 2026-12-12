@@ -5,14 +5,15 @@ photographs and film, in one Fabric mod.
 
 ![RTX OFF / RTX ON](docs/images/cherry-grove-rtx.jpg)
 
-> **Status: v0.1 pre-release.** Minecraft 1.21.1, Fabric Loader, Windows x64, NVIDIA RTX GPUs.
+> **SpectralGI v0.2** · Minecraft Java 1.21.1, Fabric Loader, Windows x64, NVIDIA RTX GPUs.
 
 [Watch *After dusk* (32 s)](https://spectralgi.logicneko.com/#films) ·
 [How light travels (44 s)](https://spectralgi.logicneko.com/?film=tech#films) ·
+[In-game comparison](https://spectralgi.logicneko.com/#forest) ·
 [Player manual](docs/manual.md)
 
-**On `main`, after the v0.1.0 download:** steadier foliage and distant silhouettes, exposure lock, revised GPU
-frame pacing and an underwater caustic estimator. The [measurements](docs/validation.md) include the frame-rate
+**New in v0.2:** steadier foliage and distant silhouettes, exposure lock, revised GPU frame pacing and an
+underwater caustic estimator. The [measurements](docs/validation.md) include the frame-rate
 trade-off, an independent check for light leaking between surfaces, and a case where the beam barely helped.
 
 | | |
@@ -63,12 +64,12 @@ The two integrator contributions are described, with proofs, in the papers of th
 - Windows 10 / 11 x64 and an NVIDIA RTX GPU (RTX 20 series or newer) with a current driver. Developed and tested on
   an RTX 5060 Laptop GPU (8 GB), driver 621.40.
 - Minecraft Java Edition 1.21.1 with Fabric Loader 0.16 or newer, Java 21 or newer. Fabric API is not needed.
-- Other rendering mods that replace the world renderer (Sodium, Iris, OptiFine) are not supported in this
-  pre-release.
+- Other mods that replace the world renderer (Sodium, Iris, OptiFine) are not supported.
 
 ## Using it
 
-Put the release jar into the `mods` folder of a Fabric 1.21.1 instance.
+Check the version on the [download page](https://spectralgi.logicneko.com/#download). The v0.2 build is
+`spectralgi-0.2.0.jar`. Keep only one SpectralGI jar in the `mods` folder of your Fabric 1.21.1 instance.
 
 | Key | |
 | --- | --- |
@@ -94,13 +95,16 @@ python tools/build.py --deploy               # device code, native DLL, runtime 
 powershell -ExecutionPolicy Bypass -File tools/instance/Launch.ps1 -Menu
 ```
 
+`--deploy` validates the staged jar before switching versions. Previous versions are moved out of `mods`
+to `.spectralgi/rollback/` in the game directory. A rebuild of the same version replaces it in place.
+
 The DLSS bridge (`native/ngxbridge.cpp`) is the one part that needs MSVC and the NVIDIA DLSS SDK 310.9.16
 (`<deps>/msvc` with a `setup_x64.bat`, `<deps>/sdk/dlss-310.9.16`); without it the mod runs with the OptiX denoiser.
 
 ## Tests
 
 ```powershell
-java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.1.0.jar tools/OpticsCheck.java
+java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.2.0.jar tools/OpticsCheck.java
 ```
 
 `OpticsCheck` is the GPU regression suite: energy conservation, Fresnel and Beer-Lambert against closed forms,

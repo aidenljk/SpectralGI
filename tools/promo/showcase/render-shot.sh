@@ -12,7 +12,8 @@ SGI=${SGI:-/opt/sgi}
 export LD_LIBRARY_PATH=$SGI/native${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}     # OIDN core / device libraries
 # -Xss16m: NGX initialisation overflows the JVM's default 1 MB thread stack on Linux
 java="$SGI/jdk/bin/java -Xss16m --enable-native-access=ALL-UNNAMED -Dspectralgi.nativeDir=$SGI/native"
-jar=$SGI/src/spectralgi-0.1.0.jar
+jar=${SGI_JAR:-$SGI/src/spectralgi-0.2.0.jar}
+[ -f "$jar" ] || { echo "Missing SpectralGI jar: $jar" >&2; exit 1; }
 promo=$SGI/src/tools/promo
 rec=$SGI/scenes/showcase/$shot
 out=${OUT:-$SGI/out/$shot}

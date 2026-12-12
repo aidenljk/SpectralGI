@@ -1,6 +1,6 @@
 # SpectralGI player manual
 
-Version 0.1 (pre-release). 中文版: [manual.zh-CN.md](manual.zh-CN.md)
+SpectralGI v0.2. 中文版: [manual.zh-CN.md](manual.zh-CN.md)
 
 SpectralGI path-traces Minecraft in two ways. While you play, a real-time renderer replaces the game's lighting
 frame by frame. For pictures and films, an offline renderer takes as long as you allow and computes the light of a
@@ -9,9 +9,10 @@ captured scene to reference quality. The interface follows the game language (En
 ## 1. Requirements and installation
 
 - Windows 10 / 11 (64-bit), an NVIDIA RTX graphics card (RTX 20 series or newer, 8 GB recommended) with a current driver.
-- Minecraft Java Edition 1.21.1 with Fabric Loader 0.16 or newer. Fabric API is not required.
-- Put `spectralgi-0.1.0.jar` into the `mods` folder and start the game. Remove Sodium, Iris and OptiFine: this
-  pre-release replaces the world renderer itself and does not work together with them.
+- Minecraft Java Edition 1.21.1 with Fabric Loader 0.16 or newer and Java 21 or newer. Fabric API is not required.
+- For v0.2, put `spectralgi-0.2.0.jar` in the instance's `mods` folder. Move older SpectralGI jars out of
+  that folder before starting the game. Do not run Sodium, Iris or OptiFine alongside SpectralGI: they
+  replace the same world renderer.
 
 The first start after an installation or an update takes longer: the GPU programs are compiled once (the offline
 renderer's about four minutes when the first photo is rendered) and cached by the driver.
@@ -42,7 +43,7 @@ Exposure and haze can be adjusted without leaving the preset.
 | Water caustics | Light focused by the water surface onto the ground below it. |
 | Glass dispersion | Glass splits white light into colours (rainbow edges at glass blocks and panes). |
 | Haze | Scattering in the air: light shafts through windows and leaves. |
-| Exposure | Compensation in EV. In the development build, click for +0.25 EV or Shift-click for -0.25 EV. This also adjusts a locked exposure. |
+| Exposure | Click for +0.25 EV or Shift-click for -0.25 EV. This also adjusts a locked exposure. |
 | Reference mode | Accumulates unbiased samples while the camera stands still: a converging preview without denoiser. |
 | Neural cache (exp.) | A small neural network learns the indirect light of the scene and ends the paths early. Experimental. |
 | Shader pack | Runs the post-processing of an OptiFine / Iris shader pack on the path-traced frame (section 7). |
@@ -60,13 +61,12 @@ Exposure and haze can be adjusted without leaving the preset.
 | Traced distance | Chunks around you that are path traced: *auto* follows the render distance up to a cap. |
 | Bounces beyond 5 chunks | Path length for distant terrain. |
 | Shader pack look | Strength of the shader pack's look (section 7). |
-| Daylight aerial perspective (development build) | A gentle distance fade with Light look. Default 7%; try 4% for stronger contrast. It switches off with physical haze or under water. |
-| Exposure lock (development build) | Wait for the brightness to settle, then lock the current multiplier for a pan. Switch it off to resume metering. |
+| Daylight aerial perspective (v0.2) | A gentle distance fade with Light look. Default 7%; try 4% for stronger contrast. It switches off with physical haze or under water. |
+| Exposure lock (v0.2) | Wait for the brightness to settle, then lock the current multiplier for a pan. Switch it off to resume metering. |
 
 **Forests.** Start with DLSS RR, traced distance *Auto*, haze off and exposure at 0 EV. A short manual trace
 can leave treetops to the game's rasterizer. Aerial perspective changes how distant hills separate; haze instead
-scatters light. For visible shafts try 0.001 or 0.002 in the development build. Unlock exposure when moving
-between open sun and deep shade. These new controls are in source builds after v0.1.0.
+scatters light. For visible shafts try 0.001 or 0.002. Unlock exposure when moving between open sun and deep shade.
 
 ## 4. Photos (offline rendering)
 
@@ -94,7 +94,7 @@ until it renders. Every option has a tooltip. The important ones:
   bidirectional estimator. Its **Accuracy** is either *all effects (consistent)*, which may merge photons (caustics
   seen through water and glass; the finite radius can blur edges and shrinks as the render goes on), or *unbiased* (path
   tracing and bidirectional connections only; rare caustics converge slowly). With the camera in water, the
-  development GPU build can gather scattered light along the viewing ray in consistent mode only. *Manual* lets you pick one classic
+  GPU renderer can gather scattered light along the viewing ray in consistent mode only. *Manual* lets you pick one classic
   integrator: path tracing, branched path tracing, BDPT, VCM, progressive photon mapping (PPM / SPPM) or Metropolis.
 - **When to stop.** A number of samples per pixel, a time limit, an error threshold, or any combination (the first
   one reached stops the render). The error threshold applies to the chosen **Stop metric** (Noise, relMSE, MAPE or
@@ -172,7 +172,7 @@ environment map that replaces the daytime sky).
 - **A dark interior.** Indirect light needs bounces: raise *Bounces*, or use the *Quality* preset.
 - **Out of memory on the GPU.** Lower the traced distance and the render distance; close other GPU programs.
 
-## 10. Known limitations of v0.1
+## 10. Known limitations of v0.2
 
 - Windows and NVIDIA RTX only; not compatible with Sodium, Iris or OptiFine.
 - Real time: block entities with special renderers (chests, signs, banners) and particles are drawn by the game on

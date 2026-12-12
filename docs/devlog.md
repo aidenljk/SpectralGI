@@ -1261,3 +1261,13 @@ the same DLSS RR feature (DLAA) as the real-time path instead of OIDN, which fla
   independent PT and BDPT did. PRISM records the corrected arms, references and measurement protocol.
 - `tools/promo/showcase/films.py` edits the five graded shots and the bilingual walkthrough. It avoids the
   discontinuous waterline and draws the comparisons from raw renders and a 900-frame flight.
+
+### 2026-12-12: SpectralGI v0.2
+
+- The public name is v0.2. Fabric uses `0.2.0`, so the build produces `spectralgi-0.2.0.jar`.
+  The only entry changed since the final forest QA build is `fabric.mod.json`. The production OptiX
+  suite passed on the repackaged jar. See `docs/validation.md` for the two archive hashes.
+- Build deployment and QA use the version in the selected jar. Stage and check it first, then move other
+  SpectralGI versions to `.spectralgi/rollback/`. Do not delete other mods with a similar filename.
+- For the launch film, keep the graded offline sequence separate from the in-game footage. The canopy
+  and pine comparisons use matched camera poses, not two different parts of a flight.

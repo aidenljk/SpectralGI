@@ -66,7 +66,7 @@ class Ink:
             px += width + track*self.k
 
 
-def opening(im, n):
+def opening(im, n, edition=None):
     if n < 19:
         # Three apertures coincide with the actual lancets of the nave.
         x = np.linspace(-960, 960, im.width)
@@ -79,14 +79,17 @@ def opening(im, n):
     if 49 <= n < 151:
         g = Ink(im)
         fade = smooth((151-n)/16)
-        for j, word in enumerate(('AFTER', 'DUSK')):
+        zh = edition == 'zh'
+        for j, word in enumerate(('暮色', '之后') if zh else ('AFTER', 'DUSK')):
             f = smooth((n-49-5*j)/21)
-            g.text(453+1000*j, 510+22*(1-f), word, 136, 'GARA.TTF',
-                   alpha=f*fade, track=23+11*smooth((n-50)/100))
-        g.text(960, 899, 'A SPECTRALGI FILM', 28, 'bahnschrift.ttf', alpha=fade*smooth((n-68)/17), track=9)
+            g.text(453+1000*j, 510+22*(1-f), word, 136, 'simsun.ttc' if zh else 'GARA.TTF',
+                   alpha=f*fade, track=(72 if zh else 23)+11*smooth((n-50)/100))
+        label = {'zh': 'SpectralGI v0.2    /    离线渲染', 'en': 'SpectralGI v0.2    /    OFFLINE RENDER'}
+        g.text(960, 899, label.get(edition, 'A SPECTRALGI FILM'), 37 if edition else 28,
+               'msyh.ttc' if zh else 'bahnschrift.ttf', alpha=fade*smooth((n-68)/17), track=4 if edition else 9)
 
 
-def end_card(size, edition):
+def end_card(size, edition, launch=False):
     # The four wavelength paths close onto the two nodes of the project mark.
     y, x = np.mgrid[-1:1:180j, -1:1:320j]
     glow = np.exp(-3*x*x-2*y*y)
@@ -112,9 +115,12 @@ def end_card(size, edition):
         g.dot(*right, 17*t, PAPER)
         g.text(682, 457+22*(1-t), 'SpectralGI', 150, 'GOTHIC.TTF', alpha=smooth((i-17)/12))
         zh = edition == 'zh'
+        if launch:
+            g.text(960, 276, 'v0.2', 52, 'bahnschrift.ttf', color=ICE, alpha=smooth((i-18)/13), track=5)
         g.text(960, 622, '为 Minecraft Java 版打造的光谱路径追踪器' if zh else 'Spectral path tracing for Minecraft Java',
                38, 'msyh.ttc' if zh else 'bahnschrift.ttf', alpha=smooth((i-22)/12), anchor='mm')
-        g.text(960, 850, 'spectralgi.logicneko.com', 31, color=ICE, alpha=smooth((i-27)/10), track=1.6)
+        g.text(960, 850, 'spectralgi.logicneko.com', 39 if launch else 31,
+               color=ICE, alpha=smooth((i-27)/10), track=1.6)
         yield Image.blend(night, im, smooth((71-i)/9)) if i > 62 else im
 
 
