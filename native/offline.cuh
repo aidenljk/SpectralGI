@@ -352,8 +352,10 @@ constexpr unsigned PATH_RECON=2048u;
 //  - y a surface: merging at y (pure caustic surface photons);
 //  - y a medium vertex reached by a straight segment from a SURFACE vertex x: connection x -> y (medium photons) with
 //    MIS against merging at x of photons that scattered at y (PtCaustics::connect / merge);
-//  - y a medium vertex seen straight by the camera: light tracing of the medium photons (splats, __raygen__tilePT),
-//    MIS (balance) with this path tracer, weight sunWeight / emitterWeight here;
+//  - y in water on a straight camera segment with cameraWaterBeam(): gather the caustic water photons along the
+//    segment (PtCaustics::beam). No light splats or PT hits for these paths, even on an empty gather.
+//  - other medium vertices seen straight by the camera: light tracing of the medium photons (splats,
+//    __raygen__tilePT), MIS (balance) with this path tracer, weight sunWeight / emitterWeight here;
 //  - y a WATER vertex behind a specular event or straight after another medium vertex: volume merging of pure caustic
 //    medium photons at y (PtCaustics::mergeVolume, 3D kernel, radius shrinking ~ i^((alpha-1)/3)), weight 1. Left to
 //    the path tracer these were its heaviest tail (a phase sample must hit the refracted sun: ~1e-4 per sample, 1e4x
@@ -390,6 +392,7 @@ struct NoPtMerge {
     float sunWeight(V,V,float) const { return 1.f; }
     float emitterWeight(int,float,float) const { return 1.f; }
     void note(V) const {}
+    V beam(V,V,float,const SP&,const MediumSpec&,unsigned) const { return gray(0.f); }
 };
 constexpr int OFFLINE_STACK=6;
 
@@ -401,6 +404,12 @@ constexpr float RAY_INFINITE=1e20f;
 SG float offlineFar() { return 1e19f; }
 // Medium the camera starts in: the snapshot's material word (biome-tinted water, glass, ice), else the flag.
 SG unsigned cameraMediumOf() { return OFF.cameraMedium?OFF.cameraMedium:(params.camera[C_UNDERWATER]>.5f?3u:0u); }
+// The light and camera passes must agree before either relinquishes the straight-through
+// caustic. A missing photon in this iteration is a zero estimate, never a fallback to PT.
+SG bool cameraWaterBeam() {
+    return OFF.ptCaustics && OFF.mediumHead && OFF.volumes && kind(cameraMediumOf())==3 &&
+           !(OFF.ptcOff&(1|8|16));
+}
 
 // Medium around a point from the geometry alone (older snapshots without the medium outside each emitter face,
 // keyframed cinema cameras): six rays along the axes; the first dielectric face each one meets decides (seen from
@@ -895,6 +904,15 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
             Hit h=tracer.closest(s.o,s.d,offlineFar(),s.depth==0);   // the camera chain looks (VIS_LOOK)
             const bool hit=h.t>=0.f;
             const MediumSpec ms=mediumSpectral(s.media.current,s.w);
+            // Long beam, before sampling a collision. Null boundaries can split the
+            // straight camera path into segments. beta already accounts for earlier ones.
+            const bool beam=causticOwned && s.depth==0 && !(s.flags&PATH_BENT) &&
+                            kind(s.media.current)==3 && cameraWaterBeam();
+            if (beam) {
+                const V b=cm->beam(s.o,s.d,hit?h.t:openWaterEnd(s.o,s.d),s.beta,ms,seed);
+                rgb=rgb+b;
+                cm->note(b);
+            }
             const SP beta0=s.beta;                   // throughput before this segment (free-flight pdf)
             // the camera segment sampled lamps equiangularly before the loop (equiCamera): its free-flight vertex and a
             // phase-sampled lamp hit from it weight against that strategy
@@ -1255,7 +1273,7 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                 next.flags&=~(PATH_BENT|PATH_MNEE|PATH_REFRACT1|PATH_SURF|PATH_MSTRAIGHT|PATH_MCAM|PATH_MVOL|PATH_EQUI);
                 if(vertex.medium && seg.q>0.f && pdFlight>0.f) { next.flags|=PATH_EQUI; eqPd=pdFlight; }
                 if(!vertex.medium) next.flags|=PATH_SURF;
-                else if(volOwned) next.flags|=PATH_MVOL;     // volume merging owns this vertex's caustic in-scattering
+                else if(volOwned || beam) next.flags|=PATH_MVOL; // already integrated, even when the beam found no photons
                 else if(!(base.flags&PATH_BENT)) {             // a medium vertex reached without a specular event ...
                     if(base.depth==1) {                        // ... straight from the camera: MIS with light tracing
                         // VCM camera quantities: dVCM = N d^2 / pixelPdfW at the vertex, dVC = dVCM / pdf after it

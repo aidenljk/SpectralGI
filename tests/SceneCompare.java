@@ -10,8 +10,8 @@ import java.util.*;
  * volumes, filter are exactly the user's), and compares raw beauty.exr region means (4 x 3 grid + whole image, per
  * channel) against the first job. Extra EXRs (other resolutions) can be compared too: regions are fractions of the image.
  * Run from a scratch directory:
- *   java -cp <jar> SceneCompare.java '-Djob=<file.job>' '-Djobs=PATH:60,BRANCHED:60,BDPT:60' ['-Dw=640' '-Dh=360']
- *        ['-Dextra=<beauty.exr>@<w>x<h>,...'] ['-Dset=key=value;key=value']
+ *   java -cp <jar> '-Djob=<file.job>' '-Djobs=PATH:60,BRANCHED:60,BDPT:60' ['-Dw=640' '-Dh=360']
+ *        ['-Dextra=<beauty.exr>@<w>x<h>,...'] ['-Dset=key=value;key=value'] SceneCompare.java
  */
 public final class SceneCompare {
     static final int GX = 4, GY = 3;
@@ -50,7 +50,7 @@ public final class SceneCompare {
         Properties base = new Properties();
         boolean renderJobs = !System.getProperty("jobs", "").equals("none");
         if (renderJobs) try (Reader in = Files.newBufferedReader(Path.of(System.getProperty("job")))) { base.load(in); }
-        Path scene = renderJobs ? Path.of(System.getProperty("game", "")).resolve(base.getProperty("scene").replace("\\\\", "\\")) : null;
+        Path scene = renderJobs && System.getProperty("scene")==null ? Path.of(System.getProperty("game", "")).resolve(base.getProperty("scene").replace("\\\\", "\\")) : null;
         if (System.getProperty("scene") != null) scene = Path.of(System.getProperty("scene"));
         int w = Integer.getInteger("w", 640), h = Integer.getInteger("h", 360);
         double[][] ref = null;

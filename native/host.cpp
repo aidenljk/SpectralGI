@@ -621,6 +621,11 @@ private:
     } adaptive;
     void adaptiveIteration();
     void adaptiveDecide();
+    bool useWaterBeam() const {
+        const bool water=offline.cameraMedium?(offline.cameraMedium&255u)==3u:offlineCamera[19]>.5f;
+        return water && offline.volumes && !(offline.ptcOff&(1|8|16));
+    }
+    size_t adaptiveLightFloor(size_t pixels, bool caustics) const;
     int adaptiveWarm=0;                // next offline job: 0 cold, 1 continue guides + tile decisions (no measuring), 2 guides only
     void launchOffline3(OfflineProgram program,unsigned w,unsigned h,unsigned d);    void vcmPass(float radius,int lightPaths,bool camera=true);
     OptixModule offlineModule{};
@@ -2279,6 +2284,18 @@ void Renderer::vcmPass(float radius,int lightPaths,bool camera) {
     if (camera) tiles(OVcmCamera);
 }
 
+size_t Renderer::adaptiveLightFloor(size_t pixels,bool caustics) const {
+    const size_t normal=std::clamp<size_t>(pixels,32768,262144);
+    // The within-iteration differences include the randomized choice of beam slices.
+    // Attributing all of it to camera noise starves the photon map: more photons also
+    // reduce this term. Raise only the underwater PT floor, with an absolute cap.
+    if (!caustics || !useWaterBeam()) return normal;
+    static const int multiple=std::getenv("SPECTRALGI_BEAM_FLOOR")?
+        std::clamp(std::atoi(std::getenv("SPECTRALGI_BEAM_FLOOR")),1,8):6;
+    return std::max(normal,std::min<size_t>(pixels*size_t(multiple),786432));
+}
+
+
 // ---------------------------------------------------------------- Adaptive integrator (offline mode 7), tile-local
 // Every 16x16 tile runs, per iteration, one of two technique sets: guided path tracing (BSDF + light sampling, k
 // samples per pixel) or the guided bidirectional estimator (VCM: connections, light tracing, merging; or connections
@@ -2466,13 +2483,15 @@ void Renderer::adaptiveIteration() {
     }
     auto tilePixels=[&](int t) { return double(std::min(16,W-16*(t%A.tilesX))*std::min(16,H-16*(t/A.tilesX))); };
     std::vector<unsigned> listPT, listBD;
-    double ptSamples=0;
+    // Count the live pixels of edge tiles, not padded launch threads. Camera
+    // costs feed both the mode decision and the per-tile sample count.
+    double ptSamples=0, ptPixels=0, bdPixels=0;
     for (int t=0;t<T;++t) {
         if (mode[size_t(t)]==0) {
-            listPT.push_back(unsigned(t)); ptSamples+=256.0*k[size_t(t)];
+            listPT.push_back(unsigned(t)); ptPixels+=tilePixels(t); ptSamples+=tilePixels(t)*k[size_t(t)];
             if (offline.reconTileCount) A.reconTileSamples[size_t(t)]+=double(k[size_t(t)])*tilePixels(t);
         }
-        else if (mode[size_t(t)]==1) listBD.push_back(unsigned(t));
+        else if (mode[size_t(t)]==1) { listBD.push_back(unsigned(t)); bdPixels+=tilePixels(t); }
     }
     // path-traced tiles: those that run the wavelength reconnection first, then the plain ones; each group by samples per
     // pixel, most first (the launch of sample j covers the prefix of the group's tiles with k > j)
@@ -2505,12 +2524,12 @@ void Renderer::adaptiveIteration() {
     for (auto& e : ev) CU(cuEventCreate(&e,CU_EVENT_DEFAULT));
     CU(cuEventCreate(&evGroup,CU_EVENT_DEFAULT));
     CU(cuEventRecord(ev[0],gpu.stream));
-    const size_t mergePixels=256*(listBD.size()+(ptCaustics?listPT.size():0));
-    // light paths per pass: one per merging pixel (at least 32768, at most 262144) until adaptiveDecide chose a count
+    const size_t mergePixels=size_t(bdPixels+(ptCaustics?ptPixels:0.0));
+    // Light paths per pass: start at the camera-specific floor, until adaptiveDecide chooses a count
     // for the path-traced tiles' photon estimators (bidirectional tiles keep at least the per-pixel count);
     // SPECTRALGI_LIGHT_SCALE scales it (tests), SPECTRALGI_LIGHT_FIXED=1 keeps the per-pixel rule (A/B tests)
     static const double lightScale=std::getenv("SPECTRALGI_LIGHT_SCALE")?std::atof(std::getenv("SPECTRALGI_LIGHT_SCALE")):1.0;
-    const size_t perPixel=std::clamp<size_t>(mergePixels,32768,262144);
+    const size_t perPixel=adaptiveLightFloor(mergePixels,ptCaustics);
     const size_t chosen=A.lightPaths>0?std::max<size_t>(size_t(A.lightPaths),perPixel):perPixel;
     const int passPaths=int(std::clamp<double>(double(chosen)*lightScale,4096.0,1048576.0));
     if (ptCaustics && !listPT.empty()) { A.invNSum+=65536.0/passPaths; ++A.invNCount; }
@@ -2520,7 +2539,11 @@ void Renderer::adaptiveIteration() {
         // volume merging (water vertices of PT tiles): 3x the surface radius, shrinking as a 3D kernel (r^3 ~ i^(alpha-1))
         // 6 (2026-11-29; was 3): coast view at 60 s, twin relMSE 3: .0365, 4: .0273, 6: .0213, 12: .0161 with the same
         // regional means; larger radii shrink slowly (i^((alpha-1)/3)) and keep shafts of light blurred longer
-        static const float volScale=std::getenv("SPECTRALGI_VOL_SCALE")?float(std::atof(std::getenv("SPECTRALGI_VOL_SCALE"))):6.f;   // tests
+        // Broaden very small underwater kernels, up to a half-block at iteration one.
+        // Preserve already larger user radii and the same decreasing radius schedule.
+        static const float overrideScale=std::getenv("SPECTRALGI_VOL_SCALE")?float(std::atof(std::getenv("SPECTRALGI_VOL_SCALE"))):0.f;
+        const float volScale=overrideScale>0.f?overrideScale:
+            useWaterBeam()?std::clamp(.5f/offline.mergeRadius,6.f,10.f):6.f;
         offline.mediumRadius=ptCaustics?std::max(volScale*offline.mergeRadius*std::pow(float(A.vcmIterations+1),(offline.mergeAlpha-1.f)/3.f),1e-4f):0.f;
         const int lightPaths=passPaths;
         lastCausticPhotons=0;
@@ -2529,7 +2552,7 @@ void Renderer::adaptiveIteration() {
         if (ptCaustics) {
             A.causticPhotons=A.causticPhotons>0?.9*A.causticPhotons+.1*lastCausticPhotons:double(lastCausticPhotons);
             A.causticEmpty=lastCausticPhotons==0?A.causticEmpty+1:0;
-            if (A.causticEmpty>=8) A.caustics=false;            // no caustic light here: PT keeps those paths again
+            if (A.causticEmpty>=8) { A.caustics=false; A.lightPaths=0; }            // no caustic light here: PT keeps those paths again
         }
     }
     CU(cuEventRecord(ev[1],gpu.stream));
@@ -2566,7 +2589,7 @@ void Renderer::adaptiveIteration() {
     float msRecon=0; double reconSamples=0;
     if (!listPT.empty()) {
         CU(cuEventElapsedTime(&msRecon,ev[1],evGroup));
-        for (size_t i=0;i<nRecon;++i) reconSamples+=256.0*k[listPT[i]];
+        for (size_t i=0;i<nRecon;++i) reconSamples+=tilePixels(int(listPT[i]))*k[listPT[i]];
     }
     A.msGpu=msAll;
     if (measuring) { A.sumMeasureGpu+=msAll; ++A.timedMeasure; }
@@ -2582,7 +2605,7 @@ void Renderer::adaptiveIteration() {
     // path-tracing cost: PT measured 2.3x its real per-sample cost and lost every decision.)
     if (ptCaustics && listBD.empty() && msLight>0) ema(A.cCausticPath,msLight/passPaths);
     double ptLight=0;
-    if (ptCaustics) ptLight=listBD.empty()?msLight:std::min<double>(msLight,A.cCausticPath*passPaths*double(256*listPT.size())/double(mergePixels));
+    if (ptCaustics) ptLight=listBD.empty()?msLight:std::min<double>(msLight,A.cCausticPath*passPaths*ptPixels/double(mergePixels));
     const double bdLight=std::max(0.0,double(msLight)-ptLight);
     const double bdShare=msLight>0?bdLight/msLight:0.0;
     // costs per sample only from launches over enough tiles: a launch over a handful of tiles is dominated by its
@@ -2626,7 +2649,10 @@ void Renderer::adaptiveIteration() {
         std::fprintf(stderr,"[SpectralGI] adaptive it %d%s: light %.2f ms (%d paths), PT %.2f ms (%zu tiles, %.0f samples, %.4g us each; reconnection %.2f ms, %zu tiles, %.0f samples, %.4g us each), BD %.2f ms (%zu tiles), all %.2f ms, cPT %.4g us\n",
                      local,measuring?" (measuring)":"",msLight,passPaths,msPT,listPT.size(),ptSamples,ptSamples>0?1e3*msPT/ptSamples:0.0,
                      msRecon,nRecon,reconSamples,reconSamples>0?1e3*msRecon/reconSamples:0.0,msBD,listBD.size(),msAll,A.cPT*1e3);
-    if (!listBD.empty() && listBD.size()>=minTiles) { ema(A.cBD,(msBD+msLight*bdShare)/(256.0*listBD.size())); ema(A.cBDcam,msBD/(256.0*listBD.size())); }
+    if (!listBD.empty() && listBD.size()>=minTiles) {
+        ema(A.cBD,(msBD+msLight*bdShare)/bdPixels);
+        ema(A.cBDcam,msBD/bdPixels);
+    }
     if (!listBD.empty() && msLight>0) { ema(A.msFullPass,msLight); A.fullPaths=passPaths; }
     offline.measureOnly=0; offline.tileList=nullptr;
     if (!measuring) A.imageIterations++;
@@ -2664,7 +2690,7 @@ std::string Renderer::adaptiveSummary() const {
     }
     char line[400];
     std::snprintf(line,sizeof(line),"tile-local: %d image iterations (measuring ones excluded); tiles bidirectional %d / path traced %d"
-                  " (mean %.2f samples/iteration); cost %.3g ms per PT sample, %.3g ms per bidirectional pixel; sun disc guided %s;"
+                  " (mean %.2f samples/iteration); cost %.3g us per PT sample, %.3g us per bidirectional pixel; sun disc guided %s;"
                   " PT caustic merging %s (%.0f pure caustic photons per pass); ",
                   A.imageIterations,bd,pt,pt?kSum/pt:0.0,A.cPT*1e3,A.cBD*1e3,offline.discAlpha<1.f?"yes":"no",
                   A.caustics?"on":"off",A.causticPhotons);
@@ -2719,7 +2745,8 @@ void Renderer::adaptiveDecide() {
     const bool chooseN=A.caustics && A.cCausticPath>0 && A.invNCount>0 && !lightFixed;
     const double cUnit=A.cCausticPath*65536.0;                       // ms per 65536 light paths
     const double invN=A.invNCount>0?A.invNSum/A.invNCount:1.0;       // mean 65536 / N of the measured iterations
-    double Nsel=A.lightPaths>0?A.lightPaths/65536.0:std::clamp(256.0*T,32768.0,262144.0)/65536.0;
+    const double pathFloor=double(adaptiveLightFloor(size_t(offlineW)*offlineH,A.caustics));
+    double Nsel=(A.lightPaths>0?A.lightPaths:pathFloor)/65536.0;
     struct Model { bool ptOk, bdOk, valid; double VZ, Ve, RBD, P, Aph; };
     std::vector<Model> md(static_cast<size_t>(T));
     for (int t=0;t<T;++t) {
@@ -2777,14 +2804,15 @@ void Renderer::adaptiveDecide() {
     std::vector<unsigned char> mode=A.mode; std::vector<double> kk(static_cast<size_t>(T),1.0);
     for (int t=0;t<T;++t) kk[size_t(t)]=std::max(1,int(A.k[size_t(t)]));
     auto ptVar=[&](int t,double k) { return md[size_t(t)].VZ+md[size_t(t)].Aph/Nsel+md[size_t(t)].Ve/k; };
-    const double lightFallback=A.caustics && !chooseN?256.0*A.cCausticPath:0.0;   // per PT tile while N is not chosen
-    auto ptCost=[&](int t,double k) { return md[size_t(t)].P*k*A.cPT+lightFallback; };
+    const double lightFallback=A.caustics && !chooseN?A.cCausticPath:0.0;   // per PT pixel while N is not chosen
+    auto ptCost=[&](int t,double k) { return md[size_t(t)].P*(k*A.cPT+lightFallback); };
     int toBD=0, toPT=0;
     for (int round=0;round<4;++round) {
-        int nBD=0, nPT=0; for (unsigned char m : mode) { nBD+=m; nPT+=1-m; }
+        double pixelsBD=0; int nPT=0;
+        for (int t=0;t<T;++t) { if (mode[size_t(t)]) pixelsBD+=md[size_t(t)].P; else ++nPT; }
         // bidirectional cost per pixel with the full light pass's FIXED extra cost (over a caustic-only pass) shared by
         // the bidirectional tiles there are: a handful of them must pay for a whole VCM light pass every iteration
-        const double cBD=A.cBDcam>0 && A.msFullPass>0?std::max(A.cBD,A.cBDcam+fullExtra/(256.0*std::max(1,nBD))):A.cBD;
+        const double cBD=A.cBDcam>0 && A.msFullPass>0?std::max(A.cBD,A.cBDcam+fullExtra/(pixelsBD>0?pixelsBD:std::min(256.0,double(offlineW)*offlineH))):A.cBD;
         // light paths: minimise (R_rest + A / N)(C_rest + cUnit N) over N (units of 65536: 0.5 .. 16)
         if (chooseN && nPT>0) {
             double Rrest=0, Aall=0, Crest=A.cOverhead;
@@ -2796,7 +2824,7 @@ void Renderer::adaptiveDecide() {
             // never fewer than one light path per merging pixel (the rule before v4): measured on real scenes the photon
             // part was 2-5% of the path tracer's iteration variance (its sun-glint tails dominate), so the cheap count
             // only went down; more paths pay off where caustic photons carry the image (pools, glass)
-            const double nMin=std::clamp(256.0*(nPT+nBD),32768.0,262144.0)/65536.0;
+            const double nMin=pathFloor/65536.0;
             Nsel=std::max(Nsel,nMin);
             static const bool debugN=std::getenv("SPECTRALGI_ADAPT_DEBUG")!=nullptr;
             if (debugN && round==0) std::fprintf(stderr,"[SpectralGI] adaptive N model: Rrest %.4g, A %.4g (A/N %.4g at N %.3g), C rest %.4g ms, light %.4g ms per unit, invN %.4g\n",
@@ -2853,7 +2881,7 @@ void Renderer::adaptiveDecide() {
             double pixBD=0;
             for (int t=0;t<T;++t) {
                 const Model& m=md[size_t(t)];
-                if (mo[size_t(t)]==0) { R+=m.VZ+m.Aph/N+m.Ve/ks[size_t(t)]; C+=m.P*ks[size_t(t)]*A.cPT+lightFallback; }
+                if (mo[size_t(t)]==0) { R+=m.VZ+m.Aph/N+m.Ve/ks[size_t(t)]; C+=m.P*(ks[size_t(t)]*A.cPT+lightFallback); }
                 else { R+=m.RBD; pixBD+=m.P; }
             }
             if (pixBD>0) C+=setup?std::max(pixBD*A.cBD,pixBD*A.cBDcam+fullExtra):pixBD*A.cBD;
@@ -2863,7 +2891,7 @@ void Renderer::adaptiveDecide() {
         const double FA=total(mode,kk,Nsel,RA,CA);
         if (scanOn && FA>0 && std::isfinite(FA) && RA>0 && CA>0) {
             std::vector<double> Ns;
-            const double nFloor=std::clamp(256.0*T,32768.0,262144.0)/65536.0;
+            const double nFloor=pathFloor/65536.0;
             if (chooseN) for (int j=-2;j<=8;++j) { const double n=std::ldexp(1.0,j)*.5; if (n>=nFloor && n<=16.0) Ns.push_back(n); }
             if (Ns.empty()) Ns.push_back(Nsel);
             std::vector<unsigned char> mo(static_cast<size_t>(T)), bestMode;
@@ -2881,7 +2909,7 @@ void Renderer::adaptiveDecide() {
                             const bool was=A.mode[size_t(t)]==0;
                             bool pt=was;
                             if (m.valid) {
-                                const double sPT=m.VZ+m.Aph/N+m.Ve/k+mu*(m.P*k*A.cPT+lightFallback), sBD=m.RBD+mu*m.P*cb;
+                                const double sPT=m.VZ+m.Aph/N+m.Ve/k+mu*(m.P*(k*A.cPT+lightFallback)), sBD=m.RBD+mu*m.P*cb;
                                 if (!m.ptOk) pt=false; else if (!m.bdOk || regime==0) pt=true;
                                 else pt=was?!(sBD*1.1<sPT):sPT*1.25<sBD;
                             }
@@ -2931,7 +2959,7 @@ void Renderer::adaptiveDecide() {
     int bd=0; for (unsigned char m : A.mode) bd+=m;
     char line[256];
     std::snprintf(line,sizeof(line),"decision %d: %d/%d tiles bidirectional (%+d / -%d), path-traced tiles %.2f samples/iteration, %d light paths per pass%s",
-                  A.decisions,bd,T,toBD,toPT,nk?kMean/nk:0.0,A.lightPaths>0?A.lightPaths:int(std::clamp(256.0*T,32768.0,262144.0)),chooseN?" (chosen)":"");
+                  A.decisions,bd,T,toBD,toPT,nk?kMean/nk:0.0,A.lightPaths>0?A.lightPaths:int(pathFloor),chooseN?" (chosen)":"");
     A.log=line;
     if (toBD+toPT>0 || A.lightPaths!=lastPaths) std::fprintf(stderr,"[SpectralGI] adaptive %s\n",line);
 }

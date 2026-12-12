@@ -644,7 +644,7 @@ public final class RenderQueue {
                     + " bidirectional: VCM, or connections + light tracing when unbiased), fixed from finished iterations only; MIS over the"
                     + " pixel's own set; consistent setting: path-traced pixels hand the paths whose last non-delta vertex is followed by"
                     + " specular events and a small light to photon estimators of the shared light pass (merging; connections and light"
-                    + " tracing of medium photons with MIS), a partition by that vertex; guides frozen during an iteration, defensive"
+                    + " tracing of medium photons with MIS, or a camera beam in water), a partition by that vertex; guides frozen during an iteration, defensive"
                     + " BSDF mixture >= 0.5 with a uniform floor; measuring iterations stay out of the image; samples averaged per pixel");
         }
         put.accept("devices_requested", s.devices);

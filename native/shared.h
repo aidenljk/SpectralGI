@@ -196,7 +196,7 @@ struct OfflineParams {
     const float* tileRel;           // per tile: 1 / reference brightness (variance-aware, relMSE-weighted guide training)
     int guideSecondMoment;          // path-traced guide training: 0 mean (default), 1 second moment (variance-aware), 2 the
                                     // same without the throughput factor (SPECTRALGI_GUIDE_MODE)
-    int ptcOff;                     // diagnostics (SPECTRALGI_PTC_OFF): 1 light tracing, 2 connections, 4 surface merging, 8 volume merging
+    int ptcOff;                     // diagnostics (SPECTRALGI_PTC_OFF): 1 light tracing, 2 connections, 4 surface merging, 8 volume merging, 16 camera beam
                                     // of the PT tiles' caustic estimators off (their paths go back to the path tracer)
     int waveSplit;                  // 1: a dispersive refraction splits the packet into single-wavelength branches (0: collapse
                                     // to the hero wavelength, SPECTRALGI_WAVE_SPLIT=0)

@@ -8,7 +8,8 @@ import java.nio.ByteOrder;
  * Scenes (-Dscene): pool (sunlit wavy water over a floor, -Dunder=true camera under water), room (closed room lit
  * only through a 2x2 skylight: indirect light).
  * Runs (-Druns, comma list): PT, BPT, VCM, AC (Adaptive, consistent), AU (Adaptive, unbiased). -Dms per run, the
- * reference gets -Dref ms (default 4x).
+ * reference gets -Dref ms (default 4x). Use -DrefBatches to fix the reference workload across
+ * processes (each PT batch is four samples). -DrefSeed defaults to 4789, -Dseed to 7.
  */
 public final class AdaptiveTest {
     static final int W = 160, H = 100;
@@ -26,6 +27,11 @@ public final class AdaptiveTest {
         String scene = System.getProperty("scene", "room");
         boolean under = Boolean.getBoolean("under");
         int ms = Integer.getInteger("ms", 20000), refMs = Integer.getInteger("ref", 4 * ms);
+        int refSeed = Integer.getInteger("refSeed", 4789), seed = Integer.getInteger("seed", 7);
+        int refBatches = Integer.getInteger("refBatches", 0);
+        if (refBatches < 0 || ms < 1 || (refBatches == 0 && refMs < 1)) throw new IllegalArgumentException("Invalid run budget");
+        if ((float)refSeed == (float)seed) throw new IllegalArgumentException("Reference and candidate must use distinct seeds");
+        System.out.printf("Reference seed %d, candidate seed %d, fixed reference batches %d%n", refSeed, seed, refBatches);
         NativeBridge.load();
         try {
             ByteBuffer atlas = buffer(12); atlas.putInt(0x00ffffff).putInt(0xffbbbbbb).putInt(0x60ffffff).flip();
@@ -70,10 +76,16 @@ public final class AdaptiveTest {
                 int id = switch (kind) { case "PT" -> 0; case "BPT" -> 2; case "VCM" -> 3; default -> 7; };
                 float merging = switch (kind) { case "AC" -> 1; case "GPT" -> 2; case "GBPT" -> 3; case "GVCM" -> 4; case "GPTN" -> 5; default -> 0; };
                 float[] s = {0, 3, 1, 1, 0, 8, 0, 0, Boolean.parseBoolean(System.getProperty("vol", "true")) ? 1 : 0, 1, 0, 0, 1, 0, .012f, .5f, 0, 7, id, .1f, .75f, .3f, 0, under ? 3 : 0, 0, merging};
+                // Sharing the PT prefix makes a short PT run look artificially close to its own reference.
+                s[17] = run.equals("REF") ? refSeed : seed;
                 NativeBridge.offlineBegin(W, H, s, c, null, true);
                 long t0 = System.nanoTime(); int it = 0;
                 long budget = run.equals("REF") ? refMs : ms;
-                while ((System.nanoTime() - t0) / 1e6 < budget) { NativeBridge.offlineRender(id == 0 ? 4 : 1, 0, 0, W, H); ++it; }
+                int fixed = run.equals("REF") ? refBatches : 0;
+                while (fixed > 0 ? it < fixed : (System.nanoTime() - t0) / 1e6 < budget) {
+                    NativeBridge.offlineRender(id == 0 ? 4 : 1, 0, 0, W, H);
+                    ++it;
+                }
                 ByteBuffer b = buffer(W * H * 16), sq = buffer(W * H * 16); NativeBridge.offlineRead(b, sq, null, null, null);
                 float[] img = new float[W * H * 4], m2 = new float[W * H * 4]; b.asFloatBuffer().get(img); sq.asFloatBuffer().get(m2);
                 double[] r = new double[3]; int n = 0;

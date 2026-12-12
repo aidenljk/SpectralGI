@@ -261,10 +261,11 @@ struct GlobalVertices {
         if (causticMedium) {                            // list of medium ones (connections from PT tiles) ...
             const unsigned j=atomicAdd(BI.causticMediumCount,1u);
             if (j<BI.causticMediumCapacity) BI.causticMedium[j]=i;
-            if (BI.mediumHead && v.caustic) {           // ... and their grid (volume merging), chained through causticNext
+            if (BI.mediumHead && v.water) {             // water queries must not gather air/fog across the interface
                 const float s=1.f/BI.mediumCell;
                 const int cx=int(floorf((v.p.x-BI.gridLo[0])*s)), cy=int(floorf((v.p.y-BI.gridLo[1])*s)), cz=int(floorf((v.p.z-BI.gridLo[2])*s));
-                BI.causticNext[i]=atomicExch(BI.mediumHead+cellHash(cx,cy,cz,v.band),i);
+                BI.causticNext[i]=atomicExch(BI.mediumHead+cellHash(cx,cy,cz),i);
+                if (BI.causticCount) atomicAdd(BI.causticCount,1u);
             }
         }
     }
@@ -482,6 +483,50 @@ template<bool RC> struct PtCausticsT {
         }
         return rgb;
     }
+    // Camera beam x photon point. Each collision already includes sigma_s. Integrate
+    // the whole visible segment using transmittance, without dividing by sigma_s
+    // or sampling a second collision. The disk is perpendicular to the camera ray.
+    V beam(V o,V d,float end,const SP& beta,const MediumSpec& ms,unsigned seed) const {
+        if (!(end>0.f) || !mediumCount()) return gray(0.f);
+        const auto* vs=static_cast<const bidir::Vertex*>(BI.vertices);
+        const unsigned count=min(*BI.vertexCount,BI.vertexCapacity);
+        const float R=BI.mediumRadius, r2=.75f*R*R, scale=1.f/BI.mediumCell;
+        // Each cylinder (height <= R, radius sqrt(3)/2 R) fits inside the
+        // midpoint's radius-R sphere, hence in the eight neighbouring buckets.
+        // Systematic sampling caps long rays at four queries. Each half-open
+        // slice has inclusion probability queries/slices, independent of photons.
+        const int slices=max(1,int(ceilf(end/R))), queries=min(4,slices);
+        const float stride=float(slices)/float(queries), step=end/float(slices);
+        const float u=random01(seed);
+        SP sum=sp(0.f), hero=sp(0.f);
+        for (int j=0;j<queries;++j) {
+            const int m=queries==slices?j:min(slices-1,int((float(j)+u)*stride));
+            const V p=o+d*((float(m)+.5f)*step);
+            const int bx=int(floorf((p.x-BI.gridLo[0])*scale-.5f)), by=int(floorf((p.y-BI.gridLo[1])*scale-.5f)), bz=int(floorf((p.z-BI.gridLo[2])*scale-.5f));
+            for (int cell=0;cell<8;++cell) {
+                const int x=bx+(cell&1), y=by+((cell>>1)&1), z=bz+(cell>>2);
+                for (unsigned i=BI.mediumHead[cellHash(x,y,z)]; i<count; i=BI.causticNext[i]) {
+                    const bidir::Vertex& v=vs[i];
+                    const V q=v.p-o;
+                    const float t=dot3(q,d);
+                    if (t<0.f || t>=end || min(slices-1,int(t/step))!=m) continue;
+                    const V off=q-d*t;
+                    if (dot3(off,off)>r2) continue;
+                    // A hash match alone is insufficient, especially on small maps.
+                    if (int(floorf((v.p.x-BI.gridLo[0])*scale))!=x || int(floorf((v.p.y-BI.gridLo[1])*scale))!=y ||
+                        int(floorf((v.p.z-BI.gridLo[2])*scale))!=z) continue;
+                    const float phase=henyeyGreenstein(dot3(d,v.sc.wo),ms.g);
+                    SP f;
+                    for (int l=0;l<NW;++l) f.v[l]=v.beta.v[l]*phase*expf(-t*(ms.sigmaA.v[l]+ms.sigmaS.v[l]));
+                    if (v.single) hero=hero+bidir::heroOnly(f); else sum=sum+f;
+                }
+            }
+        }
+        const float norm=stride/(PI*r2*float(BI.lightPaths));
+        V rgb=bidir::toRgb(beta*sum*norm,w);
+        if (spMax(hero)>0.f) rgb=rgb+bidir::toRgb(beta*hero*norm,bidir::combined(w,true));
+        return rgb;
+    }
     // Volume merging at a water vertex y (photon-map in-scattering, Jensen 1998): the photons are scattering events
     // (sampled ~ sigma_s T, weight flux x sigma_s T / pdf), so their density estimates sigma_s x fluence; the in-scattered
     // integral the path tracer needs at y (its throughput already holds the free-flight weight) is
@@ -497,9 +542,10 @@ template<bool RC> struct PtCausticsT {
         const int bx=int(floorf((p.x-BI.gridLo[0])*s-.5f)), by=int(floorf((p.y-BI.gridLo[1])*s-.5f)), bz=int(floorf((p.z-BI.gridLo[2])*s-.5f));
         for (int dz=0;dz<2;++dz) for (int dy=0;dy<2;++dy) for (int dx=0;dx<2;++dx) {
             const int cx=bx+dx, cy=by+dy, cz=bz+dz;
-            for (int lane=0;lane<=NW;++lane) if (laneMeets(camLane,lane))
-            for (unsigned i=BI.mediumHead[cellHash(cx,cy,cz,lane)]; i!=0xffffffffu && i<count; i=BI.causticNext[i]) {
+            for (unsigned i=BI.mediumHead[cellHash(cx,cy,cz)]; i!=0xffffffffu && i<count; i=BI.causticNext[i]) {
                 const bidir::Vertex& lv=vs[i];
+                const int lane=lv.band;
+                if (!laneMeets(camLane,lane)) continue;
                 if (int(floorf((lv.p.x-BI.gridLo[0])*s))!=cx || int(floorf((lv.p.y-BI.gridLo[1])*s))!=cy || int(floorf((lv.p.z-BI.gridLo[2])*s))!=cz) continue;
                 const V d=lv.p-p;
                 if (dot3(d,d)>R2) continue;

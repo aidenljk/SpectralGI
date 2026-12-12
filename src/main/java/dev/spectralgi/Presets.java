@@ -21,7 +21,7 @@ import net.minecraft.world.LightType;
  *    is the first thing to give up.
  * A ladder of configurations ordered by cost exists for each class; the controller moves one rung at a time from
  * the measured GPU time (EMA): down when over the budget, up when the next better rung is predicted to fit 85% of
- * it (render cost ~ pixels x (bounces + 2)). DLSS mode changes reset its history, so rungs change at most every 3 s.
+ * it (render cost ~ pixels x (bounces + 2)). DLSS mode changes reset its history, so faster steps are reserved for sustained overload.
  */
 final class Presets {
     enum Preset { CUSTOM, PERFORMANCE, BALANCED, QUALITY, CINEMATIC, ADAPTIVE }
@@ -57,12 +57,17 @@ final class Presets {
             new Rung(2, 12, true, 7), new Rung(2, 8, true, 7), new Rung(1, 8, true, 7), new Rung(1, 6, true, 7),
             new Rung(1, 5, true, 7), new Rung(0, 5, true, 7), new Rung(3, 4, true, 3)};
     private static boolean enclosed;
-    private static int rung = 2, samples, pending;
-    private static double average;
-    private static long changed, classified, modeChanged;
-    // measured GPU time per rung (EMA while it runs, with the time it was measured) and rungs that overshot the budget
-    private static final double[][] measured = new double[2][7];
-    private static final long[][] measuredAt = new long[2][7], blockedUntil = new long[2][7];
+    private static int rung = 2, pending;
+    private static long classified;
+    private static final FrameBudget controller = new FrameBudget(OPEN.length);
+    private static final double[][] stepCost = { ratios(OPEN), ratios(ENCLOSED) };
+
+    private static double[] ratios(Rung[] levels) {
+        double[] r = new double[levels.length];
+        for (int i = 1; i < r.length; ++i) r[i] = cost(levels[i - 1]) / cost(levels[i]);
+        return r;
+    }
+
     /** Fixed presets: applied once when chosen (and at start). */
     static void apply(Preset p) {
         preset = p;
@@ -72,7 +77,7 @@ final class Presets {
             case BALANCED -> set(-1, 5, false, 7);
             case QUALITY -> set(2, 8, false, 7);
             case CINEMATIC -> set(5, 12, true, 7);
-            case ADAPTIVE -> { samples = 0; changed = 0; classified = 0; use(current()[rung]); }
+            case ADAPTIVE -> { pending = 0; classified = 0; controller.reset(System.nanoTime(), true); use(current()[rung]); }
             case CUSTOM -> {}
         }
     }
@@ -118,31 +123,21 @@ final class Presets {
                 enclosed = closed;
                 Rung[] l = current(); int best = 0;
                 for (int i = 1; i < l.length; ++i) if (Math.abs(cost(l[i]) - c) < Math.abs(cost(l[best]) - c)) best = i;
-                if (l[best].dlss() != c0) modeChanged = now;
-                rung = best; use(l[rung]); changed = now; samples = 0;
+                controller.reset(now, l[best].dlss() != c0);
+                rung = best; use(l[rung]);
                 SpectralClient.LOG.info("Adaptive preset: {} (scene class changed)", status(false));
                 return;
             }
         }
-        if (!(gpuMs > 0 && gpuMs < 200)) return;
-        average = samples++ < 8 ? gpuMs : average * .94 + gpuMs * .06;
-        if (samples >= 45) { measured[cls][rung] = average; measuredAt[cls][rung] = now; }
-        if (samples < 45 || now - changed < 3_000_000_000L) return;
         Rung[] l = current();
-        int next = rung;
-        if (average > budget && rung < l.length - 1) {
-            next = rung + 1;
-            blockedUntil[cls][rung] = now + 30_000_000_000L;
-        } else if (rung > 0 && now >= blockedUntil[cls][rung - 1]) {
-            boolean known = measured[cls][rung - 1] > 0 && now - measuredAt[cls][rung - 1] < 60_000_000_000L;
-            double predicted = known ? measured[cls][rung - 1] : average * cost(l[rung - 1]) / cost(l[rung]);
-            if (predicted < budget * .85) next = rung - 1;
-        }
-        // a DLSS size change at most every 10 s (it resets the reconstruction's history); depth changes every 3 s
-        if (next != rung && l[next].dlss() != l[rung].dlss() && now - modeChanged < 10_000_000_000L) next = rung;
+        int next = controller.choose(cls, rung, gpuMs, budget, stepCost[cls][rung],
+                rung > 0 && l[rung-1].dlss() != l[rung].dlss(),
+                rung+1 < l.length && l[rung+1].dlss() != l[rung].dlss(), now);
         if (next != rung) {
-            if (l[next].dlss() != l[rung].dlss()) modeChanged = now;
-            rung = next; use(l[rung]); changed = now; samples = 0;
+            double average = controller.average();
+            controller.reset(now, l[next].dlss() != l[rung].dlss());
+            rung = next;
+            use(l[rung]);
             SpectralClient.LOG.info("Adaptive preset: {} (GPU {} ms, budget {} ms)", status(false), String.format("%.1f", average), budget);
         }
     }

@@ -248,6 +248,7 @@ struct Vertex {                         // stored light-subpath vertex
                                         // ones and connect to / light-trace the medium ones (offline.cu PtCaustics)
     bool causticScatter;                // surface vertex reached straight from a pure caustic MEDIUM vertex (merged in PT
                                         // tiles with MIS against the connection to that medium vertex; 1/dVCM = its area pdf)
+    bool water;                         // medium collision in water (uses existing padding)
     int band;                           // 0: all wavelengths; 1..NW: a wavelength branch (its own chains in the photon grids)
 };
 struct State {
@@ -687,13 +688,19 @@ template<class T,class S,class Sink> void lightSubpath(const T& tracer,const Lig
         if (cfg.useVC || cfg.useVM) {
             Vertex v; v.p=hi.p; v.beta=st.beta; v.sc=hi.sc; v.dVCM=st.dVCM; v.dVC=st.dVC; v.dVM=st.dVM; v.len=st.len;
             v.single=singleWavelength(st.w); v.mergeable=!hi.medium; v.delta=delta; v.caustic=caustic; v.causticScatter=causticScatter; v.band=st.band;
+            v.water=hi.medium && kind(st.media.current)==3;
             sink.vertex(v);
         }
 #ifdef SPECTRALGI_OPTIX
         // Path-traced tiles with caustic merging: the camera seeing a pure caustic MEDIUM vertex straight (camera ->
         // medium -> specular chain -> small light) is shared by light tracing and the path tracer's own camera path,
         // MIS (balance) with the path tracer's k samples per pixel (ptCausticSplat / PtCaustics::sunWeight).
-        if (caustic && hi.medium && OFF.ptCaustics && !(OFF.ptcOff&1)) { Splat s; float wl=0.f; if (connectCamera(tracer,cam,st,hi,cfg,s,true,&wl)) ptCausticSplat(s,wl); }
+        // The camera beam owns this class exclusively when active in water.
+        if (caustic && hi.medium && OFF.ptCaustics && !(OFF.ptcOff&1) &&
+            !(kind(st.media.current)==3 && cameraWaterBeam())) {
+            Splat s; float wl=0.f;
+            if (connectCamera(tracer,cam,st,hi,cfg,s,true,&wl)) ptCausticSplat(s,wl);
+        }
 #endif
         scattered=true;
         afterCausticMedium=caustic && hi.medium;
