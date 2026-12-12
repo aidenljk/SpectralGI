@@ -25,7 +25,7 @@ Source: `outputs/SpectralGI` (native/ = OptiX device + JNI host, src/ = Fabric 1
 Game instance: `outputs/Spectral-1.21.1` (Launch.ps1). Backup of pre-lighting-rework source: `work/backup-before-lighting`.
 Backup before the review-3 fixes (2026-11-26): `work/backup-before-review3` (native, java, tools, assets).
 No git on this machine. Python is not on PATH; use
-`C:\Users\ROG\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe`.
+`%USERPROFILE%\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe`.
 JDK: `C:\Program Files\Java\jdk-25.0.5.0.3`. Scripts need `powershell -NoProfile -ExecutionPolicy Bypass`.
 
 ## Build (from outputs/SpectralGI)
@@ -1244,3 +1244,20 @@ the same DLSS RR feature (DLAA) as the real-time path instead of OIDN, which fla
   rendered at 256 s. Final budgets: cathedral 256, harbour 256, grotto 512, sakura 480 s per 2560x1440 frame; grotto
   and sakura split over 3 / 4 GPUs (FIRST / frame count, raw frames rsynced to one host, `merge.sh` runs RR + encode).
 - `edit-promo.py`: five shots, title "When light takes shape" / "当光拥有了形状".
+
+### 2026-12-12: forest light, frame pacing and underwater estimates
+
+- Forests: use leaf transmission in metering, face-anchored cutouts and a surface-distance fade. Keep the
+  occlusion depth separate from that fade. Test against the sky captured before terrain, not another copy
+  of the trees. Reproject a single unblended frame only on small pure turns. See `docs/validation.md` for
+  matched camera tracks, limitations at short trace radii and the remaining cost of the OptiX fallback.
+- Real-time Adaptive measures GPU time, not the offline estimator variance. Bound the timing influence of
+  stalls, count actual misses, and limit queued tracing to one frame by default. Measure frame pacing on
+  matching stretches of a flight without screenshots; screenshot readback alone changes frame time.
+- Offline Adaptive: measuring passes advance the random stream, not the image count. Non-merging BPT draws
+  a fresh shared packet even on measuring passes. Compare at fixed image counts for the accumulation result.
+- Consistent PT tiles in water gather caustic photons along the camera segment. A separate plane test in
+  the surface mergers fixes an overbright stair riser. Comparing two seeds did not reveal this shared bias;
+  independent PT and BDPT did. PRISM records the corrected arms, references and measurement protocol.
+- `tools/promo/showcase/films.py` edits the five graded shots and the bilingual walkthrough. It avoids the
+  discontinuous waterline and draws the comparisons from raw renders and a 900-frame flight.

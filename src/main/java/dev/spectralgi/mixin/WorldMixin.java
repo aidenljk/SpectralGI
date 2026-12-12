@@ -26,6 +26,14 @@ abstract class WorldMixin {
 
     @Inject(method = "method_22710", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/class_761;method_3251(Lnet/minecraft/class_1921;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V",
+            ordinal = 0), remap = false)
+    private void spectralgi$sky(RenderTickCounter tick, boolean outline, Camera camera,
+            GameRenderer renderer, LightmapTextureManager lightmap, Matrix4f view, Matrix4f projection, CallbackInfo ci) {
+        SpectralClient.beforeTerrain(camera);
+    }
+
+    @Inject(method = "method_22710", at = @At(value = "INVOKE",
+            target = "Lnet/minecraft/class_761;method_3251(Lnet/minecraft/class_1921;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V",
             ordinal = 2, shift = At.Shift.AFTER), remap = false)
     private void spectralgi$terrain(RenderTickCounter tick, boolean outline, Camera camera,
             GameRenderer renderer, LightmapTextureManager lightmap, Matrix4f view, Matrix4f projection, CallbackInfo ci) {

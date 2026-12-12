@@ -86,6 +86,17 @@ final class MoreScreen extends Screen {
                    Settings.put("shaderPackStrength", ShaderPost.strength);
                });
         y += row;
+        toggle(left, y, column, () -> Lang.text("spectralgi.more.aerial", Math.round(CameraFrame.aerialStrength * 100)),
+               () -> {
+                   float[] steps = {0, .04f, .07f, .12f, .20f};
+                   int next = 0;
+                   for (int i = 0; i < steps.length; ++i) if (steps[i] > CameraFrame.aerialStrength) { next = i; break; }
+                   CameraFrame.aerialStrength = steps[next];
+                   Settings.put("aerialStrength", CameraFrame.aerialStrength);
+               });
+        toggle(right, y, column, () -> Lang.text("spectralgi.more.exposure_lock", ScreenTexts.onOrOff(CameraFrame.manual > 0)),
+               CameraFrame::lockExposure);
+        y += row;
         statusY = y + 4;
         y += 14;
         addDrawableChild(ButtonWidget.builder(ScreenTexts.DONE, b -> close()).dimensions(width / 2 - column / 2, y + row - 20, column, 20).build());

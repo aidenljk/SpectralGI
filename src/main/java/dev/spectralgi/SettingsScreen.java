@@ -15,7 +15,7 @@ final class SettingsScreen extends Screen {
     private static final int[] QUALITY = {-1, 0, 1, 2, 3, 5};
     private static final String[] QUALITY_KEYS = {"performance", "balanced", "quality", "ultra_performance", "", "dlaa"};
     private static final String[] DENOISERS = {"off", "optix", "dlss"};
-    private static final float[] HAZE = {0, .004f, .01f, .02f, .05f};
+    private static final float[] HAZE = {0, .001f, .002f, .004f, .01f, .02f, .05f};
     private static final int ROWS = 9, TITLE = 20, STATUS = 16;
     private int ROW = 24;                     // shrinks to 20 on short screens (9 rows fit 720p at GUI scale 3)
     private final java.util.List<Runnable> refresh = new java.util.ArrayList<>();
@@ -68,8 +68,8 @@ final class SettingsScreen extends Screen {
         free(left, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.haze", CameraFrame.haze == 0 ? ScreenTexts.OFF
                        : Text.literal(String.format("%.3f", CameraFrame.haze))),
                () -> { CameraFrame.haze = next(HAZE, CameraFrame.haze); Settings.put("haze", CameraFrame.haze); });
-        free(right, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.exposure", String.format("%+.1f", CameraFrame.ev)),
-               () -> { CameraFrame.ev = CameraFrame.ev >= 2 ? -2 : CameraFrame.ev + .5f; Settings.put("exposure", CameraFrame.ev); });
+        free(right, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.exposure", String.format("%+.2f", CameraFrame.ev)),
+               () -> CameraFrame.stepExposure(hasShiftDown()));
         y += ROW;
         option(left, y, column, () -> dev.spectralgi.Lang.text("spectralgi.settings.reference", ScreenTexts.onOrOff(SpectralClient.reference)),
                () -> { SpectralClient.reference = !SpectralClient.reference; Settings.put("reference", SpectralClient.reference); });
@@ -117,7 +117,9 @@ final class SettingsScreen extends Screen {
         Presets.preset = Presets.Preset.BALANCED; Settings.remove("preset");
         SpectralClient.denoiser = 2; SpectralClient.dlssQuality = -1; SpectralClient.bounces = 5; SpectralClient.flags = 7;
         SpectralClient.reference = false; SpectralClient.neuralCache = false; CameraFrame.haze = 0; CameraFrame.ev = 0;
-        for (String key : new String[]{"denoiser", "dlssQuality", "bounces", "flags", "reference", "neuralCache", "haze", "exposure"})
+        CameraFrame.manual = 0; CameraFrame.aerialStrength = CameraFrame.DEFAULT_AERIAL;
+        for (String key : new String[]{"denoiser", "dlssQuality", "bounces", "flags", "reference", "neuralCache", "haze", "exposure",
+                                       "manualExposure", "aerialStrength"})
             Settings.remove(key);
     }
 

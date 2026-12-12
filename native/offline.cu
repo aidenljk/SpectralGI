@@ -118,13 +118,8 @@ SG void addFiltered(F4* img,float x,float y,V c) {
     bidir::filteredSplat(x,y,params.width,params.height,[&](int i,int j,float w) { if (pixelMode(i,j)==1) addImage(img,float(i),float(j),c*w); });
 }
 struct ImageSplats { void splat(const bidir::Splat& s) { addFiltered(BI.image,s.x,s.y,finite3(s.rgb)); } };
-// One wavelength packet per iteration (shared by its light and camera paths, so connections and merges see one
-// spectrum). Successive iterations follow a randomly shifted golden-ratio sequence: each packet is still uniformly
-// distributed (unbiased), but the packets of consecutive iterations stratify the spectrum instead of clustering
-// (independent packets gave the whole image a per-iteration colour cast that averaged out only as 1/sqrt(n)).
 SG Wavelengths iterationWavelengths() {
-    const unsigned g=hash32(BI.seed^0x51ed270bu)+unsigned(BI.iteration)*2654435769u;
-    return sampleWavelengths(float(g>>8)*(1.f/16777216.f));
+    return sampleWavelengths(bidir::packetSample(BI));
 }
 
 // BPT: one light subpath (a reservoir of 16 connectable vertices) and one camera subpath per pixel; splats go to the image.
@@ -313,7 +308,7 @@ struct GridMerger {
                 int vx,vy,vz; cellOf(lv.p,vx,vy,vz);
                 if (vx!=cx || vy!=cy || vz!=cz) continue;
                 const V d=lv.p-hi.p;
-                if (dot3(d,d)>cfg.radius2) continue;
+                if (!bidir::onMergeDisk(d,cfg.radius2,hi.sc.bsdf.ng,lv.sc.bsdf.ng)) continue;
                 if (OFF.maxDepth>0 && st.len+lv.len>OFF.maxDepth+1) continue;      // same length rule as the CPU merge
                 const V wl=lv.sc.wo;
                 const SpecEval e=bidir::evalDirS(hi.sc,hi.sc.wo,wl,st.w);
@@ -424,7 +419,7 @@ template<bool RC> struct PtCausticsT {
                 const int vx=int(floorf((lv.p.x-BI.gridLo[0])*s)), vy=int(floorf((lv.p.y-BI.gridLo[1])*s)), vz=int(floorf((lv.p.z-BI.gridLo[2])*s));
                 if (vx!=cx || vy!=cy || vz!=cz) continue;
                 const V d=lv.p-p;
-                if (dot3(d,d)>r2) continue;
+                if (!bidir::onMergeDisk(d,r2,v.bsdf.ng,lv.sc.bsdf.ng)) continue;
                 if (OFF.maxDepth>0 && depth+1+lv.len>OFF.maxDepth+1) continue;
                 float wgt=1.f;
                 if (!lv.caustic && (OFF.ptcOff&2)) continue;          // diagnostics: those paths back to the path tracer
@@ -457,7 +452,7 @@ template<bool RC> struct PtCausticsT {
         const unsigned nc=mediumCount();
         if (!nc || v.medium) return gray(0.f);          // surface vertices only (see NoPtMerge)
         const bidir::Vertex* vs=static_cast<const bidir::Vertex*>(BI.vertices);
-        const float rad=radiusAt(foot), mis2=PI*rad*rad*float(nc)/float(M);   // the merging partner's radius here
+        const float rad=radiusAt(foot), mis2=(OFF.ptcOff&4)?0.f:PI*rad*rad*float(nc)/float(M);
         V rgb=gray(0.f);
         for (int m=0;m<M;++m) {
             const unsigned j=min(nc-1u,unsigned(random01(seed)*float(nc)));
@@ -665,11 +660,11 @@ extern "C" __global__ void __raygen__reconFold() {
 // Path-traced tile: k guided samples per pixel (k from the tile's allocation). Their MEAN is the pixel's estimate of
 // this iteration, added to the image sums as one sample (one thread per pixel, nothing else writes these pixels in
 // this iteration): every pixel then gets exactly one estimate per image iteration, whatever its tile's mode and k, and
-// the image is the plain average of conditionally unbiased iteration estimates - unbiased for a fixed number of
-// iterations although modes, k and guides are chosen from earlier iterations' samples (averaging all samples instead
+// the image is the plain average of iteration estimates. For conditionally unbiased estimates this is unbiased
+// at a fixed iteration count, even with adaptive modes, k and guides (averaging all samples instead
 // let samples already in the sum change the later sample counts: E[sum/n] != mean, e.g. Bernoulli(.5) + 1 or 4 more
 // samples depending on the first gives .425). The k samples share the iteration's wavelengths, photons and splats; the
-// spread of iteration estimates (sumSq) includes that, the noise statistics stay honest.
+// spread of iteration estimates (sumSq) includes their variation, not finite-radius bias.
 // One launch per sample index j = BI.ptSample over the tiles with k > j (host: tiles sorted by k), ONE sample per thread:
 // running sums in ptScratch (4 per pixel, below), finished by the launch of the pixel's last sample. (All k samples in one thread's loop let threads race into their next sample
 // while others were still deep in the previous one: per-sample cost x1.5-2 with the reconnection.)
@@ -904,7 +899,7 @@ struct SppmDeposit {
                 int vx,vy,vz; cellOf(vp.p,vx,vy,vz);
                 if (vx!=cx || vy!=cy || vz!=cz) continue;
                 const V d=vp.p-hi.p;
-                if (dot3(d,d)>BI.sppmTau[k].w) continue;
+                if (!bidir::onMergeDisk(d,BI.sppmTau[k].w,vp.sc.bsdf.ng,hi.sc.bsdf.ng)) continue;
                 const V phi=bidir::sppmFlux(vp,hi,st);
                 F4* a=BI.sppmPhi+k;
                 atomicAdd(&a->x,phi.x); atomicAdd(&a->y,phi.y); atomicAdd(&a->z,phi.z); atomicAdd(&a->w,1.f);

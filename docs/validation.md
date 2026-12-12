@@ -1,6 +1,65 @@
-# Adaptive rendering and underwater validation
+# Forests, Adaptive rendering and underwater validation
 
-Development build, 12 December 2026. The measurements below use the Windows OptiX backend on an RTX 5060 Laptop GPU. The public release jar predates these changes.
+12 December 2026, Windows, RTX 5060 Laptop GPU. The v0.1.0 download predates these changes. Final test
+jar SHA-256: `f0fb975b43ce5a40196362fa011df442e923c9a2e6cd483ce1723286137c4f7e`. This identifies one
+build, not a reproducible archive hash. The water tables are separate timed runs with the corrected
+surface kernel, not a benchmark of the public binary.
+
+## Real-time forests
+
+The real-time renderer filters the colour of visible leaf texels, anchors cutout coverage to the face
+rather than the frame and groups leaf orientations into sprays. Shadow rays still see the original gaps.
+Leaf metering accounts for transmission. A daylight curve opens deep shade and separates sunlit midtones
+without feeding the curve back into the meter. F7 offers quarter-stop adjustments; More has exposure
+lock and aerial perspective.
+
+Reconstruct the distance fade with the primary surface. A conservative depth for occlusion is a bad
+fog distance: a near twig can darken several distant pixels. The sky behind cutouts is captured before
+terrain, not sampled from a second rasterized tree. The far field and the compositor use the same depth
+test to avoid sky pinholes. Static display history has a minimum update weight of 1/8. A small pure
+rotation reads the previous **unblended** frame. Translation and zoom do not use this filter. OptiX
+without RR estimates coverage with eight extra visibility rays only at silhouettes and meters once.
+
+The baseline is the v0.1.0 release with only `Benchmark.class` replaced for matching instrumentation.
+Custom, 7 chunks, 12 bounces, cache on, flags 1, 2560 x 1600 output, 853 x 533 internal, DLSS RR unless
+noted. World time 3400, animation time 12, 260 measured frames per view. Each row compares the last N
+consecutive screenshots. The tests reject frame gaps, unexpected camera movement and resolution changes.
+
+| View / crop (left, top, right, bottom) | N | Release edge MAD | Development edge MAD |
+| --- | ---: | ---: | ---: |
+| Still, distant pines (1730,630,2140,960) | 32 | 10.43 | 0.46 |
+| Pan 4 degrees/s, pines (1400,630,1750,920) | 32 | 14.96 | 1.65 |
+| Pan 1 degree/s, leaves (62,20,1320,645) | 32 | 1.89 | 1.23 |
+| Still, same leaf crop | 32 | 0.72 | 0.21 |
+| Backlit crown, full | 32 | 1.59 | 0.33 |
+| Pan 1 and tilt -1.6 degrees/s, full | 32 | 4.32 | 1.77 |
+| Forest from above, full | 32 | 1.89 | 0.34 |
+| Pine pan, trace capped at 5 chunks | 24 | 14.99 | 8.76 |
+| Pine pan, OptiX instead of RR | 16 | 29.10 | 10.65 |
+
+MAD here is mean absolute difference of 8-bit display luma on edges, **not** motion in pixels.
+Both images are warped half a step using the logged camera, not optical flow. The sum of absolute
+horizontal and vertical two-pixel differences must exceed 40 in the midpoint image. Full views exclude
+an 18-pixel border. The host-copy fallback measured 10.62 on the same pine pan (no RR). Both fallback
+paths still shimmer more than RR with automatic radius. Section uploads can change the scene.
+
+In the final under-canopy pan frame the fraction of the leaf crop below 16 fell from 20.33% to 7.95%;
+above 226 it fell from 0.81% to 0.38%. Mean luma in shade was 65.6 vs 128.5 on the sunlit side. Leaf
+gradient also fell from 17.98 to 13.72. Lower edge error alone is not proof of sharper detail; in a
+shaded ground crop (1010,994,2010,1570) edge MAD actually rose from 0.82 to 0.89.
+
+To repeat on a private stationary spectator view, use `-Dspectralgi.qaBackground=true` with
+`pauseOnLostFocus:false`, `-Dspectralgi.qaWorldTime=3400`, `-Dspectralgi.qaTime=12`,
+`-Dspectralgi.qaBurst=32`, `-Dspectralgi.qaPan=4` and `-Dspectralgi.qaTilt=0` in the QA launcher.
+Burst turns advance at a fixed 1/60 s per rendered frame. The ridge and pan start at
+`988.5 116 835.5 330 19`, the leaf view at `1002.5 69 853.5 343 1` (x y z yaw pitch).
+The world is not distributed. The following tools use Python, NumPy and Pillow:
+
+```powershell
+python "$repo/tools/qa/burst.py" $pan --track 330 19 4 0 --crop 1400 630 1750 920
+python "$repo/tools/qa/burst.py" $canopy --track 343 1 1 0 --crop 62 20 1320 645
+python "$repo/tools/qa/flight.py" $oldCustom $custom $oldAdaptive $adaptive $auto --ticks 10 210
+```
 
 ## Why the water sparkled
 
@@ -19,12 +78,49 @@ The [protocol](https://github.com/aidenljk/PRISM/blob/main/bench/reef.md) gives 
 
 | Water dispersion | Time per seed | Seed pairs | Paired relative MSE, control | Beam and budget | Mean Y change |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Off | 22 s | 2 | 0.13995 | 0.02798 | −0.38% |
-| On | 18 s | 1 | 0.39566 | 0.06384 | +0.58% |
+| Off | 22 s | 2 | 0.14791 | 0.03022 | −0.36% |
+| On | 18 s | 1 | 0.34392 | 0.07086 | +0.27% |
 
-Raw 480 × 270 linear RGB, strict transport, volumes enabled, no denoising or manifold sampling. The reduction of 80.0% and 83.9% measures variation between seeds. The view and first pair were used for tuning. The change combines the beam, photon floor and starting radius. A common bias cancels in the difference. Regional luminance shifts on a 4 × 3 grid ranged from −3.3% to +0.9% and −1.5% to +4.6% respectively. No general speedup follows.
+Raw 480 × 270 linear RGB, strict transport, volumes enabled, no denoising or manifold sampling. The
+79.6% and 79.4% reductions measure variation between seeds. The view and first pair were used for
+tuning. Both arms reject photons on other planes. The change combines the beam, photon floor and
+starting radius. Regional luminance shifts on a 4 × 3 grid ranged from −2.6% to +0.5% and −2.5% to
++3.8% respectively. A common bias cancels in the difference. No general speedup follows.
+
+## Why the steps glowed
+
+In a second view at noon, switching off the beam did **not** fix an overbright wall. A radius test in
+three dimensions admitted photons from a horizontal tread on a vertical riser. The wrong receiver's
+grazing cosine magnified their contribution. Surface mergers now also require aligned geometric planes:
+absolute normal dot product above 0.9999 and normal separation below 0.001 blocks. Opposite orientations
+are allowed for transmission. This does not restore missing kernel area at an edge.
+
+| Estimator | Mean linear Y | Row 2, column 4 of 4 x 3 |
+| --- | ---: | ---: |
+| Legacy beam, distance only, 2 x 22 s | 0.881148 | 2.076498 |
+| Corrected control, 2 x 22 s | 0.577138 | 0.450418 |
+| Corrected beam, 2 x 22 s | 0.577023 | 0.449669 |
+| Independent PT, 60 + 60 + 120 s | 0.579575 | 0.445410 |
+| Independent BDPT, 90 s | 0.582281 | 0.456089 |
+
+The three PT means are pooled by sample count (9595, 9612, 17987), not elapsed time. The corrected
+beam is 0.44% below pooled PT overall; individual regions differ by -3.3% to +1.3%. References are
+noisy. The paired statistic fell from 0.008741 to 0.004298 **between the two corrected arms**.
+See [noon.csv](https://github.com/aidenljk/PRISM/blob/main/bench/results/noon.csv).
 
 ## Checks and limits
+
+The GPU's non-merging Adaptive mode now draws a fresh shared wavelength packet for each BPT pass,
+including measurements. A single shift of a regular sequence gave the right marginal distribution
+but made future packets predictable from past ones. Merging retains the shifted sequence. Only
+conditionally unbiased estimates averaged over a fixed number of image iterations inherit the
+unbiasedness result. A time or noise stop is not such a count; a finite kernel is not such an estimate.
+The production allocator uses fixed-point updates with hysteresis, not an exact optimization.
+
+Cold automatic Adaptive first measures 4 bidirectional and 16 path-traced passes. The queue keeps
+the stream index separate from the image count, including at zero. A one-iteration photo used to
+finish with an empty EXR. Cold consistent and non-merging runs and forced BPT and PT runs each
+produced one finite, non-black image estimate. A checkpoint restores sums and indices, not guides.
 
 `AdaptiveTest` now defaults to an independent reference seed. Previously the PT candidate could share its entire sample prefix with the reference. For a reproducible reference workload, run the following from an empty directory with absolute jar and repository paths, once with each control setting.
 
@@ -36,29 +132,75 @@ foreach ($mask in 0,16) {
 Remove-Item Env:SPECTRALGI_PTC_OFF
 ```
 
-The synthetic pool looks down at a nearby floor. Its 120000-sample PT reference remains noisy. With the beam, consistent Adaptive completed 343 iterations against 885 for the control. Relative MSE against this reference was 7.809 and 7.821 respectively, using the test's luminance statistic. The means of all three channels were within 0.7% of the reference. The extra work brought little benefit in this view. Investigate a pilot measuring the visible water length and uncertainty before increasing the light floor in short views. The pool and reef statistics have different definitions.
+The synthetic pool looks down at a nearby floor. Its 120000-sample PT reference remains noisy. Consistent
+Adaptive completed 437 image iterations with the beam and 475 without. Relative MSE against this reference
+was 7.800 and 7.798 respectively. The three channel means were within 0.7% of the reference in both arms.
+The extra work brought little benefit here. The pool statistic uses luminance against PT, **not** differences
+between two RGB renders. In the room, equal-time relMSE was 0.00501 for PT, 0.00321 for consistent Adaptive
+and 0.00295 for non-merging Adaptive. These are single runs, not a ranking across scenes.
 
-The production OptiX optics checks passed. Checkpoint testing resumed twice and finished at 680 samples. Review3Test used a film shift of (+0.3, −0.2) pixels. The largest observed channel discrepancy versus PT was 1.12% in the red channel of an underwater MLT case. These are finite runs. ReconTest and SplitTest also ran as smoke checks. See the [beam checks](https://github.com/aidenljk/PRISM/blob/main/bench/beam_check.py) for an independent geometry and sampling test.
+`OpticsCheck` passed. `CheckpointTest` resumed at 136 and 306 image iterations and finished at 680.
+`Review3Test` with film shift (+0.3, -0.2) had a largest channel difference of 0.56% vs PT across its
+BDPT, VCM and MLT cases. A shorter separate PPM check reached 1.51%. See the independent
+[beam checks](https://github.com/aidenljk/PRISM/blob/main/bench/beam_check.py) and
+[`tests/native/probe.cpp`](../tests/native/probe.cpp) for support and plane tests.
 
 ## Real-time preset
 
-The game preset uses GPU frame time, separately from offline estimator selection. Six warm-up frames are ignored. Twelve consecutive measurements above 135% of budget can trigger a downgrade after half a second. A change of DLSS resolution still waits at least two seconds under sustained overload. Ordinary decisions require 45 frames and three seconds. Upgrades retain 15% headroom and a 30-second block on a failed level.
+The game preset chooses path depth and resolution, **not** the offline estimator. The controller skips
+six warm-up timings, bounds a single timing at three budgets and checks actual misses in a 32-frame window.
+Twelve consecutive samples over 135% of budget allow a downgrade after 0.5 s. Resolution changes wait at
+least 2 s for urgent, 3 s for sustained and 10 s for marginal overload. An upgrade requires 15% headroom.
+A failed rung is blocked for 30 s. DLSS Auto shares the timing rules; the non-DLSS path has its own scaler.
 
 ```powershell
-javac -d $out "$repo/src/main/java/dev/spectralgi/FrameBudget.java" "$repo/tests/FrameBudgetTest.java"
-java -cp $out dev.spectralgi.FrameBudgetTest
+javac -cp $jar -d $out "$repo/tests/FrameBudgetTest.java" "$repo/tests/ResolutionTest.java"
+java -cp "$out;$jar" dev.spectralgi.FrameBudgetTest
+java -cp "$out;$jar" dev.spectralgi.ResolutionTest
 ```
 
-The deterministic controller test stepped down at 540 ms for a 30 ms input and 15 ms budget. It covers resize cooldown, invalid samples, a single stall and upgrade blocking. Game FPS, DLSS history resets and frame pacing still need a live traversal.
+At a 15 ms budget a single 250 ms stall near the limit kept the 1280-pixel width. A sustained
+sequence of 250 ms frames used to be ignored as outliers; the scaler now stepped down to 1056.
+
+### In-game frame pacing
+
+`tools/instance/create_flight.py`, `-Dspectralgi.qaFlight=true`, 900 frames per run, no screenshot burst.
+The rows use only the same 160 blocks, server ticks [10,210), about 10 s each. Same display and render
+distance as the forest captures, CUDA/GL. Widths are measured inside the segment. P50 and P95 are nearest ranks in ms.
+
+| Run | Width | Frames | Missed ticks | FPS | Wall P50 / P95 | GPU P50 / P95 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Release Custom | 853 | 770 | 0 | 76.91 | 11.28 / 28.74 | 11.81 / 13.03 |
+| Development Custom | 853 | 683 | 0 | 68.43 | 14.01 / 20.20 | 11.60 / 14.07 |
+| Release Adaptive | 1280 then 853 | 549 | 1 | 54.89 | 16.85 / 40.90 | 16.78 / 19.13 |
+| Development Adaptive | 853 | 673 | 0 | 67.31 | 14.31 / 20.53 | 11.74 / 14.46 |
+| Development Custom, DLSS Auto | 853 | 684 | 0 | 68.52 | 14.07 / 20.17 | 11.58 / 14.19 |
+
+The new default limits queued tracing to one frame. Custom traded average throughput for shorter long
+frames. The release preset stayed at 1280 for 360 measured frames; the new preset had already stepped down
+in warm-up. This is **not** a same-quality speedup. The GPU budget is not a wall-time guarantee. The film's
+chart uses the full 900-frame Adaptive run, including the parts outside the matched segment.
 
 ## Film masters
 
-Use Python 3, NumPy and FFmpeg with libass and libx264. The design uses Segoe UI, Georgia, Consolas and Microsoft YaHei UI. Supply graded 24 fps ProRes files named harbor-glide.mov, harbor-village.mov, cathedral-nave.mov, grotto-push.mov and sakura-stream.mov. The edit assumes a repaired frame 154 in the stream clip. The cuts skip the stream surface jump in both films. The showcase also cuts around grotto occlusions. The walkthrough uses diagrams over prior footage. It is illustrative and is separate from the reef experiment.
+Supply graded 2560 x 1440, 24 fps BT.709 ProRes files named `harbor-glide.mov`, `harbor-village.mov`,
+`cathedral-nave.mov`, `grotto-push.mov` and `sakura-stream.mov`. The stream source has its isolated
+frame 154 flash repaired from its two graded neighbours. The edit avoids the jump at 128, uses moving
+handles on either side of the waterline and cuts around grotto occlusions. Python 3.10+, NumPy 1.22+,
+Pillow 10+, FFmpeg with libx264 and the local fonts named in
+[`plates.py`](../tools/promo/showcase/plates.py) are required. Fonts and original shots are not bundled.
 
 ```powershell
-foreach ($cut in 'film','zh','en') {
-    python "$repo/tools/promo/showcase/films.py" $clips $out $cut
+$edit = "$repo/tools/promo/showcase/films.py"
+python $edit $clips $out film --web $web
+foreach ($cut in 'zh','en') {
+    python $edit $clips $out $cut --reef $reef --noon $noon --flight $adaptive --web $web
 }
 ```
 
-The script synthesizes the score and writes titles and a stereo master alongside each MP4. The default is 2560 × 1440 at 24 fps. The showcase runs 32 seconds and each walkthrough runs 44 seconds.
+`$reef` and `$noon` are the parent directories in the PRISM protocol. Include `legacy-beam` and the
+three PT runs in `$noon`. `$adaptive` holds `frames.csv` and `minecraft.png` for the 900-frame flight.
+The walkthrough distinguishes ray diagrams, seed-difference heatmaps (not estimator assignments),
+linear EXR measurements and a GPU-time trace over the final still. Reproducing the exact film requires
+these private inputs. The script synthesizes the stereo score, titles and posters. The showcase runs
+32 s, each walkthrough 44 s. Omit `--web` for masters only; the site copies are 1080p with chapter keyframes.

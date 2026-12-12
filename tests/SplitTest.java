@@ -50,6 +50,7 @@ public final class SplitTest {
                 int id = Integer.parseInt(spec.trim());
                 float clamp = Float.parseFloat(System.getProperty("clamp", "0"));
                 float[] s = {0, 3, 1, 1, 0, 8, 0, disp ? 1 : 0, 0, clamp < 0 ? 0 : 1, 0, 0, 1, 0, .012f, .5f, id == 0 ? 0 : clamp, 7, id, .05f, .75f, .3f, 0, under ? 3 : 0, 0, merging};
+                if (id == 0) s[17] = 4789; // independent PT reference
                 NativeBridge.offlineBegin(W, H, s, c, null, true);
                 long t0 = System.nanoTime(); int it = 0;
                 long budget = id == 0 ? 2L * ms : ms;
@@ -59,11 +60,15 @@ public final class SplitTest {
                 double[] r = new double[3], e = new double[3]; int n = 0;
                 double relMse = 0;
                 for (int y = H / 5; y < H - H / 5; y++) for (int x = W / 5; x < W - W / 5; x++, ++n) {
-                    int i = 4 * (y * W + x); double cnt = Math.max(1, m2[i + 3]), w = Math.max(1e-9f, img[i + 3]);
+                    int i = 4 * (y * W + x); double cnt = m2[i + 3], w = img[i + 3];
+                    if (!(w > 0 && cnt >= 2 && Double.isFinite(w) && Double.isFinite(cnt)))
+                        throw new AssertionError(names[id] + ": insufficient samples for variance");
                     double lum = 0, var = 0;
                     for (int k = 0; k < 3; ++k) {
                         double mean = img[i + k] / w; r[k] += mean;
-                        double v = Math.max(0, m2[i + k] / cnt - mean * mean) / Math.max(1, cnt - 1);
+                        if (!Double.isFinite(mean) || !Float.isFinite(m2[i + k]) || m2[i + k] < 0)
+                            throw new AssertionError(names[id] + ": invalid image or second moment");
+                        double v = Math.max(0, m2[i + k] / cnt - mean * mean) / (cnt - 1);
                         e[k] += v;
                         double yk = k == 0 ? .2126 : k == 1 ? .7152 : .0722; lum += yk * mean; var += yk * v;
                     }

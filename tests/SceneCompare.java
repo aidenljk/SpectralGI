@@ -19,14 +19,19 @@ public final class SceneCompare {
     static double[][] regions(Path exr, int w, int h) throws Exception {
         byte[] all = Files.readAllBytes(exr);
         long rowBytes = 8L + 12L * w, first = all.length - rowBytes * h;
+        if (w < GX || h < GY || first <= 0) throw new IllegalArgumentException("Invalid image size for " + exr);
         ByteBuffer b = ByteBuffer.wrap(all).order(ByteOrder.LITTLE_ENDIAN);
         double[][] s = new double[GX * GY + 1][3]; int[] n = new int[GX * GY + 1];
         for (int y = 0; y < h; ++y) {
             int base = (int)(first + y * rowBytes + 8);
+            if (b.getInt(base - 8) != y || b.getInt(base - 4) != 12 * w)
+                throw new IllegalArgumentException("Expected uncompressed FLOAT B/G/R scanlines: " + exr);
             int ry = Math.min(GY - 1, y * GY / h);
             for (int x = 0; x < w; ++x) {
                 int r = ry * GX + Math.min(GX - 1, x * GX / w);
                 float bl = b.getFloat(base + 4 * x), g = b.getFloat(base + 4 * (w + x)), rd = b.getFloat(base + 4 * (2 * w + x));
+                if (!Float.isFinite(bl) || !Float.isFinite(g) || !Float.isFinite(rd))
+                    throw new AssertionError("Non-finite pixel at " + x + "," + y + " in " + exr);
                 for (int k : new int[]{r, GX * GY}) { s[k][0] += rd; s[k][1] += g; s[k][2] += bl; n[k]++; }
             }
         }
@@ -68,7 +73,13 @@ public final class SceneCompare {
                 job.id = "cmp-" + spec.replace(':', '-').toLowerCase(); job.scene = scene; job.settings = OfflineSettings.load(p);
                 long t0 = System.nanoTime();
                 RenderQueue.renderPhoto(job);
+                if ("ADAPTIVE".equals(p.getProperty("mode")) && "GPU".equals(p.getProperty("devices"))
+                        && (NativeBridge.offlinePasses() < 1 || NativeBridge.offlinePasses() != job.samples))
+                    throw new AssertionError("Adaptive reported " + job.samples + " iterations, accumulated " + NativeBridge.offlinePasses());
                 double[][] r = regions(Path.of("spectralgi/renders/" + job.id + "/beauty.exr"), w, h);
+                double[] mean = r[GX * GY];
+                if (!(mean[0] > 0 || mean[1] > 0 || mean[2] > 0))
+                    throw new AssertionError(spec + ": empty comparison image");
                 if (ref == null) ref = r;
                 print(String.format("%s %d it %.0fs", spec, job.samples, (System.nanoTime() - t0) * 1e-9), r, ref);
             }

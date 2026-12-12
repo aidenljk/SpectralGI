@@ -317,7 +317,7 @@ public final class RenderQueue {
     /**
      * State of a paused photo job (renders/<id>/checkpoint.bin): the GPU + CPU sums, AOV sums, pass count, iteration
      * index and render time. Resuming adds new, independent samples (seeds continue from the iteration index) to the
-     * same sums, so the result equals an uninterrupted run of the same length.
+     * same sums. Adaptive retrains its guides, so decisions need not match an uninterrupted run.
      */
     static final class Checkpoint {
         static final int MAGIC = 0x53474350, VERSION = 2;       // 2: + CPU passes (1 is still read)
@@ -426,7 +426,11 @@ public final class RenderQueue {
                 try { Thread.sleep(1000); } catch (InterruptedException e) { break; }
             }
             ++pass;
-            if (gpu && bidirectional) pass = Math.max(1, NativeBridge.offlinePasses());      // MLT: mutations per pixel
+            if (gpu && bidirectional) {
+                // Zero is meaningful during Adaptive warm-up, even for a one-iteration photo.
+                pass = NativeBridge.offlinePasses();
+                if (!s.adaptive) pass = Math.max(1, pass);  // MLT: mutations per pixel
+            }
             if (cpu && !gpu) pass = Math.max(pass - 1, NativeBridge.offlineCpuPasses());
             job.samples = pass;
             double seconds = (System.nanoTime() - start) * 1e-9;
@@ -434,8 +438,11 @@ public final class RenderQueue {
             // a time limit stops only once the image has samples: Adaptive's measuring iterations (20 at a cold start or
             // a cinema frame that decides again) never enter the image, and a short cinema frame (1 s per frame previews)
             // used to end inside them as a black frame (also the next frames: the warm start needs finished decisions)
-            if (s.timeLimit > 0 && seconds >= s.timeLimit && (!(gpu && s.adaptive) || NativeBridge.offlinePasses() > 0
-                    || seconds >= 10 * s.timeLimit + 60)) done = true;
+            if (s.timeLimit > 0 && seconds >= s.timeLimit) {
+                if (!(gpu && s.adaptive) || pass > 0) done = true;
+                else if (seconds >= 10.0 * s.timeLimit + 60)
+                    throw new IllegalStateException("Adaptive timed out before the first image iteration");
+            }
             job.seconds = seconds;
             // Error estimates (and the error threshold): GPU and CPU accumulations together (CPU integrators keep
             // their own sums), every 2 s (also the live preview); the threshold counts from 16 passes on.
@@ -630,22 +637,26 @@ public final class RenderQueue {
     /** Effective parameters of a render (what the estimator actually used, not only what was requested). */
     static String manifest(SceneSnapshot scene, Accumulation acc, int w, int h, OfflineSettings s) {
         boolean pt = !s.adaptive && (s.integrator == OfflineSettings.Integrator.PATH || s.integrator == OfflineSettings.Integrator.BRANCHED);
-        boolean merging = s.adaptive ? s.adaptiveMerging : s.integrator == OfflineSettings.Integrator.VCM || s.integrator == OfflineSettings.Integrator.PPM
+        boolean merging = s.adaptive ? s.usesAdaptiveMerging() : s.integrator == OfflineSettings.Integrator.VCM || s.integrator == OfflineSettings.Integrator.PPM
                 || s.integrator == OfflineSettings.Integrator.SPPM;
-        Object integratorName = s.adaptive ? "ADAPTIVE (" + (s.adaptiveMerging ? "consistent: guided PT / BPT / VCM" : "unbiased: guided PT / BPT") + ")" : s.integrator;
+        Object integratorName = s.adaptive ? "ADAPTIVE (" + (merging ? "consistent: guided PT / BPT / VCM" : "unbiased: guided PT / BPT") + ")" : s.integrator;
         StringBuilder b = new StringBuilder();
         java.util.function.BiConsumer<String, Object> put = (k, v) -> b.append(k).append('=').append(v).append('\n');
         put.accept("estimator", s.estimator());
         put.accept("integrator", integratorName);
+        put.accept("seed", s.seed);
         if (s.adaptive) {
             String a = NativeBridge.offlineAdaptive();
             put.accept("adaptive", a == null || a.isEmpty() ? "no GPU iterations" : a);
+            if (s.adaptiveForce != 0) put.accept("adaptive_force", s.adaptiveForce);
+            if (acc.gpu()) put.accept("adaptive_shared_packet", merging ? "shifted golden ratio" : "fresh per BPT iteration");
             put.accept("adaptive_rules", "per 16x16 tile per iteration one technique set (guided path tracing with k samples, or guided"
                     + " bidirectional: VCM, or connections + light tracing when unbiased), fixed from finished iterations only; MIS over the"
                     + " pixel's own set; consistent setting: path-traced pixels hand the paths whose last non-delta vertex is followed by"
                     + " specular events and a small light to photon estimators of the shared light pass (merging; connections and light"
                     + " tracing of medium photons with MIS, or a camera beam in water), a partition by that vertex; guides frozen during an iteration, defensive"
-                    + " BSDF mixture >= 0.5 with a uniform floor; measuring iterations stay out of the image; samples averaged per pixel");
+                    + " BSDF mixture >= 0.5 with a uniform floor; measuring iterations stay out of the image; equal weight per image iteration"
+                    + " after averaging the tile's samples; fixed-count guarantees do not cover time or error stops");
         }
         put.accept("devices_requested", s.devices);
         put.accept("gpu_used", acc.gpu());
@@ -654,8 +665,8 @@ public final class RenderQueue {
         put.accept(pt ? "cpu_samples_per_pixel" : "cpu_iterations", acc.cpuPasses());
         put.accept("seconds", String.format(java.util.Locale.ROOT, "%.1f", acc.seconds()));
         put.accept("resolution", w + "x" + h);
-        put.accept("strict", s.strict);
-        put.accept("max_depth", s.strict || s.maxDepth == 0 ? "none (Russian roulette)" : s.maxDepth);
+        put.accept("strict", s.adaptive || s.strict);
+        put.accept("max_depth", s.adaptive || s.strict || s.maxDepth == 0 ? "none (Russian roulette)" : s.maxDepth);
         put.accept("roulette_from_depth", s.rrDepth);
         put.accept("pixel_filter", s.filterRadius > .5f ? "gaussian radius " + s.filterRadius + " (all integrators)" : "box");
         put.accept("camera_medium", String.format("0x%08x", scene.cameraMedium));

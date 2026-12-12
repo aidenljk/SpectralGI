@@ -4,9 +4,11 @@ package dev.spectralgi;
 final class Resolution {
     private final boolean adaptive = Boolean.parseBoolean(System.getProperty("spectralgi.adaptive", "true"));
     private final double budget = Settings.number("budgetMs", 15, 4, 50);
-    private int ceiling, width, samples;
-    private double average;
+    private final FrameBudget.Timings timings = new FrameBudget.Timings();
+    private int ceiling, width;
     private long changed;
+
+    void reset() { width = 0; }  // Next call seeds a fresh window, even if maxWidth didn't change.
 
     int width(int limit, double gpuMs) { return width(limit, Math.min(limit, Math.max(320, Math.round(limit * .55f))), gpuMs); }
 
@@ -17,12 +19,10 @@ final class Resolution {
             ceiling = limit;
             return use(limit, now);
         }
-        if (!adaptive || !(gpuMs > 0 && gpuMs < 150)) return width;
-        ++samples;
-        if (samples < 6) return width;
-        average = samples == 6 ? gpuMs : average * .94 + gpuMs * .06;
-        if (samples < 40 || now - changed < 1_300_000_000L) return width;
-        if (average > budget) {
+        if (!adaptive || !timings.add(gpuMs, budget)) return width;
+        if (timings.samples() < 40 || now - changed < 1_300_000_000L) return width;
+        double average = timings.average();
+        if (timings.over(budget)) {
             int target = (int)(width * Math.max(.77, Math.sqrt(budget / average))) / 32 * 32;
             if (width > minimum) return use(Math.max(minimum, Math.min(width - 32, target)), now);
         } else if (average < budget * .72 && width < limit) {
@@ -33,8 +33,7 @@ final class Resolution {
 
     private int use(int value, long now) {
         changed = now;
-        samples = 0;
-        average = 0;
+        timings.reset();
         width = value;
         return width;
     }

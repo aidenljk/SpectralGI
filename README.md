@@ -7,6 +7,14 @@ photographs and film, in one Fabric mod.
 
 > **Status: v0.1 pre-release.** Minecraft 1.21.1, Fabric Loader, Windows x64, NVIDIA RTX GPUs.
 
+[Watch *After dusk* (32 s)](https://spectralgi.logicneko.com/#films) ·
+[How light travels (44 s)](https://spectralgi.logicneko.com/?film=tech#films) ·
+[Player manual](docs/manual.md)
+
+**On `main`, after the v0.1.0 download:** steadier foliage and distant silhouettes, exposure lock, revised GPU
+frame pacing and an underwater caustic estimator. The [measurements](docs/validation.md) include the frame-rate
+trade-off, an independent check for light leaking between surfaces, and a case where the beam barely helped.
+
 | | |
 | --- | --- |
 | ![Forest lake](docs/images/forest-lake.jpg) | ![Aquarium](docs/images/aquarium-cat.jpg) |
@@ -18,8 +26,9 @@ All images are unretouched offline renders of ordinary Minecraft worlds (1280x72
 ## What it does
 
 **Real time (while you play)**
-- Path-traced sunlight, sky light, emissive blocks and global illumination over the whole render distance, with
-  refraction, total internal reflection, absorption and dispersion in glass, water and ice.
+- Path-traced sunlight, sky light, emissive blocks and global illumination, with refraction, total internal
+  reflection, absorption and dispersion in glass, water and ice. Terrain beyond the traced radius is rasterized
+  and optionally re-lit to match. For fine branches against sky, keep the traced distance on *Auto*.
 - DLSS Ray Reconstruction (DLSS 4.5 model) or the OptiX denoiser; picture presets from Performance to Cinematic and
   an adaptive preset that trades resolution against path depth by what limits the current view.
 - ReSTIR direct and indirect light resampling, an optional neural radiance cache, water caustics, sun glitter.
@@ -38,10 +47,12 @@ All images are unretouched offline renders of ordinary Minecraft worlds (1280x72
   progressive and stochastic photon mapping, Metropolis light transport, on the GPU, on the CPU or on both.
 - **Adaptive**, the default integrator: every image tile runs the estimator that measures best for it (guided path
   tracing with photon-owned caustics, or a guided bidirectional estimator), with sample counts and light paths
-  allocated by measured variance and cost. The image stays unbiased (or consistent, when merging is allowed)
-  whatever the adaptation decides.
-- **Wavelength reconnection**: a camera ray that refracts into water keeps all four wavelengths by reconnecting
-  each one to the same first scattering vertex, which removes most of the colour noise dispersion otherwise adds.
+  allocated by measured variance and cost. At a fixed iteration count, averaging conditionally unbiased estimates
+  preserves unbiasedness. The consistent mode can merge photons, with bias at finite radii. On underwater
+  path-traced tiles it gathers scattered sunlight along the viewing ray.
+- **Wavelength reconnection**: when the camera looks into water from air, eligible paths reconnect the four
+  wavelengths to the same first scattering vertex. This addresses colour noise from dispersion, not the
+  underwater camera's difficulty sampling a refracted light.
 - EXR and PNG output, Open Image Denoise, recorded camera paths with keyframes and a temporal upscaling denoiser.
 
 The two integrator contributions are described, with proofs, in the papers of the companion repository
@@ -101,6 +112,7 @@ with the jar on the class path.
 ## Documentation
 
 - [`docs/manual.md`](docs/manual.md): the player manual ([中文](docs/manual.zh-CN.md)).
+- [`docs/validation.md`](docs/validation.md): forest and flight tests, Adaptive, underwater benchmarks and film commands.
 - [`docs/devlog.md`](docs/devlog.md): the development log with every design decision, measurement and rejected idea.
 - [`AGENTS.md`](AGENTS.md): layout, build and verification notes for contributors and coding agents.
 - [PRISM](https://github.com/aidenljk/PRISM): the papers on the Adaptive integrator and on wavelength reconnection,

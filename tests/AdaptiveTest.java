@@ -5,7 +5,7 @@ import java.nio.ByteOrder;
 /**
  * Adaptive integrator against plain PT: bias (ROI mean per channel vs a long PT reference) and equal-time noise
  * (median per-pixel relative standard error from the estimator's own moments).
- * Scenes (-Dscene): pool (sunlit wavy water over a floor, -Dunder=true camera under water), room (closed room lit
+ * Scenes (-Dscene): pool (sunlit wavy water over a floor, -Dunder=true camera under water, -Ddisp=true for water dispersion), room (closed room lit
  * only through a 2x2 skylight: indirect light).
  * Runs (-Druns, comma list): PT, BPT, VCM, AC (Adaptive, consistent), AU (Adaptive, unbiased). -Dms per run, the
  * reference gets -Dref ms (default 4x). Use -DrefBatches to fix the reference workload across
@@ -21,16 +21,19 @@ public final class AdaptiveTest {
     static void sheetUp(ByteBuffer q, float x0, float x1, float y, float z0, float z1, int m) { quad(q, v(x0, y, z0), v(x0, y, z1), v(x1, y, z1), v(x1, y, z0), m); }
     static void sheetDown(ByteBuffer q, float x0, float x1, float y, float z0, float z1, int m) { quad(q, v(x0, y, z0), v(x1, y, z0), v(x1, y, z1), v(x0, y, z1), m); }
 
-    static double lumOf(float[] img, int i) { double c = Math.max(1e-9, img[i + 3]); return (.2126 * img[i] + .7152 * img[i + 1] + .0722 * img[i + 2]) / c; }
+    static double lumOf(float[] img, int i) { return (.2126 * img[i] + .7152 * img[i + 1] + .0722 * img[i + 2]) / img[i + 3]; }
 
     public static void main(String[] a) throws Exception {
         String scene = System.getProperty("scene", "room");
         boolean under = Boolean.getBoolean("under");
+        if (!scene.equals("pool") && !scene.equals("room")) throw new IllegalArgumentException("Unknown scene: " + scene);
+        if (under && !scene.equals("pool")) throw new IllegalArgumentException("Only the pool has an underwater camera");
         int ms = Integer.getInteger("ms", 20000), refMs = Integer.getInteger("ref", 4 * ms);
         int refSeed = Integer.getInteger("refSeed", 4789), seed = Integer.getInteger("seed", 7);
         int refBatches = Integer.getInteger("refBatches", 0);
         if (refBatches < 0 || ms < 1 || (refBatches == 0 && refMs < 1)) throw new IllegalArgumentException("Invalid run budget");
-        if ((float)refSeed == (float)seed) throw new IllegalArgumentException("Reference and candidate must use distinct seeds");
+        if (refSeed < 0 || seed < 0 || (float)refSeed == (float)seed)
+            throw new IllegalArgumentException("Reference and candidate must use distinct non-negative seeds");
         System.out.printf("Reference seed %d, candidate seed %d, fixed reference batches %d%n", refSeed, seed, refBatches);
         NativeBridge.load();
         try {
@@ -73,10 +76,15 @@ public final class AdaptiveTest {
             for (String run : ("REF," + System.getProperty("runs", "PT,BPT,VCM,AC,AU")).split(",")) {
                 String refKind = System.getProperty("reference", "PT");
                 String kind = run.equals("REF") ? refKind : run;
-                int id = switch (kind) { case "PT" -> 0; case "BPT" -> 2; case "VCM" -> 3; default -> 7; };
+                int id = switch (kind) {
+                    case "PT" -> 0; case "BPT" -> 2; case "VCM" -> 3;
+                    case "AU", "AC", "GPT", "GBPT", "GVCM", "GPTN" -> 7;
+                    default -> throw new IllegalArgumentException("Unknown estimator: " + kind);
+                };
                 float merging = switch (kind) { case "AC" -> 1; case "GPT" -> 2; case "GBPT" -> 3; case "GVCM" -> 4; case "GPTN" -> 5; default -> 0; };
                 float[] s = {0, 3, 1, 1, 0, 8, 0, 0, Boolean.parseBoolean(System.getProperty("vol", "true")) ? 1 : 0, 1, 0, 0, 1, 0, .012f, .5f, 0, 7, id, .1f, .75f, .3f, 0, under ? 3 : 0, 0, merging};
                 // Sharing the PT prefix makes a short PT run look artificially close to its own reference.
+                s[7] = Boolean.getBoolean("disp") ? 1 : 0;
                 s[17] = run.equals("REF") ? refSeed : seed;
                 NativeBridge.offlineBegin(W, H, s, c, null, true);
                 long t0 = System.nanoTime(); int it = 0;
@@ -88,15 +96,25 @@ public final class AdaptiveTest {
                 }
                 ByteBuffer b = buffer(W * H * 16), sq = buffer(W * H * 16); NativeBridge.offlineRead(b, sq, null, null, null);
                 float[] img = new float[W * H * 4], m2 = new float[W * H * 4]; b.asFloatBuffer().get(img); sq.asFloatBuffer().get(m2);
+                if (id == 7) {
+                    int passes = NativeBridge.offlinePasses();
+                    for (int i = 3; i < img.length; i += 4)
+                        if (img[i] != passes || m2[i] != passes)
+                            throw new AssertionError(run + ": expected one estimate per image iteration at pixel " + i / 4);
+                }
                 double[] r = new double[3]; int n = 0;
                 double[] rel = new double[W * H]; int nr = 0;
                 for (int y = H / 6; y < H - H / 6; y++) for (int x = W / 6; x < W - W / 6; x++, ++n) {
-                    int i = 4 * (y * W + x); double cnt = Math.max(1e-9, img[i + 3]), k = Math.max(1, m2[i + 3]);
+                    int i = 4 * (y * W + x); double cnt = img[i + 3], k = m2[i + 3];
+                    if (!(cnt > 0 && k >= 2 && Double.isFinite(cnt) && Double.isFinite(k)))
+                        throw new AssertionError(run + ": insufficient image samples for variance");
                     double lum = 0, var = 0;
                     for (int ch = 0; ch < 3; ++ch) {
+                        if (!Float.isFinite(img[i + ch]) || !Float.isFinite(m2[i + ch]) || m2[i + ch] < 0)
+                            throw new AssertionError(run + ": invalid image or second moment at " + x + "," + y);
                         double mean = img[i + ch] / cnt; r[ch] += mean;
                         double wgt = ch == 0 ? .2126 : ch == 1 ? .7152 : .0722;
-                        lum += wgt * mean; var += wgt * Math.max(0, m2[i + ch] / k - mean * mean) / Math.max(1, k - 1);
+                        lum += wgt * mean; var += wgt * Math.max(0, m2[i + ch] / k - mean * mean) / (k - 1);
                     }
                     rel[nr++] = Math.sqrt(var) / Math.max(1e-6, Math.abs(lum));
                 }
@@ -113,6 +131,8 @@ public final class AdaptiveTest {
                     rmse += (a2 - b2) * (a2 - b2) / (b2 * b2 + .0025 * refMean * refMean);
                 }
                 rmse /= rn;
+                if (!Double.isFinite(rmse) || ref[0] == 0 || ref[1] == 0 || ref[2] == 0)
+                    throw new AssertionError(run + ": undefined error or reference ratio");
                 System.out.printf("%-4s %6d it  rgb %.4f %.4f %.4f  ratio %.4f %.4f %.4f  median rel.err/pixel %.4f  relMSE vs ref %.5f%n", run, it,
                         r[0], r[1], r[2], r[0] / ref[0], r[1] / ref[1], r[2] / ref[2], rel[nr / 2], rmse);
                 if (id == 7) System.out.println("     " + NativeBridge.offlineAdaptive());

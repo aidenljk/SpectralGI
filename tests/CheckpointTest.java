@@ -3,6 +3,7 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.*;
 import java.util.Properties;
+import java.util.concurrent.FutureTask;
 
 /**
  * Pause / resume of a photo job: render a snapshot for a few seconds, stop (as the queue's stop button does), check that
@@ -28,15 +29,20 @@ public final class CheckpointTest {
             Method load = OfflineSettings.class.getDeclaredMethod("load", Properties.class);
             job.settings = (OfflineSettings) load.invoke(null, p);
             Path cp = Path.of("spectralgi/renders/" + job.id + "/checkpoint.bin");
-            Files.deleteIfExists(cp);
+            if (Files.exists(cp)) throw new IllegalStateException("Use a fresh test directory: " + cp);
             for (int round = 0; round < 3; ++round) {
                 stop.setBoolean(null, false);
-                Thread t = new Thread(() -> { try { RenderQueue.renderPhoto(job); } catch (Exception e) { e.printStackTrace(); } });
-                t.start();
+                int previous = job.samples;
+                FutureTask<Void> render = new FutureTask<>(() -> { RenderQueue.renderPhoto(job); return null; });
+                new Thread(render).start();
                 if (round < 2) { Thread.sleep(4000); stop.setBoolean(null, true); }
-                t.join();
+                render.get();
                 System.out.printf("round %d: samples %d, checkpoint %s%n", round, job.samples, Files.exists(cp) ? "present" : "absent");
+                if (job.samples <= previous || Files.exists(cp) != (round < 2))
+                    throw new AssertionError("Expected progress and two pauses before completion; use a longer sample budget if necessary");
             }
+            if (job.samples != Integer.parseInt(p.getProperty("samples")))
+                throw new AssertionError("Wrong final image count: " + job.samples);
         } finally { NativeBridge.offlineClose(); NativeBridge.close(); }
     }
 }

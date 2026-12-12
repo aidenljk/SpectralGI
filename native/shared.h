@@ -46,7 +46,22 @@ struct PathStart {
 constexpr unsigned int START_GUIDE=1, START_SKYNEE=2, START_TRACED=4, START_DEMOD=8, START_NOSUN=16,
                        START_SCATTERONLY=32, START_LIGHT=64, START_REFLECT=128, START_FAR=256;
 // Per-pixel values left by the primary pass for the walk and finish passes.
-struct PixelInfo { float coverage, guideBase, virtualScale, tintR, tintG, tintB, jx, jy; };
+struct PixelInfo {
+    float coverage, guideBase, virtualScale, tintR, tintG, tintB;
+    float fog; int displayKind;    // live display only
+};
+constexpr int DISPLAY_DYNAMIC=1, DISPLAY_LEAF=2;
+struct TurnResolve {
+    unsigned* current;
+    const unsigned* previous;
+    unsigned long long motion;   // NGX: top-down displacement
+    const F4* classic;           // OptiX: bottom-up position in the previous image
+};
+struct TerrainFog {
+    float start, invRange, alpha, aerial;
+    float rgb[3];              // vanilla fog colour, display encoded
+    int sphere;
+};
 // ReSTIR DI (real time, flag RESTIR): one reservoir per pixel for the lamps at its primary surface. The sample is a lamp
 // face (index into the emitter table) and the three numbers emitterPoint() turns into a point on it, so any pixel or
 // frame re-evaluates it exactly; W = wsum / (M target(sample)) is the contribution weight in AREA measure (pixel- and
@@ -241,7 +256,7 @@ struct Params {
     const unsigned* specAtlas;   // Optional LabPBR _s / _n atlases with the block atlas layout.
     const unsigned* normalAtlas;
     float photonCell;            // Photon-map cell size (shrinks in progressive reference mode).
-    int staticFrames;            // Consecutive identical camera frames (reference accumulation).
+    int staticFrames;            // Identical frames (reference) or stationary projection and terrain (DLSS).
     int width,height,frame,flags,bounces,photonGrid;
     unsigned int photonMask;     // Power-of-two hash capacity minus one.
     int historyValid;
@@ -289,7 +304,7 @@ struct Params {
     unsigned int* output;       // Packed RGBA8, bottom-up.
     // Depth-tested composite: first-hit view depth (distance along the camera axis, 1e4 = sky) per
     // render pixel, and its display-size copy stored right after the RGBA8 image in the same PBO.
-    float* compositeDepth;
+    float* compositeDepth;      // DLSS: a second plane tracks the minimum in the current jitter cycle
     float* outputDepth;
     PathStart* starts;          // walk queue (startCount entries, at most startCapacity)
     unsigned int* startCount;
@@ -344,6 +359,8 @@ struct Params {
     float tierDistance;
     int tierBounces;
     float coverageBand;         // width of the coverage fade before camera[C_RADIUS] (0: the old max(4, .42 radius))
+    int depthCycle;             // DLSS: -1 starts the stationary depth window, +1 completes it
+    TerrainFog fog;             // live display only; never part of a snapshot or light transport
 };
 // Floating-origin phase offsets of the procedural water waves (waterNormal in optics.cuh): with world = local + origin
 // the waves at a local point equal those at the world point if each sine gets the origin's phase, reduced mod 2 pi

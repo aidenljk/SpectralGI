@@ -57,6 +57,7 @@ def fresh_level(*, forest_benchmark=False):
         'Version': (10, {'Name': (8, '1.21.1'), 'Id': (3, 3955), 'Snapshot': (1, 0), 'Series': (8, 'main')}),
         'DataVersion': (3, 3955), 'version': (3, 19133), 'LevelName': (8, 'Spectral Forest' if forest_benchmark else 'Spectral Atrium'),
         'GameType': (3, 1), 'hardcore': (1, 0), 'Difficulty': (1, 0), 'allowCommands': (1, 1),
+        'DragonFight': (10, {'NeedsStateScanning': (1, 1), 'DragonKilled': (1, 0), 'PreviouslyKilled': (1, 0)}),
         'initialized': (1, 1), 'LastPlayed': (4, int(time.time() * 1000)),
         'Time': (4, 3400), 'DayTime': (4, 3400), 'clearWeatherTime': (3, 2000000000),
         'raining': (1, 0), 'thundering': (1, 0),

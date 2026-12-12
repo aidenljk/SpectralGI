@@ -98,11 +98,10 @@ extern "C" __global__ void nrcTrain(const float* P, float* G, const NrcRecord* r
 }
 
 // Batched cache inference for paths that ended into the cache: MLP weights in shared memory, one
-// thread per query, result added to the pixel's raw radiance and (with DLSS) its colour surface.
+// thread per query, result added to the pixel's raw radiance before the finish pass.
 // The camera pass queues at most one query per pixel, so no two threads touch the same pixel.
 struct Rgba { float x, y, z, w; };
-extern "C" __global__ void nrcInfer(const float* P, const NrcQuery* queries, const unsigned* count, Rgba* sample,
-                                    unsigned long long color, int width, int height, float limit, float scale) {
+extern "C" __global__ void nrcInfer(const float* P, const NrcQuery* queries, const unsigned* count, Rgba* accum, float scale) {
     const unsigned total = min(*count, NRC_QUERY_CAPACITY);
     if (blockIdx.x * blockDim.x >= total) return;
     __shared__ float m[NRC_MLP];
@@ -115,16 +114,8 @@ extern "C" __global__ void nrcInfer(const float* P, const NrcQuery* queries, con
     nrcEncode(P, q.p, q.n, q.w, in);
     nrcForwardMlp(m, in, h1, h2, out);
     for (int k = 0; k < 3; ++k) { float v = q.weight[k] * fmaxf(out[k], 0.f) / scale; c[k] = isfinite(v) ? v : 0.f; }
-    if (sample) { Rgba& s = sample[q.pixel]; s.x += c[0]; s.y += c[1]; s.z += c[2]; }
-    if (color) {
-        // The DLSS colour surface is stored top down (NGX convention).
-        const int x = int(q.pixel % unsigned(width)), y = height - 1 - int(q.pixel / unsigned(width));
-        float4 v = surf2Dread<float4>(color, x * 16, y);
-        // (the DLSS colour input is pre-exposed by the same scale: host.cpp dlssPreExposure)
-        v.x = fminf(v.x + c[0] * scale, limit * scale); v.y = fminf(v.y + c[1] * scale, limit * scale);
-        v.z = fminf(v.z + c[2] * scale, limit * scale);
-        surf2Dwrite(v, color, x * 16, y);
-    }
+    Rgba& s = accum[q.pixel];
+    s.x += c[0]; s.y += c[1]; s.z += c[2];
 }
 
 // Adam (beta1 .9, beta2 .99); sparse for hash entries that received no gradient this frame.

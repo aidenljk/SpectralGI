@@ -29,20 +29,20 @@ renderer's about four minutes when the first photo is rendered) and cached by th
 
 **Picture preset** chooses a sensible combination of everything below. *Balanced* is the default; *Performance*
 shortens the light paths and uses the neural cache; *Quality* and *Cinematic* add bounces and resolution;
-*Adaptive* watches the frame time and decides by the kind of view: under open sky it keeps the resolution and
-shortens the paths, indoors, in caves, at night and under water it keeps the paths long. Changing any single option
-switches to *Custom*.
+*Adaptive* watches GPU time. In open daylight it favours resolution, while indoors, in caves, at night and under
+water it favours longer paths. Changing a preset-controlled option such as bounces switches to *Custom*.
+Exposure and haze can be adjusted without leaving the preset.
 
 | Option | Meaning |
 | --- | --- |
-| Denoiser | *DLSS RR* (DLSS Ray Reconstruction: denoising and upscaling in one step, the default), *OptiX* (the OptiX denoiser at a fixed internal resolution), *Off* (the raw path-traced samples). If DLSS cannot start, OptiX is used. |
+| Denoiser | *DLSS RR* (DLSS Ray Reconstruction: denoising and upscaling in one step, the default), *OptiX* (denoising at the internal resolution, with a separate resolution budget), *Off* (the raw path-traced samples). If DLSS cannot start, OptiX is used. |
 | DLSS mode | *Auto* follows the frame-time budget; *Performance* ... *Quality* fix the internal resolution; *DLAA* renders at the native resolution. |
 | Bounces | Scattering vertices per light path (2 to 12). More bounces brighten interiors lit by indirect light and cost time. |
 | Global illumination | Indirect light. Off: direct light only. |
 | Water caustics | Light focused by the water surface onto the ground below it. |
 | Glass dispersion | Glass splits white light into colours (rainbow edges at glass blocks and panes). |
 | Haze | Scattering in the air: light shafts through windows and leaves. |
-| Exposure | Compensation of the automatic exposure in EV steps. |
+| Exposure | Compensation in EV. In the development build, click for +0.25 EV or Shift-click for -0.25 EV. This also adjusts a locked exposure. |
 | Reference mode | Accumulates unbiased samples while the camera stands still: a converging preview without denoiser. |
 | Neural cache (exp.) | A small neural network learns the indirect light of the scene and ends the paths early. Experimental. |
 | Shader pack | Runs the post-processing of an OptiFine / Iris shader pack on the path-traced frame (section 7). |
@@ -57,9 +57,16 @@ switches to *Custom*.
 | Light look (bloom / night) | Strong light blooms softly, dim places lose colour towards a cool grey. |
 | Far field lighting | Terrain beyond the traced distance is drawn by the game and re-lit to match the traced part. |
 | Sun path tilt | Tilts the sun's path towards the south, so noon light is not exactly vertical (0° = vanilla). |
-| Traced distance | Chunks around you that are path traced: *auto* follows the render distance. |
+| Traced distance | Chunks around you that are path traced: *auto* follows the render distance up to a cap. |
 | Bounces beyond 5 chunks | Path length for distant terrain. |
 | Shader pack look | Strength of the shader pack's look (section 7). |
+| Daylight aerial perspective (development build) | A gentle distance fade with Light look. Default 7%; try 4% for stronger contrast. It switches off with physical haze or under water. |
+| Exposure lock (development build) | Wait for the brightness to settle, then lock the current multiplier for a pan. Switch it off to resume metering. |
+
+**Forests.** Start with DLSS RR, traced distance *Auto*, haze off and exposure at 0 EV. A short manual trace
+can leave treetops to the game's rasterizer. Aerial perspective changes how distant hills separate; haze instead
+scatters light. For visible shafts try 0.001 or 0.002 in the development build. Unlock exposure when moving
+between open sun and deep shade. These new controls are in source builds after v0.1.0.
 
 ## 4. Photos (offline rendering)
 
@@ -85,12 +92,15 @@ until it renders. Every option has a tooltip. The important ones:
 - **Integrator mode.** *Adaptive* (default) measures, per 16x16 pixel tile, which estimator is most efficient for
   that part of the picture and uses it there: guided path tracing with photon-owned caustics, or a guided
   bidirectional estimator. Its **Accuracy** is either *all effects (consistent)*, which may merge photons (caustics
-  seen through water and glass; the small blur of merging vanishes as the render goes on), or *unbiased* (path
-  tracing and bidirectional connections only; rare caustics converge slowly). *Manual* lets you pick one classic
+  seen through water and glass; the finite radius can blur edges and shrinks as the render goes on), or *unbiased* (path
+  tracing and bidirectional connections only; rare caustics converge slowly). With the camera in water, the
+  development GPU build can gather scattered light along the viewing ray in consistent mode only. *Manual* lets you pick one classic
   integrator: path tracing, branched path tracing, BDPT, VCM, progressive photon mapping (PPM / SPPM) or Metropolis.
 - **When to stop.** A number of samples per pixel, a time limit, an error threshold, or any combination (the first
   one reached stops the render). The error threshold applies to the chosen **Stop metric** (Noise, relMSE, MAPE or
   RMSE), estimated from the render's own statistics; it is a practical stopping rule, not a proof of convergence.
+  For the fixed-count unbiasedness result, choose *Unbiased*, set only a sample count and use the raw EXR.
+  Adaptive counts image iterations, not measuring passes or the individual paths within a tile.
 - **Devices.** GPU, CPU, or both (independent samples of the same estimator, merged by sample count).
 - **Output.** Resolution (*display* = the window size at capture), pixel filter, denoiser (*OIDN* for photos,
   *OptiX temporal* for films, or none), PNG with or without the *Light look*, and a shader pack for an additional
@@ -157,8 +167,8 @@ environment map that replaces the daytime sky).
   why. The usual causes are an outdated NVIDIA driver, a GPU without RTX, or another rendering mod. The game log
   (`logs/latest.log`) has the details.
 - **DLSS does not start.** The status line in F7 shows the reason; SpectralGI then uses the OptiX denoiser.
-- **Low frame rate.** Choose the *Performance* or *Adaptive* preset, lower the bounces, or reduce the traced
-  distance (F7 > More). Frame time is almost entirely GPU time.
+- **Low frame rate.** Try *Performance* or *Adaptive*, or lower the bounce count. Reducing traced distance
+  (F7 > More) saves work but can make distant branches shimmer. The GPU budget does not cover chunk loading.
 - **A dark interior.** Indirect light needs bounces: raise *Bounces*, or use the *Quality* preset.
 - **Out of memory on the GPU.** Lower the traced distance and the render distance; close other GPU programs.
 

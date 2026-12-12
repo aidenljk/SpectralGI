@@ -85,12 +85,21 @@ public final class OfflineSettings {
             return new float[]{0, rrDepth, 1, 1, 0, splitBudget, dispersion ? 1 : 0, waterDispersion ? 1 : 0, volumes ? 1 : 0, 1,
                     fogDensity, fogHeight, fogFalloff, fogAnisotropy, waterTurbidity, filterRadius, 0, seed,
                     ADAPTIVE_ID, mergeRadius, mergeAlpha, largeStep, 0, cameraMedium & 0xFFFF, cameraMedium >>> 16,
-                    adaptiveForce >= 2 ? adaptiveForce : adaptiveMerging ? 1 : 0};
+                    adaptiveMode()};
         return new float[]{strict ? 0 : maxDepth, rrDepth, lightSamples, integrator == Integrator.BRANCHED ? Math.max(2, bsdfSplits) : bsdfSplits,
                 integrator == Integrator.BRANCHED ? Math.max(1, splitDepth) : splitDepth, splitBudget,
                 dispersion ? 1 : 0, waterDispersion ? 1 : 0, volumes ? 1 : 0, strict ? 1 : 0,
                 fogDensity, fogHeight, fogFalloff, fogAnisotropy, waterTurbidity, filterRadius, strict ? 0 : clampRadiance, seed,
                 integrator.ordinal(), mergeRadius, mergeAlpha, largeStep, manifold ? 1 : 0, cameraMedium & 0xFFFF, cameraMedium >>> 16, 0};
+    }
+
+    private int adaptiveMode() {
+        return adaptiveForce >= 2 && adaptiveForce <= 5 ? adaptiveForce : adaptiveMerging ? 1 : 0;
+    }
+
+    boolean usesAdaptiveMerging() {
+        int mode = adaptiveMode();
+        return mode == 1 || mode == 2 || mode == 4;
     }
 
     /**
@@ -99,7 +108,7 @@ public final class OfflineSettings {
      * consistent; a radiance clamp makes any of them biased. Denoised outputs are never ground truth.
      */
     String estimatorKey() {
-        if (adaptive) return adaptiveMerging ? "consistent" : "unbiased";
+        if (adaptive) return usesAdaptiveMerging() ? "consistent" : "unbiased";
         if (!strict && (clampRadiance > 0 || maxDepth > 0)) return "biased";      // clamp or bounce cap: truncated estimate
         return switch (integrator) {
             case PATH, BRANCHED, BDPT -> strict ? "unbiased" : "unbiased_fast";

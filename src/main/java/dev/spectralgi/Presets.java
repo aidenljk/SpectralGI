@@ -59,7 +59,7 @@ final class Presets {
     private static boolean enclosed;
     private static int rung = 2, pending;
     private static long classified;
-    private static final FrameBudget controller = new FrameBudget(OPEN.length);
+    private static FrameBudget controller;
     private static final double[][] stepCost = { ratios(OPEN), ratios(ENCLOSED) };
 
     private static double[] ratios(Rung[] levels) {
@@ -77,7 +77,7 @@ final class Presets {
             case BALANCED -> set(-1, 5, false, 7);
             case QUALITY -> set(2, 8, false, 7);
             case CINEMATIC -> set(5, 12, true, 7);
-            case ADAPTIVE -> { pending = 0; classified = 0; controller.reset(System.nanoTime(), true); use(current()[rung]); }
+            case ADAPTIVE -> use(current()[rung]);
             case CUSTOM -> {}
         }
     }
@@ -97,6 +97,13 @@ final class Presets {
     static void manual() { if (preset != Preset.CUSTOM) { preset = Preset.CUSTOM; Settings.put("preset", preset.name()); } }
 
     private static double cost(Rung r) { return Math.pow(1.0 / UPSCALE_OF[r.dlss()], 2) * (r.bounces() + 2) * (r.cache() ? .9 : 1); }
+
+    static void resetBudget(long now) {
+        pending = 0;
+        classified = 0;
+        controller = new FrameBudget(OPEN.length);
+        controller.reset(now, true);
+    }
 
     /**
      * Per traced frame (render thread), with the last frame's GPU time in ms. The scene class changes only after three

@@ -9,6 +9,7 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.texture.NativeImage;
 import net.minecraft.client.util.ScreenshotRecorder;
 import net.minecraft.world.Heightmap;
+import org.lwjgl.glfw.GLFW;
 
 /** This mode is opt-in and runs only after an actual game world is rendering. */
 final class Benchmark {
@@ -26,8 +27,10 @@ final class Benchmark {
     private final Path directory = Path.of(System.getProperty("spectralgi.qaDir", "spectralgi-qa")).toAbsolutePath();
     private final String view = System.getProperty("spectralgi.qaView", "");
     private final boolean flight = Boolean.getBoolean("spectralgi.qaFlight");
-    // Continuous yaw (degrees/second) during the measured frames: captures motion behaviour.
+    private boolean hideWindow = Boolean.getBoolean("spectralgi.qaBackground");
+    // Continuous yaw and pitch in degrees/second. Bursts use a fixed 60 Hz clock.
     private final float pan = Settings.number("qaPan", 0, -360, 360);
+    private final float tilt = Settings.number("qaTilt", 0, -90, 90);
     // QA: the last N measured frames are also saved as burst-NNN.png (frame-to-frame stability of a still view)
     private final int burst = Settings.integer("qaBurst", 0, 0, 240);
     private final java.util.List<NativeImage> bursts = new java.util.ArrayList<>();
@@ -36,13 +39,26 @@ final class Benchmark {
     private int peakQuads;
     private int minWidth=Integer.MAX_VALUE, maxWidth;
     private final double[] wall = new double[length], gpu = new double[length];
+    private final int[] widths = new int[length], heights = new int[length], sections = new int[length];
+    private final int[] frames = new int[length], quads = new int[length];
+    private final float[] exposures = new float[length];
+    private final float[][] lenses = new float[length][];
     private long start, last, stable;
-    private int samples, lastCount = -1;
+    private int samples, lastCount = -1, frameNumber;
     private boolean complete, hidHud, oldHud;
 
     void frame(boolean traced, boolean failed, double gpuMs, int width, int height, int flags, int bounces, int photonGrid, String transfer) {
         MinecraftClient client = MinecraftClient.getInstance();
+        // Keep desktop mouse input out of scripted rotations. Offscreen QA uses a
+        // private game directory with pauseOnLostFocus:false, not a player's save.
+        if (hideWindow) {
+            if (client.options.pauseOnLostFocus)
+                throw new IllegalStateException("Background QA requires pauseOnLostFocus:false");
+            GLFW.glfwHideWindow(client.getWindow().getHandle());
+            hideWindow = false;
+        }
         if (complete || client.world == null || client.player == null) return;
+        ++frameNumber;
         long now = System.nanoTime();
         if (!hidHud) {
             oldHud = client.options.hudHidden;
@@ -73,8 +89,10 @@ final class Benchmark {
             stable = now;
             lastCount = count;
         }
-        if (now - start < warmupSeconds * 1_000_000_000L
-                || (!flying && now - stable < 1_500_000_000L && now - start < 35_000_000_000L)) return;
+        // Only wait before the first sample. Waiting again on a section upload during a pan
+        // both hid streaming costs and put seconds of unrecorded frames between screenshots.
+        if (samples == 0 && (now - start < warmupSeconds * 1_000_000_000L
+                || (now - stable < 1_500_000_000L && now - start < 35_000_000_000L))) return;
         if (flight && !flying) {
             client.player.networkHandler.sendChatCommand("function spectral_flight:go");
             flying = true;
@@ -83,10 +101,20 @@ final class Benchmark {
         if (flight && samples % 20 == 0) peakQuads=Math.max(peakQuads,Scene.quads());
         // (while bursting, a fixed 1/60 s step: screenshot stalls would otherwise make the per-frame turn irregular)
         // changeLookDirection turns like the mouse does (yaw and the interpolation's previous yaw together; 0.15 deg per unit)
-        if (pan != 0) client.player.changeLookDirection(pan * (burst > 0 ? 1.0 / 60 : (now - previous) * 1e-9) / .15, 0);
+        if (pan != 0 || tilt != 0) {
+            double units = (burst > 0 ? 1.0 / 60 : (now - previous) * 1e-9) / .15;
+            client.player.changeLookDirection(pan * units, tilt * units);
+        }
         wall[samples] = (now - previous) * 1e-6;
         minWidth=Math.min(width,minWidth); maxWidth=Math.max(width,maxWidth);
         gpu[samples] = gpuMs;
+        widths[samples] = width;
+        heights[samples] = height;
+        sections[samples] = count;
+        frames[samples] = frameNumber;
+        exposures[samples] = SpectralClient.lastExposure;
+        lenses[samples] = SpectralClient.lastLens;
+        if (burst > 0) quads[samples] = Scene.quads();
         // Kept in memory and written after the last frame: writing each PNG at once stalled every burst frame ~500 ms,
         // so animated water advanced half a second per captured frame (not what is seen at play frame rates).
         if (burst > 0 && samples >= length - burst) bursts.add(ScreenshotRecorder.takeScreenshot(client.getFramebuffer()));
@@ -102,9 +130,19 @@ final class Benchmark {
             for (int i = 0; i < bursts.size(); ++i)
                 try (NativeImage image = bursts.get(i)) { image.writeTo(target.resolve(String.format(Locale.ROOT, "burst-%03d.png", i))); }
             bursts.clear();
-            StringBuilder csv = new StringBuilder("frame,wall_ms,optix_ms\n");
-            for (int i = 0; i < samples; ++i)
-                csv.append(String.format(Locale.ROOT, "%d,%.4f,%.4f%n", i+1, wall[i], gpu[i]));
+            StringBuilder csv = new StringBuilder("frame,wall_ms,optix_ms,internal_width,sections,render_frame,exposure,internal_height");
+            csv.append(",forward_x,forward_y,forward_z,tan_half_fov,eye_x,eye_y,eye_z");
+            if (burst > 0) csv.append(",quads");
+            for (int i = 0; i < samples; ++i) {
+                csv.append(String.format(Locale.ROOT, "%n%d,%.4f,%.4f,%d,%d", i+1, wall[i], gpu[i], widths[i], sections[i]));
+                csv.append(',').append(frames[i]).append(',').append(exposures[i]);
+                float[] lens = lenses[i];
+                csv.append(',').append(heights[i]);
+                csv.append(',').append(lens[3]).append(',').append(lens[4]).append(',').append(lens[5]).append(',').append(lens[12]);
+                csv.append(',').append(lens[0]).append(',').append(lens[1]).append(',').append(lens[2]);
+                if (burst > 0) csv.append(',').append(quads[i]);
+            }
+            csv.append('\n');
             Files.writeString(target.resolve("frames.csv"), csv);
             Arrays.sort(wall); Arrays.sort(gpu);
             String summary = String.format(Locale.ROOT,
@@ -118,6 +156,8 @@ final class Benchmark {
             if (flying) summary+=String.format(Locale.ROOT,"flight_distance_blocks=%.1f peak_resident_quads=%d%n",
                                                Math.abs(initialZ-client.player.getZ()),peakQuads);
             summary+=String.format(Locale.ROOT,"internal_width_range=%d..%d%n",minWidth,maxWidth);
+            if (burst > 0) summary+="burst_frames=" + Math.min(length, burst)
+                    + " yaw_step=" + pan/60.0 + " pitch_step=" + tilt/60.0 + "\n";
             summary+=String.format(Locale.ROOT,"exposure=%.4f history=%.2f%n",NativeBridge.exposure(),NativeBridge.historyLength());
             Files.writeString(target.resolve("summary.txt"), summary);
             saved=true;

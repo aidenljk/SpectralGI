@@ -47,7 +47,7 @@ constexpr unsigned FOLIAGE=1u<<8;
 // the sun shines through: flecks, rounded by the sun disc's penumbra where the canopy is high. The face is chosen by a
 // rule that does not depend on the ray's direction (the lower id of the entry and exit faces of the line through the
 // cube), so visibility stays symmetric (bidirectional integrators connect from either end). Camera rays (VIS_LOOK) keep
-// testing every face: the leaves look exactly as before. o, d: the ray in the quad's (section-local) space; t: the hit;
+// testing every face (the real-time primary filters subpixel foliage). o, d: ray in section-local space; t: the hit;
 // limit: the segment's full length (>= 1e18: unbounded).
 // A segment that starts or ends INSIDE the block (a light sample or bounce leaving a leaf face through its own block,
 // translucency) crosses exactly one face of it, and that face counts: the block is still one layer of foliage. Without
@@ -123,6 +123,26 @@ SG unsigned textureAt(const Quad& q,unsigned tri,float b,float c) {
     return texel(u,v);
 }
 SG bool maskedEmitter(unsigned m) { return kind(m)==5 && ((m>>16)&1u); }
+#ifdef SPECTRALGI_REALTIME
+// A vanilla sprig is roughly two texels wide. Fade to its coverage and colour as it
+// falls below a render pixel. Shadow rays still see actual holes, not opaque mip levels.
+SG float leafMinification(float distance) {
+    const float footprint=distance*(2.f*params.camera[12]/params.height);
+    return smooth01((footprint-.055f)*6.f);
+}
+SG float leafPatch(int at,V& sum) {
+    const int stride=params.atlasWidth;
+    const int x=(at%stride)&~1, y=(at/stride)&~1;
+    float count=0.f;
+    sum=gray(0.f);
+    for(int j=0;j<2;++j) for(int i=0;i<2;++i) {
+        const int index=min(y+j,params.atlasHeight-1)*stride+min(x+i,stride-1);
+        const unsigned c=reinterpret_cast<const unsigned*>(params.atlas)[index];
+        if((c>>24)>=96) { sum=sum+rgbaVertex(c); count+=1.f; }
+    }
+    return count;
+}
+#endif
 #ifdef SPECTRALGI_OPTIX
 extern "C" __global__ void __anyhit__trace() {
     unsigned i=optixGetPrimitiveIndex();
@@ -133,7 +153,31 @@ extern "C" __global__ void __anyhit__trace() {
         if(!foliageTested(q,vec(o.x,o.y,o.z),vec(d.x,d.y,d.z),optixGetRayTmax(),__uint_as_float(optixGetPayload_0()))) { optixIgnoreIntersection(); return; }
     }
     float2 b=optixGetTriangleBarycentrics();
-    if((textureAt(q,i&1,b.x,b.y)>>24)<96) optixIgnoreIntersection();
+    float u,v; quadUv(q,i&1,b.x,b.y,u,v);
+    const unsigned alpha=texel(u,v)>>24;
+#ifdef SPECTRALGI_REALTIME
+    if(kind(q.material)==4 && (q.material&FOLIAGE) && optixGetRayVisibilityMask()==(VIS_PRIMARY|VIS_LOOK) &&
+       !(params.flags&REFERENCE) && !params.leafOff && params.atlas) {
+        const float blend=leafMinification(optixGetRayTmax());
+        // Keep the expected area of each 2x2 patch. Majority voting plugged the
+        // holes in spruce; making this decision per frame caused sparkling.
+        if(blend>.25f) {
+            const int at=atlasIndex(u,v);
+            const unsigned patch=(at/params.atlasWidth/2)*65536u+(at%params.atlasWidth/2);
+            // The same sprite repeats across a crown. Anchor the choice to the
+            // face, not the triangle, instance upload order or the camera.
+            const Vertex& a=q.v[0];
+            const unsigned h=hash32(patch^unsigned(int(a.x))*73856093u^unsigned(int(a.y))*19349663u^unsigned(int(a.z))*83492791u);
+            if(blend>.25f+.90f*((h>>16)*(1.f/65536.f))) {
+                V unused;
+                const float count=leafPatch(at,unused);
+                if(float(h&3u)>=count) optixIgnoreIntersection();
+                return;
+            }
+        }
+    }
+#endif
+    if(alpha<96) optixIgnoreIntersection();
 }
 #endif
 // Emissive materials: bits 8..15 = radiance scale in quarter units, bit 16 = only the
@@ -180,6 +224,18 @@ SG Surface unpack(Hit h,V origin,V dir) {
     unsigned tex=texel(u,t);
     V tint=rgbaVertex(a.rgba)*(1.f-v-w)+rgbaVertex(b.rgba)*v+rgbaVertex(c.rgba)*w;
     V srgb=rgbaVertex(tex)*tint;
+#ifdef SPECTRALGI_REALTIME
+    float leafLod=0.f;
+    if(k==4 && (m&FOLIAGE) && !params.leafOff && !(params.flags&REFERENCE) && params.atlas) {
+        const V vEye=s.point-read3(params.camera);
+        leafLod=leafMinification(sqrtf(dot3(vEye,vEye)));
+        V sum;
+        const float count=leafPatch(atlasIndex(u,t),sum);
+        // Even close up, part of a thin leaf's colour comes from its neighbours.
+        // Never include the colour stored in a transparent texel in this average.
+        if(count>0.f) srgb=mix3(srgb,sum*tint*(1.f/count),(tex>>24)<96?1.f:.2f+.8f*leafLod);
+    }
+#endif
     V albedo=linear(srgb);
     float texAlpha=(tex>>24)*(1.f/255.f);
     if(k==7) {
@@ -244,6 +300,30 @@ SG Surface unpack(Hit h,V origin,V dir) {
         const float r=sqrtf(fmaxf(0.f,1.f-c*c));
         const Frame f=frameOf(n);
         s.ns=unit(toWorld(f,vec(r*cosf(phi),r*sinf(phi),c)));
+#ifdef SPECTRALGI_REALTIME
+        if(!(params.flags&REFERENCE)) {
+            // One spray spans several blocks. Use the section translation, not a rounded
+            // hit point: both triangles and both sides of a block must agree. The floating
+            // origin moves in multiples of 1024 blocks.
+            const V offset=local-vec(bx+.5f,by+.5f,bz+.5f);
+            const unsigned x=unsigned(int(roundf(s.point.x-local.x))+bx)&1023u;
+            const unsigned z=unsigned(int(roundf(s.point.z-local.z))+bz)&1023u;
+            const unsigned y=unsigned(int(roundf(s.point.y-local.y))+by);
+            const unsigned branch=hash32((x>>1)*73856093u^y*19349663u^(z>>1)*83492791u);
+            const V lean=vec(float(branch&255u),float((branch>>8)&255u),float((branch>>16)&255u))*(.90f/255.f)-gray(.45f);
+            const V fan=unit(n*.58f+offset*.50f+lean+vec(0.f,.32f*(1.f-fabsf(n.y)),0.f));
+            s.ns=unit(mix3(fan,s.ns,.45f-.19f*leafLod));
+            // Broaden the generated wax highlight. Do not override a pack's metal or varnish.
+            if(((spec>>8)&65535u)==0xff0au && (spec&255u)<96u) {
+                s.alpha=fmaxf(s.alpha,.76f);
+                s.f0=s.f0*.72f;
+                // Biome colours were authored for a white diffuse sky. Temper highly
+                // saturated green reflectance before subsequent bounces amplify the tint.
+                const float green=sat(3.f*(s.albedo.y-fmaxf(s.albedo.x,s.albedo.z)));
+                s.albedo=mix3(s.albedo,gray(luminance(s.albedo)),.18f*green);
+            }
+        }
+#endif
         s.leaf=true;
         // The leaf texture is what a leaf REFLECTS (vanilla shows it as the lit leaf); a real leaf transmits about as much
         // as it reflects (green: R ~ T ~ .1-.15). Reading the texture as reflection + transmission together halved the
@@ -660,4 +740,3 @@ SG V specularAlbedo(V f0,float roughness,float nv) {
     float a004=fminf(r0*r0,exp2f(-9.28f*nv))*r0+r1;
     return f0*(r2-1.04f*a004)+gray(fmaxf(0.f,1.04f*a004+r3));
 }
-

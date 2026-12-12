@@ -1,6 +1,6 @@
 // Numeric probes for the review-3 fixes, on the CPU build of the shared device code (the same headers the DLL's CPU
-// workers compile). Build: tools/build-probe.ps1. Every check prints PASS/FAIL with its numbers.
-#include "../../outputs/SpectralGI/native/offline.cpp"
+// workers compile). MinGW: g++ -std=c++17 -O2 -DNOMINMAX -D_WIN32_WINNT=0x0A00 -static probe.cpp -o probe.exe
+#include "../../native/offline.cpp"
 #include <cstdio>
 #include <cstdlib>
 
@@ -75,10 +75,12 @@ static void waterAdjoint() {
     const V wo = vec(-std::sqrt(1.f - c * c), c, 0.f);                // toward the light, wo.Ng = 0.02 (review's case)
     const V wi = Ns * (2.f * dot3(wo, Ns)) - wo;                        // mirror about the wave normal
     bidir::State st{}; st.light = true; st.d = -wo; st.beta = sp(1.f); st.w = single(550.f); st.len = 1;
-    bidir::Hitinfo hi{}; hi.film = false; hi.sf.ng = Ng; hi.sf.point = gray(0.f); hi.nopt = Ns;
+    bidir::Hitinfo hi{}; hi.film = false; hi.sf.ng = Ng; hi.sf.point = gray(0.f);
+    hi.side = InterfaceSide{Ns, true, true, true, true};
     hi.f.fresnel = 1.f; hi.f.reflected = wi; hi.b = Boundary{0u, 3u, Media{3u, 0u}};
     bidir::Rng rng{7u};
-    bidir::specularEvent(st, hi, rng);
+    bidir::NoSplit split;
+    bidir::specularEvent(st, hi, rng, split);
     const float expected = std::fabs(dot3(wo, Ns)) * std::fabs(dot3(wi, Ng)) / (std::fabs(dot3(wo, Ng)) * std::fabs(dot3(wi, Ns)));
     std::printf("      wi.Ng %.5f, light-path factor %.5f (expected %.5f), camera path factor 1\n", dot3(wi, Ng), st.beta.v[0], expected);
     check(std::fabs(st.beta.v[0] - expected) < 1e-4f && expected > 1.2f, "grazing water reflection: importance gets |wo.Ns||wi.Ng|/(|wo.Ng||wi.Ns|)");
@@ -206,17 +208,52 @@ static void weakAbsorbers(const std::vector<float>& table) {
     const V sig[3] = {vec(.008f, .003f, .005f), vec(.060f, .025f, .010f), vec(.30f, .085f, .045f)};
     double worst[2] = {0, 0};
     for (int m = 0; m < 3; ++m) for (float d : {1.f, 4.f, 16.f}) {
+        const V target = vec(std::exp(-sig[m].x * d), std::exp(-sig[m].y * d), std::exp(-sig[m].z * d));
         double err[2];
         for (int k = 0; k < 2; ++k) {
-            const V T = rgbOfTransmission(table, sig[m], d, k == 0);
-            const V eff = vec(-std::log(T.x) / d, -std::log(T.y) / d, -std::log(T.z) / d);
-            err[k] = std::max({std::fabs(eff.x - sig[m].x), std::fabs(eff.y - sig[m].y), std::fabs(eff.z - sig[m].z)}) / std::max(1e-6f, maximum(sig[m]));
+            // Deep cyan can be outside the RGB gamut. log(T.r) then returned NaN
+            // and std::max silently dropped the 16-block water case.
+            const V delta = rgbOfTransmission(table, sig[m], d, k == 0) - target;
+            if (!std::isfinite(delta.x) || !std::isfinite(delta.y) || !std::isfinite(delta.z)) {
+                check(false, "non-finite spectral transmission");
+                return;
+            }
+            err[k] = std::max({std::fabs(delta.x), std::fabs(delta.y), std::fabs(delta.z)});
             worst[k] = std::max(worst[k], err[k]);
         }
-        std::printf("      %-21s d=%4.0f: effective sigma error / max sigma: upsampled sigma %.3f, upsampled transmission %.3f\n", names[m], d, err[0], err[1]);
+        std::printf("      %-21s d=%4.0f: max RGB transmission error: upsampled sigma %.3f, upsampled transmission %.3f\n", names[m], d, err[0], err[1]);
     }
     std::printf("      worst: upsampled sigma %.3f, upsampled transmission %.3f\n", worst[0], worst[1]);
     check(worst[0] <= worst[1], "weak absorbers: upsampling sigma itself matches the RGB model at least as well");
+}
+
+// At noon a tread and its riser can be inside the same query sphere. The riser must
+// not collect the tread's photons, even with the wide first-hit footprint.
+static void stepCaustic() {
+    const V wall=vec(1,0,0), floor=vec(0,1,0);
+    const float r2=.1f*.1f;
+    check(!bidir::onMergeDisk(vec(.004f,.005f,0),r2,wall,floor), "no floor-to-wall photon leak");
+    check(!bidir::onMergeDisk(vec(.01f,0,0),r2,wall,-wall), "no leak across parallel sheets");
+    check(bidir::onMergeDisk(vec(.0001f,0,.08f),r2,wall,-wall), "coplanar transmission across a quad seam");
+    check(!bidir::onMergeDisk(vec(0,0,.11f),r2,wall,wall), "finite kernel support");
+}
+
+// Simulate a scheduler selecting BPT only after a particular quarter of the
+// spectrum was measured. A uniform marginal alone does not pass this check.
+static void packetSelection() {
+    OfflineParams p{};
+    p.integrator=7; p.bidirMode=3; p.seed=4789;
+    double sum[4]={}; int n[4]={};
+    float last=bidir::packetSample(p);
+    for (p.iteration=1;p.iteration<=262144;++p.iteration) {
+        const float u=bidir::packetSample(p);
+        if (!(last>=0.f && last<1.f && u>=0.f && u<1.f)) { check(false,"valid packet coordinates"); return; }
+        const int bucket=int(4*last);
+        sum[bucket]+=u; ++n[bucket]; last=u;
+    }
+    bool ok=true;
+    for (int i=0;i<4;++i) ok=ok && n[i]>60000 && std::abs(sum[i]/n[i]-.5)<.01;
+    check(ok,"Adaptive BPT packet mean after selection on the previous packet");
 }
 
 int main() {
@@ -233,7 +270,8 @@ int main() {
     waves();
     reservoirs();
     weakAbsorbers(table);
+    stepCaustic();
+    packetSelection();
     std::printf(failures ? "FAILED: %d check(s)\n" : "ALL PASS\n", failures);
     return failures ? 1 : 0;
 }
-

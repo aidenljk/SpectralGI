@@ -3,6 +3,10 @@ package dev.spectralgi;
 public final class FrameBudgetTest {
     static void check(boolean condition) { if (!condition) throw new AssertionError(); }
     public static void main(String[] args) {
+        check(FrameBudget.timingSample(250, 15) == 45);
+        check(FrameBudget.timingSample(11, 15) == 11);
+        check(FrameBudget.timingSample(-1, 15) == 0);
+        check(FrameBudget.timingSample(Double.POSITIVE_INFINITY, 15) == 0);
         FrameBudget b = new FrameBudget(7);
         b.reset(0, true);
         long t = 0;
@@ -31,8 +35,20 @@ public final class FrameBudgetTest {
         b.reset(t,false);
         for(int i=0;i<300;i++) {
             t+=16_000_000;
-            check(b.choose(1,3,i==200?400:13,15,1.2,false,false,t)==3);
+            check(b.choose(1,3,i==200?400:14.9,15,1.2,false,false,t)==3);
         }
-        System.out.println("PASS sustained overload at 540 ms, resize cooldown, blocked upgrade, stall and invalid timing");
+        b.reset(t,true);
+        for (int i=1; i<=150; ++i) {
+            t+=20_000_000;
+            // Below the emergency threshold, but a whole flight at 16-18 ms
+            // should not have to wait ten seconds for the next resolution.
+            check(b.choose(1,4,i%2==0?16:18,15,1.2,false,true,t)==(i<150?4:5));
+        }
+        b.reset(t,true);
+        for (int i=1; i<=500; ++i) {
+            t+=20_000_000;
+            check(b.choose(1,5,15.4,15,1.2,true,true,t)==(i<500?5:6));
+        }
+        System.out.println("PASS urgent, sustained and marginal overload, blocked upgrade, stall and invalid timing");
     }
 }

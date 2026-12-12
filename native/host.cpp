@@ -33,6 +33,7 @@
 static int optixUsers=0;
 static std::string offlinePtxCode;     // offline.ptx (offline programs, separate module)
 static float lookBloom=0, lookNight=0; // light look strengths (NativeBridge.look; 0 = off)
+static TerrainFog terrainFog{};
 static float tierDistance=0, coverageBand=0; static int tierBounces=3;   // distance tiers (NativeBridge.tiers)
 static float lightRange=48;              // real-time light table radius (blocks; NativeBridge.tiers)
 namespace offline {
@@ -417,7 +418,7 @@ public:
     // Medium around a point of the offline scene (keyframed cinema cameras; see mediumAt in offline.cuh).
     unsigned mediumAt(float x, float y, float z);
     void setPbr(int w, int h, const unsigned char* spec, const unsigned char* normal);
-    float exposure() { collectReadbacks(); return exposureCache[0]; }
+    float exposure() { collectReadbacks(); return previous[27]>0 ? previous[27] : exposureCache[0]; }
     // Display units per radiance unit for this frame (manual exposure, else the last read-back adapted one): the scale
     // of the DLSS pre-exposure and of the radiance cache's training units (same value within a frame).
     float displayScale(const CameraBlock& camera) const {
@@ -427,7 +428,7 @@ public:
     // DLSS keeps its own history (the classic resolve does not run): -1 = not applicable.
     float historyLength() { collectReadbacks(); return lastDlss ? -1.f : exposureCache[2]; }
     int lightCount() const { return emitterCount; }
-    void readback(void* out, size_t capacity);
+    void readback(void* out, size_t capacity, bool depth=false);
     void readLinear(void* out, size_t capacity);
     void releasePbo(GLuint pbo);
     // Java keeps the camera within ~1.5k blocks of a 1024-aligned origin and sends positions relative to it.
@@ -522,6 +523,8 @@ private:
     void runDisplay(const Params& p,int outW,int outH,bool dlssPath);
     // Light look: bloom pyramid levels and their coarse-to-fine sums (half display size down).
     Buffer bloomLevel[LOOK_LEVELS], bloomSum[LOOK_LEVELS];   // float4 texels (aligned loads; w unused)
+    Buffer displayHistory;
+    unsigned turnFrames{};
     Buffer bloomFlag;                                        // != 0: some pixel above the bloom threshold this frame
     CUfunction nrcTrain{}, nrcAdam{}, nrcInfer{};
     Buffer nrcParams, nrcGrads, nrcMoment, nrcVariance, nrcRecords, nrcCount, nrcQueries, nrcQueryCount, nrcValid;
@@ -531,7 +534,7 @@ private:
     bool lastDlss{};
     std::chrono::steady_clock::time_point lastFrameClock{};
     std::array<float,12> envKey{};
-    bool envBaked{}, sceneChanged{};
+    bool envBaked{}, sceneChanged{}, terrainChanged{};
     int recentChange{};
     int hdriWidth{}, hdriHeight{}, pbrWidth{}, pbrHeight{};
     std::vector<F4> hdriHost;        // host copy of the normalised HDRI (snapshots, CPU workers)
@@ -1036,10 +1039,10 @@ void Renderer::invalidate(Key key) {
     sceneDirty = true;
     lightsDirty = true;
     sceneChanged = true;
+    if (keyY(key)==key[1]) terrainChanged=true;  // entity sections are invisible to primary rays
     // Section uploads (edits, and vanilla building sections lazily as they come into view)
     // no longer touch the real-time history: per-pixel depth/normal validation rejects
     // changed geometry, and changed lighting settles within the history cap.
-    (void)key;
 }
 void Renderer::remove(Key key) {
     if (sections.erase(key)) invalidate(key);
@@ -1215,6 +1218,7 @@ void Renderer::sizeFrame(int w,int h,bool classic) {
         return;
     }
     if (w==width && h==height && sample.size()>=size_t(w)*h*sizeof(F4)) return;
+    displayHistory.clear();
     size_t bytes=size_t(w)*h*sizeof(F4);
     // Guides and histories keep their contents across dynamic-resolution steps (the
     // resolve reprojects with the previous frame's size); only a reallocation loses them.
@@ -1444,7 +1448,11 @@ bool Renderer::configureDlss(int outW,int outH,int quality,int* sizes) {
     return true;
 }
 double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int flags,int bounces,int grid) {
-    Timer& timer=timers[rendered%timers.size()];
+    // Reuse the previous frame's timing fence before submitting another trace. Letting
+    // three frames queue up delayed the budget signal and bunched GL presentation.
+    static const int inFlight=std::getenv("SPECTRALGI_INFLIGHT")?
+        std::clamp(std::atoi(std::getenv("SPECTRALGI_INFLIGHT")),1,3):1;
+    Timer& timer=timers[rendered%inFlight];
     if (timer.submitted) {
         // Also bounds frames in flight. Never report an estimate derived from CPU submission time.
         CU(cuEventSynchronize(timer.end));
@@ -1505,8 +1513,28 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         bool still=historyValid && !sceneChanged && prevWidth==w && prevHeight==h;
         for (int i=0;i<CAMERA_FLOATS && still;++i)
             if ((i!=18 || (flags&32)) && camera[i]!=previous[i]) still=false;
+        if ((flags&8) && !(flags&32)) {
+            // Small daylight changes and moving secondary-only entities don't change primary depth.
+            // Never reuse display pixels across a camera move, an edit, or an NGX history reset.
+            static const char* setting=std::getenv("SPECTRALGI_STILL");
+            static const bool settle=!setting || *setting!='0';
+            const bool fixedEye=settle && historyValid && (!useDlss || !dlss.reset) && !terrainChanged && prevWidth==w && prevHeight==h &&
+                  std::equal(camera.begin(),camera.begin()+3,previous.begin()) &&
+                  std::equal(camera.begin()+23,camera.end(),previous.begin()+23) &&
+                  std::abs(camera[14]-previous[14])<.01f && std::abs(camera[15]-previous[15])<.01f &&
+                  std::abs(camera[16]-previous[16])<.01f && camera[19]<.5f;
+            const bool sameView=std::equal(camera.begin()+3,camera.begin()+14,previous.begin()+3);
+            if (useDlss) still=fixedEye && sameView;
+            // During pure rotation the same reprojection holds at every depth, even
+            // across holes in foliage. Never use it for a translation or a zoom.
+            const bool turn=fixedEye && !sameView && std::abs(camera[12]-previous[12])<1e-5f &&
+                std::abs(camera[13]-previous[13])<1e-5f &&
+                std::equal(camera.begin()+3,camera.begin()+12,previous.begin()+3,
+                           [](float a,float b) { return std::abs(a-b)<.01f; });
+            turnFrames=turn?turnFrames+1:0;
+        } else turnFrames=0;
         staticFrames=still ? staticFrames+1 : 0;
-        sceneChanged=false;
+        sceneChanged=terrainChanged=false;
         p.staticFrames=staticFrames;
         p.photonCell=.24f;
         p.historyCap=recentChange>0 ? 8.f : 1e9f;
@@ -1549,12 +1577,15 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
             p.nrcReady=nrcSteps>=32 ? 1 : 0;
             p.nrcValid=nrcValid.as<unsigned>();
         }
+        if ((flags&8) && !(flags&32)) p.fog=terrainFog;
         if (useDlss) {
             // Jitter phases: 8 x (upscale factor)^2 (NVIDIA's recommendation), so every display pixel
             // receives samples at enough sub-pixel positions in every mode.
             const double scale=double(dlss.outW)/double(std::max(w,1));
             const unsigned phases=std::max(8u,unsigned(std::ceil(8.0*scale*scale)));
             const unsigned k=unsigned(rendered%phases)+1;
+            const unsigned phase=unsigned(p.staticFrames)%phases;
+            p.depthCycle=phase==0?-1:phase+1==phases?1:0;
             p.jitter[0]=halton(k,2); p.jitter[1]=halton(k,3);
             p.dlssOn=1; p.meterOnly=1;
             const TexArray* in[6]={&dlss.color,&dlss.diffuse,&dlss.specular,&dlss.normals,&dlss.depth,&dlss.motion};
@@ -1573,7 +1604,7 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         p.lightingHistory=lightingHistories[next].as<F4>(); p.prevLightingHistory=lightingHistories[prev].as<F4>();
         p.resolved=resolved.as<F4>();
         p.output=reinterpret_cast<unsigned*>(out);
-        compositeDepth.reserve(gpu,size_t(w)*h*sizeof(float));
+        compositeDepth.reserve(gpu,size_t(w)*h*sizeof(float)*(useDlss?2:1));
         p.compositeDepth=compositeDepth.as<float>();
         // At least 2.5 starts per pixel (glass/water pixels split into several; a prism pixel can need 4). The previous
         // frame's demand comes back with the exposure readback: the queue grows to 1.25x of it (up to 6 per pixel),
@@ -1681,24 +1712,20 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         profile.mark(gpu.stream,"walk");
         if (useGi) { launch(RestirGi,w,h); giPrevOk=true; profile.mark(gpu.stream,"restir-gi"); }
         else giPrevOk=false;
-        launch(Finish,w,h);
-        profile.mark(gpu.stream,"finish");
         // The cache learns and predicts radiance in display units (x the current exposure): its relative loss has an
         // absolute floor (.01), so in raw units every night scene (radiance ~1e-6) sat far below it - the cache could not
         // tell moonlight from no light, and the dark-adapted eye showed its error as light in a sealed room.
         float nrcScale=displayScale(camera);
         if (useNrc && nrcInfer) {
-            // Paths that ended into the cache get its prediction added before resolve / DLSS.
-            // With DLSS the prediction goes only into its colour surface; the classic buffers are idle.
-            CUdeviceptr P=nrcParams.get(), Q=nrcQueries.get(), QC=nrcQueryCount.get(), S=useDlss ? 0 : sample.get();
-            unsigned long long color=useDlss ? dlss.color.surf : 0;
-            int width=w, height=h;
-            float limit=64.f/nrcScale;
-            void* args[]={&P,&Q,&QC,&S,&color,&width,&height,&limit,&nrcScale};
+            // Complete radiance before the finish pass applies the terrain fade and DLSS pre-exposure.
+            CUdeviceptr P=nrcParams.get(), Q=nrcQueries.get(), QC=nrcQueryCount.get(), S=accum.get();
+            void* args[]={&P,&Q,&QC,&S,&nrcScale};
             const unsigned queries=std::min<unsigned>(unsigned(w)*unsigned(h),NRC_QUERY_CAPACITY);
             CU(cuLaunchKernel(nrcInfer,(queries+127)/128,1,1,128,1,1,0,gpu.stream,args,nullptr));
             profile.mark(gpu.stream,"nrc-infer");
         }
+        launch(Finish,w,h);
+        profile.mark(gpu.stream,"finish");
         if (useNrc) {
             // Train on this frame's records, then one Adam step (bias-corrected).
             CUdeviceptr P=nrcParams.get(), G=nrcGrads.get(), M=nrcMoment.get(), Vv=nrcVariance.get();
@@ -1739,8 +1766,8 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
             if (dlssLog) {
                 int at=-1; float most=0.f;
                 for (int i=0;i<CAMERA_FLOATS;++i) if (i!=18 && std::abs(camera[i]-previous[i])>most) { most=std::abs(camera[i]-previous[i]); at=i; }
-                std::fprintf(stderr,"[dlss] frame %llu %dx%d jitter %.3f %.3f reset %d ms %.1f camera delta %g at %d pos %.5f %.5f %.5f\n",
-                             (unsigned long long)rendered,w,h,in.jitterX,in.jitterY,in.reset,in.frameMs,most,at,camera[0],camera[1],camera[2]);
+                std::fprintf(stderr,"[dlss] frame %llu %dx%d jitter %.3f %.3f reset %d ms %.1f camera delta %g at %d pos %.5f %.5f %.5f still %d\n",
+                             (unsigned long long)rendered,w,h,in.jitterX,in.jitterY,in.reset,in.frameMs,most,at,camera[0],camera[1],camera[2],p.staticFrames);
             }
             // NGX evaluates on the legacy default stream, which does not wait for our non-blocking stream: without this
             // it read the colour / guides while the camera and finish passes of this frame were still writing them, i.e.
@@ -1774,7 +1801,7 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
                 dlss.status=dlss.message();
                 dlss.active=false;
                 std::fprintf(stderr,"[SpectralGI] %s; falling back to the OptiX denoiser\n",dlss.status.c_str());
-                CU(cuMemsetD8Async(out,0,outputBytes,gpu.stream));
+                CU(cuMemsetD8Async(out,0,depthPlane?2*outputBytes:outputBytes,gpu.stream));
             }
             profile.mark(gpu.stream,"display");
         } else if (flags&8) {
@@ -1807,7 +1834,7 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         profile.finish();
         historyValid=true;
     } else {
-        CU(cuMemsetD8Async(out,0,outputBytes,gpu.stream));
+        CU(cuMemsetD8Async(out,0,depthPlane?2*outputBytes:outputBytes,gpu.stream));
         if (!pbo && resolved.size()>=size_t(w)*h*sizeof(F4)) { CU(cuMemsetD8Async(resolved.get(),0,size_t(w)*h*sizeof(F4),gpu.stream)); linearFrame=rendered; }
         historyValid=false;
     }
@@ -1828,9 +1855,9 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
     outputWidth=useDlss ? dlss.outW : w; outputHeight=useDlss ? dlss.outH : h;
     return lastMs;
 }
-void Renderer::readback(void* out,size_t capacity) {
+void Renderer::readback(void* out,size_t capacity,bool depth) {
     require(lastStandalone,"readback requires a completed render with glPbo=0");
-    const size_t bytes=size_t(outputWidth)*outputHeight*4;
+    const size_t bytes=size_t(outputWidth)*outputHeight*(depth?8:4);
     require(capacity>=bytes,"readback buffer is too small");
     CU(cuMemcpyDtoH(out,standalone.get(),bytes));
 }
@@ -2304,12 +2331,10 @@ size_t Renderer::adaptiveLightFloor(size_t pixels,bool caustics) const {
 //    over that set - path-tracing weights in PT tiles, the VCM weights in bidirectional tiles - and light-tracing
 //    splats reach only bidirectional pixels, so for every (path, pixel) pair the weights sum to 1: each pixel gets an
 //    unbiased (bidirectional with merging: consistent) estimate in every iteration it runs;
-//  - samples are averaged per pixel with equal weight; how many samples a pixel takes (k, which iterations count) is
-//    fixed in advance by the schedule, so the average stays unbiased; measuring iterations never enter the image.
-// Decisions per tile: the error per sample of each mode around the pooled mean of both (variance plus missed light)
-// relative to the tile's brightness, times the measured cost per sample; the mode with the better efficiency wins
-// (with hysteresis and a preference for the unbiased path tracer). Path-traced tiles take k = sqrt((R/c) / (R/c of a
-// typical bidirectional tile)) samples (the Lagrange optimum n ~ sqrt(R/c) of sum R/n at a fixed cost), 1..4.
+//  - average the k samples first, then give every image iteration equal weight. Only k for the current iteration
+//    is fixed in advance. Measuring iterations never enter the image. Time and error stops are not fixed counts.
+// adaptiveDecide jointly allocates tile modes, k (1..ADAPT_MAX_K) and the shared photon budget. Increasing k
+// reduces the within-iteration variance, not the part shared by samples using the same light pass.
 // Schedule (iterations relative to the start): 0-3 all bidirectional, 4-19 all path traced (measuring, also trains the
 // guides), then image iterations with a measuring iteration every `period` (8, doubling to 64 while decisions change
 // nothing) in which half of the tiles (alternating checkerboard) run their other mode; decisions after every second
@@ -3177,7 +3202,11 @@ struct DisplayArgs {
     LookArgs look;
     float dlssScale;
     unsigned long long diffuseTex, specularTex;
-    int reflected;
+    int reflected, staticFrames;
+    const PixelInfo* pixels;
+    unsigned long long* still;
+    TurnResolve turn;
+    TerrainFog fog;
 };
 // SPECTRALGI_METER=reflected: the old metering of reflected luminance (tests).
 static bool meterReflected() {
@@ -3188,8 +3217,24 @@ void Renderer::runDisplay(const Params& p,int outW,int outH,bool dlssPath) {
     if (!postDisplay) { launch(Display,unsigned(outW),unsigned(outH)); return; }
     DisplayArgs a{dlssPath ? p.dlssOutput : 0ull,p.denoised,p.albedo,p.histogram,p.exposure,p.camera[27],
                   p.output,p.outputDepth,p.compositeDepth,p.width,p.height,outW,outH,{},dlssPath ? p.dlssPreExposure : 1.f,
-                  dlssPath ? (unsigned long long)dlss.diffuse.tex : 0ull,dlssPath ? (unsigned long long)dlss.specular.tex : 0ull};
-    a.reflected=meterReflected() ? 1 : 0;
+                  dlssPath ? (unsigned long long)dlss.diffuse.tex : 0ull,dlssPath ? (unsigned long long)dlss.specular.tex : 0ull,
+                  meterReflected() ? 1 : 0,0,p.pixelInfo,nullptr,{},p.fog};
+    if ((dlssPath && p.staticFrames>0) || turnFrames) {
+        // One RGBA16 history for stills OR two disjoint raw RGBA8 frames during a pan.
+        const size_t pixels=size_t(outW)*outH, bytes=pixels*8;
+        const bool fresh=displayHistory.size()<bytes;
+        displayHistory.reserve(gpu,bytes);
+        if (turnFrames) {
+            unsigned* data=displayHistory.as<unsigned>();
+            a.turn.current=data+(turnFrames&1u)*pixels;
+            if (!fresh && turnFrames>1) a.turn.previous=data+((turnFrames+1)&1u)*pixels;
+            if (dlssPath) a.turn.motion=dlss.motion.tex;
+            else a.turn.classic=p.motion;
+        } else {
+            a.staticFrames=fresh ? 1 : p.staticFrames;
+            a.still=displayHistory.as<unsigned long long>();
+        }
+    }
     a.look.bloom=lookBloom; a.look.night=lookNight;
     if (lookBloom>0 && postBloomSource) {
         // Bloom of the light above the threshold: pyramid down from half display size, then the weighted sum of the
@@ -3560,6 +3605,12 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_look(JNIEnv*,jclass,jflo
     lookBloom=std::isfinite(bloom) ? std::clamp(float(bloom),0.f,4.f) : 0.f;
     lookNight=std::isfinite(night) ? std::clamp(float(night),0.f,1.f) : 0.f;
 }
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_terrainFog(JNIEnv*,jclass,jfloat start,jfloat end,jboolean sphere,
+                                                                    jfloat r,jfloat g,jfloat b,jfloat alpha,jfloat aerial) {
+    terrainFog={};
+    if (!(end>start) || !std::isfinite(start) || !std::isfinite(end)) return;
+    terrainFog={start,1.f/(end-start),std::clamp(alpha,0.f,1.f),aerial,{r,g,b},sphere!=JNI_FALSE};
+}
 // Distance tiers of the real-time camera paths (Params.tierDistance): beyond `distance` blocks at most `bounces`
 // scattering vertices; band = width of the coverage fade before camera[C_RADIUS]. Global like the light look.
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_tiers(JNIEnv*,jclass,jfloat distance,jint bounces,jfloat band,jfloat lights) {
@@ -3592,6 +3643,12 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_readback(JNIEnv* env,jcl
     withRenderer(env,[&](Renderer& r) {
         void* data=direct(env,buffer,1);
         r.readback(data,static_cast<size_t>(env->GetDirectBufferCapacity(buffer)));
+    });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_readbackFrame(JNIEnv* env,jclass,jobject buffer) {
+    withRenderer(env,[&](Renderer& r) {
+        void* data=direct(env,buffer,1);
+        r.readback(data,static_cast<size_t>(env->GetDirectBufferCapacity(buffer)),true);
     });
 }
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_readLinear(JNIEnv* env,jclass,jobject buffer) {

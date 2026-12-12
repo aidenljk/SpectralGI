@@ -161,6 +161,8 @@ public final class NativeBridge {
     /** Light look of the real-time display (post-process): bloom strength of strong light, night look of weak light
      *  (0 = off each). No renderer needed; applies from the next frame. */
     public static native void look(float bloom, float night);
+    /** Vanilla terrain fade for live denoised frames. Equal start and end disable it. */
+    public static native void terrainFog(float start, float end, boolean sphere, float r, float g, float b, float alpha, float aerial);
     /** Distance tiers of real-time tracing: beyond distance (blocks, 0 = none) paths keep at most bounces scattering
      *  vertices; band = width of the coverage fade at the traced radius (0 = automatic); lights = radius of the light
      *  table (blocks, at least 48 = the default without this call). */
@@ -173,6 +175,8 @@ public final class NativeBridge {
     /** Mean temporal history length (frames) of the last resolved frame, for QA. */
     public static native float historyLength();
     public static native void readback(ByteBuffer rgba);
+    /** Same layout as the interop PBO: RGBA8 followed by first-hit view depth (R32F). */
+    static native void readbackFrame(ByteBuffer rgbaDepth);
     public static native void readLinear(ByteBuffer linearRgba);
     public static native void releasePbo(int glPbo);
     /** Configures DLSS Ray Reconstruction for an output size; returns {optimal w, h, min w, h, max w, h}, or null (see dlssStatus). */

@@ -1,5 +1,9 @@
 # Showcase scenes (headless)
 
+For *After dusk* and the English and Chinese editions of *How light travels*, see the
+[final edit and measurement inputs](../../../docs/validation.md#film-masters). `films.py`, `plates.py` and
+`score.py` share a 24 fps clock. The old `edit-promo.py` cut is not the one on the site.
+
 Scenes for the promo videos, modelled in code and baked without starting the game. The pipeline:
 
 1. **Model**: `Scenes.java` builds each scene as a block map (`Voxel`: `set` / `fill` / `ellipsoid` / `cylinder`,

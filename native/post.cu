@@ -31,6 +31,11 @@ struct DisplayArgs {
     float dlssScale;                     // the DLSS output is pre-exposed (radiance x this)
     unsigned long long diffuseTex, specularTex;   // render-size DLSS albedo guides (NGX rows: top down), or 0
     int reflected;                       // 1: meter reflected luminance (SPECTRALGI_METER=reflected, tests)
+    int staticFrames;
+    const PixelInfo* pixels;
+    ushort4* still;                       // stationary display history, premultiplied RGBA16
+    TurnResolve turn;
+    TerrainFog fog;
 };
 // Illumination metering (an incident-light meter): the histogram gets the luminance a grey card (METER_GREY) would have
 // under each pixel's light, i.e. the pixel's luminance over its albedo. Metering reflected luminance let dark textures
@@ -42,6 +47,8 @@ __device__ float meterAlbedo(const DisplayArgs& a,int x,int y) {
     if(a.reflected) return METER_GREY;
     const int rx=min(a.width-1,int((x+.5f)*a.width/float(a.outW))), ry=min(a.height-1,int((y+.5f)*a.height/float(a.outH)));
     if(a.diffuseTex) {
+        // Fog is a display colour divided by exposure, not illumination on the object.
+        if(a.pixels[ry*a.width+rx].fog>.05f) return 0.f;
         const float4 d=tex2D<float4>(a.diffuseTex,rx+.5f,a.height-ry-.5f);
         const float4 s=a.specularTex?tex2D<float4>(a.specularTex,rx+.5f,a.height-ry-.5f):make_float4(0.f,0.f,0.f,0.f);
         return luminance(vec(d.x+s.x,d.y+s.y,d.z+s.z));
@@ -73,14 +80,87 @@ __device__ V bilinear4(const float4* img,int w,int h,float fx,float fy) {
     const float ax=fx-x0, ay=fy-y0;
     return mix3(mix3(texel4(img,y0*w+x0),texel4(img,y0*w+x1),ax),mix3(texel4(img,y1*w+x0),texel4(img,y1*w+x1),ax),ay);
 }
-// Premultiplied RGBA8: rgb = a T + (1-a) S, alpha = a; the composite then gives a T + (1-a)(S + dst).
-__device__ unsigned packPremultiplied(V T,float a,V S) {
-    const float A=sat(a);
-    const V rgb=T*A+S*(1.f-A);
-    return __float2uint_rn(A*255.f)<<24 | __float2uint_rn(sat(rgb.z)*255.f)<<16 |
+__device__ unsigned rgba8(V rgb,float a) {
+    return __float2uint_rn(sat(a)*255.f)<<24 | __float2uint_rn(sat(rgb.z)*255.f)<<16 |
            __float2uint_rn(sat(rgb.y)*255.f)<<8 | __float2uint_rn(sat(rgb.x)*255.f);
 }
+// For a slow turn, take one more sample along the ray, never the output of a
+// previous blend. A rotation has no parallax, so even the sky uses this flow.
+__device__ void turnSample(const DisplayArgs& a,int x,int y,int rx,int ry,V& rgb,float& alpha) {
+    float u,v;
+    if(a.turn.classic) {
+        const F4 p=a.turn.classic[ry*a.width+rx];
+        if(p.w<=0.f) return;
+        u=p.x-.5f; v=p.y-.5f;
+    } else {
+        const float2 d=tex2D<float2>(a.turn.motion,rx+.5f,a.height-ry-.5f);
+        u=x+d.x*a.outW/a.width; v=y-d.y*a.outH/a.height;
+    }
+    if(!(u>=0.f && v>=0.f && u<a.outW-1 && v<a.outH-1)) return;
+    const int ix=int(u), iy=int(v);
+    const float fx=u-ix, fy=v-iy;
+    V old=gray(0.f);
+    float oldA=0.f;
+    for(int j=0;j<2;++j) for(int i=0;i<2;++i) {
+        const unsigned c=a.turn.previous[(iy+j)*a.outW+ix+i];
+        const float w=(i?fx:1.f-fx)*(j?fy:1.f-fy)*(1.f/255.f);
+        old=old+vec(float(c&255u),float((c>>8)&255u),float((c>>16)&255u))*w;
+        oldA+=float(c>>24)*w;
+    }
+    const V delta=old-rgb;
+    const float change=fmaxf(fabsf(oldA-alpha),fmaxf(maximum(delta),maximum(-delta)));
+    // Classic samples are one render pixel apart, not one reconstructed display pixel.
+    const float w=.46f*(1.f-smooth01(a.turn.classic?(change-.18f)*3.f:(change-.06f)*6.f));
+    rgb=rgb+delta*w;
+    alpha+=(oldA-alpha)*w;
+}
+
+// Premultiplied RGBA8: rgb = a T + (1-a) S, alpha = a; the composite then gives a T + (1-a)(S + dst).
+__device__ unsigned packPremultiplied(DisplayArgs a,int at,int x,int y,V T,float A,V S) {
+    V rgb=T*A+S*(1.f-A);
+    if(a.still || a.turn.current) {
+        const int rx=min(a.width-1,int((x+.5f)*a.width/float(a.outW))), ry=min(a.height-1,int((y+.5f)*a.height/float(a.outH)));
+        const bool stable=a.pixels[ry*a.width+rx].displayKind!=DISPLAY_DYNAMIC;
+        if(a.turn.current) {
+            a.turn.current[at]=rgba8(rgb,A);
+            if(a.turn.previous && stable) turnSample(a,x,y,rx,ry,rgb,A);
+            return rgba8(rgb,A);
+        }
+        if(a.staticFrames>1 && stable) {
+            // A short hold for residual shadow / cutout shimmer. Resolve coverage with colour,
+            // never spatially blur the image, and follow abrupt lighting changes immediately.
+            const ushort4 p=a.still[at];
+            const V old=vec(p.x,p.y,p.z)*(1.f/65535.f), delta=rgb-old;
+            const float oldA=p.w*(1.f/65535.f);
+            const float change=fmaxf(fabsf(A-oldA),fmaxf(maximum(delta),maximum(-delta)));
+            const float t=fmaxf(1.f/min(8,a.staticFrames),smooth01((change-.10f)*4.f));
+            rgb=mix3(old,rgb,t); A=oldA+(A-oldA)*t;
+        }
+        a.still[at]=make_ushort4(__float2uint_rn(sat(rgb.x)*65535.f),__float2uint_rn(sat(rgb.y)*65535.f),
+                                 __float2uint_rn(sat(rgb.z)*65535.f),__float2uint_rn(sat(A)*65535.f));
+    }
+    return rgba8(rgb,A);
+}
 __device__ V encode3(V d) { return vec(filmEncode(d.x),filmEncode(d.y),filmEncode(d.z)); }
+
+// If the centre missed, the denoised sample is sky. Shade just the
+// covered fraction from neighbouring terrain, with its own fog and fade.
+__device__ V silhouetteColor(const DisplayArgs& a,int x,int y,float night,V glow,float& alpha) {
+    V sum=gray(0.f);
+    float area=0.f, weights=0.f;
+    for(int j=-1;j<=1;++j) for(int i=-1;i<=1;++i) {
+        if(unsigned(x+i)>=unsigned(a.width) || unsigned(y+j)>=unsigned(a.height)) continue;
+        const int at=(y+j)*a.width+x+i;
+        if(a.compositeDepth[at]>=1e3f) continue;
+        const float w=i && j?.5f:1.f, covered=w*a.albedo[at].w;
+        const V lit=lookNight(finitePost(color3(a.denoised[at]))*exposureOf(a),night);
+        sum=sum+mix3(encode3(lit+glow),read3(a.fog.rgb),a.pixels[at].fog)*covered;
+        area+=covered;
+        weights+=w;
+    }
+    alpha*=area/fmaxf(weights,.5f);
+    return sum*(1.f/fmaxf(area,1e-6f));
+}
 
 extern "C" __global__ void display(DisplayArgs a) {
     const int x=blockIdx.x*blockDim.x+threadIdx.x, y=blockIdx.y*blockDim.y+threadIdx.y;
@@ -88,7 +168,9 @@ extern "C" __global__ void display(DisplayArgs a) {
     float alpha=0.f;
     const V c=inside?sourceColor(a,x,y,alpha):gray(0.f);
     // Exposure follows the reconstructed image (sparse 1/16 subset, centre weighted).
-    const float albedoY=inside && a.histogram && !(x&3) && !(y&3)?meterAlbedo(a,x,y):0.f;
+    // Reconstructed sky/leaf mixtures do not have the albedo of either surface.
+    const bool meter=inside && a.histogram && !(x&3) && !(y&3) && (a.reflected || alpha>.95f);
+    const float albedoY=meter?meterAlbedo(a,x,y):0.f;
     const bool metered=albedoY>=METER_ALBEDO_MIN;
     if(metered) {   // lanes of a warp that fall into the same bin add their weights with one atomic
         const float Y=luminance(c)*(METER_GREY/fminf(albedoY,1.f));
@@ -101,12 +183,19 @@ extern "C" __global__ void display(DisplayArgs a) {
     if(!inside) return;
     const int at=y*a.outW+x;
     const float mean=a.exposureState?a.exposureState[1]:0.f;   // metered mean luminance (exposure pass)
-    const V d=lookNight(c*exposureOf(a),lookNightScene(mean,a.look.night));
+    const float night=lookNightScene(mean,a.look.night);
+    const V d=lookNight(c*exposureOf(a),night);
     V g=gray(0.f);
     if(a.look.bloomSum && (!a.look.bloomAny || *a.look.bloomAny))
         g=bilinear4(a.look.bloomSum,a.look.gw,a.look.gh,(x+.5f)*.5f-.5f,(y+.5f)*.5f-.5f);
     // Where vanilla's sky shows through (alpha < 1) the bloom is added over it (premultiplied: S over the sky).
-    a.output[at]=packPremultiplied(encode3(d+g),alpha,alpha<1.f?encode3(g):gray(0.f));
+    V surface=encode3(d+g);
+    if(!a.dlssTex) {
+        alpha=a.pixels[at].coverage;
+        if(alpha>0.f && a.albedo[at].w==0.f) surface=silhouetteColor(a,x,y,night,g,alpha);
+        else if(a.fog.invRange>0.f) surface=mix3(surface,read3(a.fog.rgb),a.pixels[at].fog);
+    }
+    a.output[at]=packPremultiplied(a,at,x,y,surface,alpha,alpha<1.f?encode3(g):gray(0.f));
     if(a.outputDepth && a.compositeDepth) {
         // Nearest first-hit depth around the render pixel shown here (3x3).
         const int rx=min(a.width-1,int((x+.5f)*a.width/float(a.outW))), ry=min(a.height-1,int((y+.5f)*a.height/float(a.outH)));

@@ -20,10 +20,12 @@ final class CameraFrame {
     // Exposure compensation in EV, a fixed exposure multiplier (0 = automatic eye
     // adaptation), the minimum ambient floor and the optional HDRI gain/rotation.
     static float ev = Settings.number("exposure", 0, -8, 8);
-    private static final float manual = Settings.number("manualExposure", 0, 0, 4096);
+    static float manual = Settings.number("manualExposure", 0, 0, 4096);
     private static final float ambient = Settings.number("ambient", .0008f, 0, .25f);
     // Light look (Look, post.cu): bloom of strong light and the night look of weak light, a display post-process.
     static volatile boolean lightLook = Settings.flag("lightLook", true);
+    static final float DEFAULT_AERIAL = .07f;
+    static volatile float aerialStrength = Settings.number("aerialStrength", DEFAULT_AERIAL, 0, .4f);
     private static final float lookBloom = Settings.number("lookBloom", Look.BLOOM, 0, 4);
     private static final float lookNight = Settings.number("lookNight", Look.NIGHT, 0, 1);
     private static final float hdriGain = Settings.number("hdriIntensity", 1, 0, 64);
@@ -39,6 +41,24 @@ final class CameraFrame {
     private boolean originSet;
     private float[] frozenSky;
     private Vec3d sky = new Vec3d(.4, .6, .95);
+
+    static void lockExposure() {
+        if (manual > 0) manual = 0;
+        else if (SpectralClient.lastExposure > 0) manual = SpectralClient.lastExposure;
+        Settings.put("manualExposure", manual);
+    }
+
+    static void stepExposure(boolean down) {
+        float next = ev + (down ? -.25f : .25f);
+        next = next > 2 ? -2 : next < -2 ? 2 : next;
+        if (manual > 0) {
+            // A locked value already includes the EV at lock time.
+            manual = Math.clamp(manual * (float)Math.pow(2, next - ev), .0001f, 4096);
+            Settings.put("manualExposure", manual);
+        }
+        ev = next;
+        Settings.put("exposure", ev);
+    }
 
     float[] read(Camera cam, ClientWorld world, Matrix4f view, Matrix4f projection, float tick) {
         inverse.set(projection).mul(view).invert();

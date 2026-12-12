@@ -21,6 +21,14 @@ struct Rng {
     float next() { return random01(s); }
     unsigned seed() { return hash32(s += 0x9e3779b9u); }
 };
+// One packet for both sides of a shared light pass. A single shift stratifies merging passes,
+// but would let previous measurements predict the next BPT packet in non-merging Adaptive.
+// Use a separate counter stream there, including measuring iterations and after a resume.
+SG float packetSample(const OfflineParams& p) {
+    const unsigned shift=hash32(p.seed^0x51ed270bu), step=unsigned(p.iteration)*0x9e3779b9u;
+    const unsigned g=p.integrator==7 && p.bidirMode==3 ? hash32(shift^step) : shift+step;
+    return float(g>>8)*(1.f/16777216.f);
+}
 // Primary sample space for PSSMLT: values are mutated lazily (Kelemen et al. 2002, as in pbrt-v3).
 // ------------------------------------------------------------------ scene helpers
 // spec(): lights only (emitters, sky, sun). BSDFs are evaluated per wavelength from reflectance spectra (evalDirS).
@@ -251,6 +259,13 @@ struct Vertex {                         // stored light-subpath vertex
     bool water;                         // medium collision in water (uses existing padding)
     int band;                           // 0: all wavelengths; 1..NW: a wavelength branch (its own chains in the photon grids)
 };
+// The spatial grid is a broad phase for a *surface* disk. A photon on a step tread has
+// the wrong area density for the riser: dividing by the riser's grazing cosine can make
+// it arbitrarily bright. Use geometric planes, not shading normals or quad IDs. Opposite
+// sides of one sheet can meet (transmission); allow 1 mm for floating-point hit error.
+SG bool onMergeDisk(V d,float radius2,V receiver,V photon) {
+    return dot3(d,d)<=radius2 && fabsf(dot3(receiver,photon))>.9999f && fabsf(dot3(receiver,d))<1e-3f;
+}
 struct State {
     V o,d; SP beta; Wavelengths w; Media media; int len; bool finite, specular, light;
     bool look;                          // camera subpath before its first scattering vertex: rays look (scene.cuh VIS_LOOK)
@@ -807,7 +822,6 @@ template<class Vs,class Ps> struct PairSink {
     bool wantsSplats() const { return ps!=nullptr; }
 };
 struct NoMerger { V merge(const State&,const Hitinfo&,const Config&) { return gray(0.f); } };
-struct NoVertices { int count() const { return 0; } const Vertex& at(int) const { return *static_cast<const Vertex*>(nullptr); } float scale() const { return 1.f; } };
 
 // PSSMLT evaluation over BPT: one light subpath (reservoir of LOCAL_VERTICES connectable vertices) and one camera
 // subpath from the primary samples; contributions (the camera splat + a reservoir of MLT_SPLATS-1 light-tracing

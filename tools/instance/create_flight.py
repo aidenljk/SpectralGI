@@ -23,7 +23,7 @@ def install(game, instance):
     write_json(pack/"data/minecraft/tags/function/tick.json", {"values":["spectral_flight:tick"]})
     folder=pack/"data/spectral_flight/function"
     write_function(folder,"prepare",["tag @s remove spectral_flight","gamemode spectator @s",
-                                    "time set 4300","weather clear"])
+                                    "time set 3400","weather clear"])
     write_function(folder,"go",["tag @s add spectral_flight"])
     write_function(folder,"tick",["execute as @a[tag=spectral_flight] at @s run tp @s ~ ~ ~-0.8 180 32"])
     (game/"mods").mkdir(exist_ok=True)

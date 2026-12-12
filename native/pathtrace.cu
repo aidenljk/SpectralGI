@@ -1,4 +1,5 @@
 #define SPECTRALGI_OPTIX
+#define SPECTRALGI_REALTIME
 #include <optix.h>
 #include <optix_device.h>
 #include "bsdf.cuh"
@@ -947,6 +948,11 @@ SG void writeDlssGuides(uint3 id,int at,float jx,float jy,V world,bool direction
     if(!params.dlssOn) return;
     float px=0.f,py=0.f;
     bool ok=previousPixel(world,direction,px,py);
+    // A distant surface loses its texture in the fog. Do not let RR demodulate
+    // the horizon with a dark green leaf, including the guides behind glass.
+    const float fade=params.pixelInfo[at].fog;
+    diffuse=mix3(diffuse,gray(.5f),fade);
+    specular=specular*(1.f-fade);
     // NGX (D3D/Vulkan convention) expects row 0 at the top: rows and the vertical motion flip.
     const int x=int(id.x), y=params.height-1-int(id.y);
     surf2Dwrite(make_float4(diffuse.x,diffuse.y,diffuse.z,1.f),params.dlssSurface[1],x*16,y);
@@ -1187,8 +1193,8 @@ extern "C" __global__ void __raygen__restir() {
     if(!(g.w>0.f)) { params.restirFinal[at]=ReservoirDI{-1,0.f,0.f,0.f,0.f,0.f,0.f,0.f}; return; }
     const unsigned* hw=params.restirHit+4*size_t(at);
     const Hit h={__uint_as_float(hw[0]),hw[1],hw[2],hw[3]};
-    const PixelInfo info=params.pixelInfo[at];
-    const V eye=cameraOrigin(), dir=rayDirection(params.camera,id.x+info.jx,id.y+info.jy);
+    const float jx=params.dlssOn?params.jitter[0]:.5f, jy=params.dlssOn?params.jitter[1]:.5f;
+    const V eye=cameraOrigin(), dir=rayDirection(params.camera,id.x+jx,id.y+jy);
     const Surface s=unpack(h,eye,dir);
     Scatter v; v.bsdf=makeBsdf(s,-dir); v.wo=-dir; v.medium=false; v.g=0.f;
     const V p=s.point, n=v.bsdf.ns;
@@ -1229,6 +1235,32 @@ extern "C" __global__ void __raygen__restir() {
     params.restirFinal[at]=resEnd(b,(params.restirMode&4)?Z:b.r.M);
 }
 struct Start { V origin,dir,weight; Media media; int band; unsigned flags; };    // flags: START_* (shared.h)
+// DLSS reconstructs colour but not the depth the vanilla composite tests. With a fixed
+// projection and terrain, keep the front of each pixel's jitter footprint. Do not feed
+// this conservative depth back to motion, DLSS guides or light transport.
+SG void compositeHit(int at,float z) {
+    if(!params.compositeDepth) return;
+    if(params.dlssOn) {
+        // Retire old minima once a fresh cycle covers the full footprint. Animated
+        // cutouts (kelp, fire) can disappear without a terrain rebuild.
+        float& cycle=params.compositeDepth[params.width*params.height+at];
+        cycle=params.depthCycle<0?z:fminf(z,cycle);
+        if(params.depthCycle>0) z=cycle;
+        else if(params.staticFrames>0) z=fminf(z,params.compositeDepth[at]);
+    }
+    params.compositeDepth[at]=z;
+}
+SG float primaryLimit(V dir,float radius) {
+    float limit=radius*1.75f;
+    // A fully fogged hit is indistinguishable from the vanilla background. Giving
+    // RR a depth and a saturated colour there outlined otherwise invisible trees.
+    const TerrainFog& fog=params.fog;
+    if(fog.invRange>0.f && fog.alpha>=1.f && !params.hdri) {
+        const float scale=fog.sphere?1.f:fmaxf(sqrtf(dir.x*dir.x+dir.z*dir.z),fabsf(dir.y));
+        limit=fminf(limit,fmaxf(.001f,(fog.start+1.f/fog.invRange)/scale));
+    }
+    return limit;
+}
 extern "C" __global__ void __raygen__camera() {
     uint3 id=optixGetLaunchIndex();
     int at=id.y*params.width+id.x;
@@ -1238,12 +1270,14 @@ extern "C" __global__ void __raygen__camera() {
     float jy=reference?random01(seed):params.dlssOn?params.jitter[1]:.5f;
     V eye=cameraOrigin(),dir=rayDirection(params.camera,id.x+jx,id.y+jy);
     float radius=params.camera[C_RADIUS]>0.f?params.camera[C_RADIUS]:FAR_RAY;
-    Hit h=trace(eye,dir,radius*1.75f,OPTIX_RAY_FLAG_NONE,VIS_PRIMARY|VIS_LOOK);   // entities: rasterized by vanilla
+    Hit h=trace(eye,dir,primaryLimit(dir,radius),OPTIX_RAY_FLAG_NONE,VIS_PRIMARY|VIS_LOOK);   // entities: rasterized by vanilla
     Media medium={params.camera[C_UNDERWATER]>.5f?3u:0u,0u};
     V sigmaS,sigmaT; float g;
     bool cameraScatters=scatteringMedium(medium.current,sigmaS,sigmaT,g);
-    if(h.t<0.f && !cameraScatters) {
+    if(h.t<0.f && (!cameraScatters || (!reference && !medium.current && !params.hdri))) {
         // Vanilla keeps drawing its own sky (clouds, celestial sprites) unless an HDRI replaces it.
+        // Air haze still scatters on the way to surfaces. Replacing only the visible sky
+        // with the traced one would leave a blue contour of vanilla fog along the canopy.
         const V sky=skyRadiance(dir)+keyRadiance(keyLight(),dir);
         const float skyAlpha=params.hdri?1.f:0.f;
         if(!params.dlssOn) {
@@ -1254,8 +1288,8 @@ extern "C" __global__ void __raygen__camera() {
         }
         writeMotion(id,at,dir,true,0.f,-dir);
         params.accum[at]=four(sky,0.f);
-        params.pixelInfo[at]={skyAlpha,0.f,1.f,1.f,1.f,1.f,jx,jy};
-        if(params.compositeDepth) params.compositeDepth[at]=1e4f;
+        params.pixelInfo[at]={skyAlpha,0.f,1.f,1.f,1.f,1.f,0.f,0};
+        compositeHit(at,1e4f);
         if(params.albedo) params.albedo[at]=four(gray(1.f),params.hdri?1.f:0.f);
         writeDlssGuides(id,at,jx,jy,dir,true,gray(0.f),gray(0.f),-dir,1.f,1e4f);
         if((params.flags&(RESTIR|RESTIR_GI)) && params.restirGeom) restirInvalid(at);
@@ -1272,7 +1306,10 @@ extern "C" __global__ void __raygen__camera() {
             else restirSurface(at,h,first,dir);
         } else restirInvalid(at);
     }
+    // Leaf albedo in transport is R+T. A one-sided guide (R) overmeters a backlit
+    // crown, while R+T lifts dense foliage too far. Split the difference in EV.
     V guideAlbedo=hitSomething?first.albedo:gray(1.f);
+    if(hitSomething && first.leaf && !reference) guideAlbedo=guideAlbedo*sqrtf(1.f-first.translucency);
     int maxScatter=reference?(1<<20):max(1,min(12,params.bounces));
     Start starts[6];
     int count=0;
@@ -1435,7 +1472,7 @@ extern "C" __global__ void __raygen__camera() {
     // Through glass or water the walk pass may replace the guides with the surface seen behind it:
     // it needs where that view starts (distance along the camera ray), how much it is compressed
     // (water), and the interface's transmittance to tint the albedo it reports.
-    params.pixelInfo[at]={coverage,h.t+slabDepth,virtualScale,guideTint.x,guideTint.y,guideTint.z,jx,jy};
+    params.pixelInfo[at]={coverage,h.t+slabDepth,virtualScale,guideTint.x,guideTint.y,guideTint.z,0.f,0};
     if(!params.dlssOn) params.guide[at]=four(normal*guideClass,distance);
     writeMotion(id,at,point,!hitSomething,gloss,normal);
     // The composite is depth-tested against vanilla's depth buffer with the FIRST surface (glass and
@@ -1446,7 +1483,29 @@ extern "C" __global__ void __raygen__camera() {
     float missDepth=1e4f;
     if(!hitSomething && params.camera[C_UNDERWATER]>.5f)
         missDepth=radius/fmaxf(fabsf(dir.x),fmaxf(fabsf(dir.y),fabsf(dir.z)))*dot3(dir,read3(params.camera+3));
-    if(params.compositeDepth) params.compositeDepth[at]=hitSomething?h.t*dot3(dir,read3(params.camera+3)):missDepth;
+    compositeHit(at,hitSomething?h.t*dot3(dir,read3(params.camera+3)):missDepth);
+    if(hitSomething && params.fog.invRange>0.f) {
+        // Use the primary hit, not a virtual point behind glass or the dilated depth for GL.
+        const TerrainFog& f=params.fog;
+        const float d=f.sphere?h.t:h.t*fmaxf(sqrtf(dir.x*dir.x+dir.z*dir.z),fabsf(dir.y));
+        const float fade=f.alpha*smooth01((d-f.start)*f.invRange);
+        const float range=fmaxf(h.t-8.f,0.f)/88.f;
+        const float air=f.aerial*range*range/(1.f+range*range);
+        // Only RR needs the inverse film curve. Split its tail into coverage over the fogged
+        // horizon to bound the inverse near white. OptiX applies the full fade after denoising.
+        const float total=fade+(1.f-fade)*air;
+        const float blend=params.dlssOn && !params.hdri && f.alpha>=1.f ? fminf(total,.85f) : total;
+        params.pixelInfo[at].fog=blend;
+        if(total>blend) params.pixelInfo[at].coverage*=(1.f-total)/(1.f-blend);
+    }
+    if(params.flags&DENOISE) {
+        // Reflections, water, glass and emissive sprites can move even with a stationary camera.
+        if(hitSomething && (transmissive(first.material) || kind(first.material)==5 ||
+                            (kind(first.material)==4 && !first.leaf) || first.alpha<.2f))
+            params.pixelInfo[at].displayKind=DISPLAY_DYNAMIC;
+        else if(hitSomething && first.leaf && first.alpha>=.7f && first.translucency>.49f)
+            params.pixelInfo[at].displayKind=DISPLAY_LEAF;
+    }
     if(params.dlssOn) {
         // Guides come from the first surface itself (deterministic per pixel, even when the camera
         // ray scattered in water first). Through clear glass or water they describe the surface seen
@@ -1463,7 +1522,7 @@ extern "C" __global__ void __raygen__camera() {
         } else if(hitSomething) {
             // Ray Reconstruction wants the normal the BRDF was shaded with (normal maps included).
             Bsdf m=makeBsdf(first,-dir);
-            diffuse=m.diffuse; f0=first.f0; rough=sqrtf(first.alpha); gNormal=m.ns;
+            diffuse=m.leaf?guideAlbedo:m.diffuse; f0=first.f0; rough=sqrtf(first.alpha); gNormal=m.ns;
         }
         float nv=fabsf(dot3(dir,gNormal));
         float depth=hitSomething?distance*dot3(dir,read3(params.camera+3)):1e4f;
@@ -1477,11 +1536,12 @@ extern "C" __global__ void __raygen__camera() {
 SG void guideBehind(unsigned pixel,V normal,V albedo,V f0,float alpha,float travelled) {
     const PixelInfo info=params.pixelInfo[pixel];
     const uint3 id=make_uint3(pixel%unsigned(params.width),pixel/unsigned(params.width),0u);
-    const V eye=cameraOrigin(), view=rayDirection(params.camera,id.x+info.jx,id.y+info.jy);
+    const float jx=params.jitter[0], jy=params.jitter[1];
+    const V eye=cameraOrigin(), view=rayDirection(params.camera,id.x+jx,id.y+jy);
     const V n=dot3(normal,view)<0.f?normal:-normal;
     const float distance=info.guideBase+travelled*info.virtualScale, rough=sqrtf(alpha);
     const V tint=vec(info.tintR,info.tintG,info.tintB);
-    writeDlssGuides(id,int(pixel),info.jx,info.jy,eye+view*distance,false,albedo*tint,
+    writeDlssGuides(id,int(pixel),jx,jy,eye+view*distance,false,albedo*tint,
                     specularAlbedo(f0,rough,fabsf(dot3(view,n)))*tint,n,rough,distance*dot3(view,read3(params.camera+3)));
 }
 
@@ -1526,6 +1586,37 @@ SG void walkPass() {
 }
 extern "C" __global__ void __raygen__walk() { walkPass<false>(); }
 extern "C" __global__ void __raygen__walkGi() { walkPass<true>(); }
+// Vanilla fades in display space. Inverting its sky colour BEFORE the blend
+// turns a near-white blue channel into several stops of spurious blue light.
+// Invert the mixed colour instead, retaining over-range energy for bloom.
+SG float foggedLight(float x,float fog,float t) {
+    const float c=sat(filmEncode(x)*(1.f-t)+fog*t);
+    const float y=c<=.04045f?c/12.92f:powf((c+.055f)/1.055f,2.4f);
+    const float a=2.43f*y-2.51f, b=.59f*y-.03f;
+    return (-b-sqrtf(b*b-.56f*a*y))/(2.f*a)+(1.f-t)*fmaxf(0.f,x-7.24166f);
+}
+// Display-only approximation to diffusion in a cluster of thin leaves. Share
+// a little light over roughly one leaf, not across gaps, sky or distant trees.
+// The walk, shadows, material guides and cutout coverage stay independent.
+SG V canopyLight(int x,int y,float depth,V lit,float exposure) {
+    const float footprint=depth*(2.f*params.camera[12]/params.height);
+    const int step=int(clampf(.075f/fmaxf(footprint,.001f)+.5f,1.f,5.f));
+    V sum=gray(0.f);
+    float weights=0.f;
+    for(int k=0;k<4;++k) {
+        const int sx=x+(k==0?-step:k==1?step:0), sy=y+(k==2?-step:k==3?step:0);
+        if(unsigned(sx)>=unsigned(params.width) || unsigned(sy)>=unsigned(params.height)) continue;
+        const int j=sy*params.width+sx;
+        const PixelInfo& other=params.pixelInfo[j];
+        if(other.displayKind!=DISPLAY_LEAF) continue;
+        const float w=sat(1.f-fabsf(other.guideBase-depth)*.6f);
+        const V c=finite3(color3(params.accum[j]));
+        const float safe=w/(1.f+exposure*luminance(c));
+        sum=sum+c*safe;
+        weights+=safe;
+    }
+    return lit+(sum-lit*weights)*(.28f/fmaxf(2.f,weights));
+}
 // Finish pass: the summed radiance becomes the DLSS colour input, or the classic resolve inputs with the
 // first surface's diffuse illumination demodulated (stored divided by its albedo; channels with almost
 // no diffuse albedo stay in the remainder, as do emission, reflections and views through glass/water).
@@ -1535,8 +1626,16 @@ extern "C" __global__ void __raygen__finish() {
     const PixelInfo info=params.pixelInfo[at];
     const V result=finite3(color3(params.accum[at]));
     if(params.dlssOn) {
-        const float limit=64.f/currentExposure(), k=params.dlssPreExposure>0.f?params.dlssPreExposure:1.f;
-        surf2Dwrite(make_float4(fminf(result.x,limit)*k,fminf(result.y,limit)*k,fminf(result.z,limit)*k,info.coverage),
+        const float exposure=currentExposure(), limit=64.f/exposure, k=params.dlssPreExposure>0.f?params.dlssPreExposure:1.f;
+        V lit=vec(fminf(result.x,limit),fminf(result.y,limit),fminf(result.z,limit));
+        if(info.displayKind==DISPLAY_LEAF) lit=canopyLight(int(id.x),int(id.y),info.guideBase,lit,exposure);
+        V c=lit*k;
+        if(info.fog>0.f) {
+            const V f=read3(params.fog.rgb), d=lit*exposure;
+            c=vec(foggedLight(d.x,f.x,info.fog),foggedLight(d.y,f.y,info.fog),
+                  foggedLight(d.z,f.z,info.fog))*(k/exposure);
+        }
+        surf2Dwrite(make_float4(c.x,c.y,c.z,info.coverage),
                     params.dlssSurface[0],int(id.x)*16,params.height-1-int(id.y));
         return;
     }
@@ -1582,6 +1681,31 @@ SG void meter(uint3 id,V c,int width,int height) {
     const float Y=luminance(c);
     float cx=(id.x+.5f)/width-.5f, cy=(id.y+.5f)/height-.5f;
     atomicAdd(params.histogram+exposureBin(log2f(fmaxf(Y,1e-12f))),cx*cx+cy*cy<.09f?3u:1u);
+}
+// The classic denoiser copies the centre ray's binary sky mask. At an upscaled
+// silhouette measure coverage instead: eight fixed visibility rays, no shading
+// or history. Keep the centre sample and its depth for motion and metering.
+SG void silhouetteCoverage(uint3 id,int at) {
+    if(params.hdri || params.camera[C_UNDERWATER]>.5f) return;
+    const bool sky=params.compositeDepth[at]>=1e3f;
+    bool edge=false;
+    for(int y=-1;y<=1;++y) for(int x=-1;x<=1;++x) {
+        const int i=int(id.x)+x, j=int(id.y)+y;
+        if(unsigned(i)<unsigned(params.width) && unsigned(j)<unsigned(params.height))
+            edge|=(params.compositeDepth[j*params.width+i]>=1e3f)!=sky;
+    }
+    if(!edge) return;
+    const float radius=params.camera[C_RADIUS]>0.f?params.camera[C_RADIUS]:FAR_RAY;
+    int hits=sky?0:1;
+    #pragma unroll 1
+    for(int i=0;i<8;++i) {
+        // A rotated grid with a different x and y in each stratum.
+        const float x=(i+.5f)*.125f, y=(((3*i+1)&7)+.5f)*.125f;
+        const V dir=rayDirection(params.camera,id.x+x,id.y+y);
+        hits+=trace(cameraOrigin(),dir,primaryLimit(dir,radius),OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT,
+                    VIS_PRIMARY|VIS_LOOK).t>=0.f;
+    }
+    params.pixelInfo[at].coverage=(sky?1.f:params.albedo[at].w)*(hits*(1.f/9.f));
 }
 extern "C" __global__ void __raygen__resolve() {
     uint3 id=optixGetLaunchIndex();
@@ -1668,7 +1792,9 @@ extern "C" __global__ void __raygen__resolve() {
         if(wL>.05f) { countL=fminf(nL/wL+1.f,capL); light=mix3(sumL*(1.f/wL),lc,1.f/countL); }
     }
     V combined=other+albedo*light;
-    meter(id,combined,params.width,params.height);
+    // Denoised frames are metered once, in display. Adding reflected light here too
+    // gave sky pixels a vote and mixed two incompatible histograms on the OptiX path.
+    if(!(params.flags&DENOISE)) meter(id,combined,params.width,params.height);
     // Diagnostics: mean temporal history length over the metered pixels.
     if(params.histogram && !(id.x&3u) && !(id.y&3u)) {
         atomicAdd(params.histogram+EXPOSURE_BINS,unsigned(demodulated?countL:countO));
@@ -1686,6 +1812,7 @@ extern "C" __global__ void __raygen__resolve() {
     }
     params.resolved[at]=four(shown,countO);
     if(!(params.flags&DENOISE)) { params.output[at]=displayColor(combined,current.w); writeOutputDepth(at,id.x,id.y,params.width,params.height); }
+    else silhouetteCoverage(id,at);
 }
 // Runs once after the frame: robust mean of the 45..97th percentile in log2 space,
 // partial adaptation (dark scenes end ~1 stop darker than daylight), asymmetric speed.
@@ -1723,7 +1850,7 @@ extern "C" __global__ void __raygen__display() {
         return;
     }
     int at=id.y*params.width+id.x;
+    meter(id,color3(params.denoised[at]),params.width,params.height);
     params.output[at]=displayColor(color3(params.denoised[at]),params.albedo[at].w);
     writeOutputDepth(at,id.x,id.y,params.width,params.height);
 }
-

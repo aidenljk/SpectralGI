@@ -1,71 +1,124 @@
-"""Original stereo score for the two 24 fps cuts. All voices generated locally, no samples."""
+"""After dusk and How light travels. Original stereo score, no recorded samples."""
 import wave
+
 import numpy as np
 
+
 SR = 48000
+FPS = 24
+BEAT = 12  # frames, 120 bpm
+
 
 def score(path, duration, tech):
     rng = np.random.default_rng(301 if tech else 211)
-    n = int(duration * SR)
+    n = duration * SR
     mix = np.zeros((n, 2), np.float32)
-    beat = 2/3
-    def add(t, a, pan=.5):
-        i = int(round(t * SR))
-        if not 0 <= i < n: return
-        z = a[:n-i]
-        mix[i:i+len(z),0] += z * np.sqrt(1-pan)
-        mix[i:i+len(z),1] += z * np.sqrt(pan)
-    def note(start, pitch, amp, dur, mode, pan):
-        f = 440*2**((pitch-69)/12)
-        t = np.arange(int(SR*dur), dtype=np.float32)/SR
+
+    def add(frame, voice, pan=.5):
+        i = round(frame * SR / FPS)
+        z = voice[max(0, -i):n-i]
+        i = max(0, i)
+        mix[i:i+len(z), 0] += z * np.sqrt(1-pan)
+        mix[i:i+len(z), 1] += z * np.sqrt(pan)
+
+    def note(frame, pitch, amp, dur, mode, pan=.5):
+        f = 440 * 2**((pitch-69)/12)
+        t = np.arange(round(SR*dur))/SR
         q = 2*np.pi*t*f
         if mode == 'key':
             body = (np.sin(q)+.43*np.sin(q*1.0017)+.38*np.sin(q*2.001)*np.exp(-1.2*t)
                     +.17*np.sin(3.004*q)*np.exp(-2.4*t)+.05*np.sin(6.015*q)*np.exp(-7*t))
-            sig = body * (1-np.exp(-130*t)) * np.exp(-(1.4+f/1200)*t)
+            sig = body * (1-np.exp(-160*t)) * np.exp(-(1.4+f/1200)*t)
         elif mode == 'bow':
             sig = (np.sin(q+.6*np.sin(t*3))+.55*np.sin(.997*q)+.24*np.sin(2.001*q)
                    +.11*np.sin(3.004*q)) * np.sin(np.pi*t/dur)**2
+        elif mode == 'glass':
+            # The four-note signature is first heard as individual attacks,
+            # then as a single chord when the four rays meet at the end.
+            sig = (np.sin(q+.7*np.sin(2.82*q)*np.exp(-9*t)) + .22*np.sin(3.99*q))
+            sig *= (1-np.exp(-365*t))*np.exp(-2.1*t)
         else:
-            sig = (np.sin(q)+.11*np.sin(2*q))*(1-np.exp(-15*t))*np.exp(-.85*t)
-        add(start,sig*amp*np.minimum(1,(dur-t)*12),pan)
-    def air(start,dur,level):
-        for pan in (.13,.87):
-            t=np.arange(int(SR*dur))/SR
-            noise=rng.standard_normal(len(t))
-            z=np.cumsum(noise)
-            z=(z-np.roll(z,42))/6.5-(z-np.roll(z,650))/100
-            add(start,level*z*np.sin(np.pi*t/dur)**2,pan)
-    chords = [(38,57,62,64,69),(34,53,57,62,65),(41,57,60,65,67),(36,55,60,64,67),
-              (31,50,57,58,65),(34,53,60,62,69),(38,52,57,62,65),(36,55,60,62,67),
-              (34,53,57,62,69),(41,53,60,65,69),(36,55,60,64,67),(38,57,62,64,69)]
-    if tech: chords=chords[2:]+chords[:2]
-    for bar in range(int(duration/beat/4)+1):
-        ch=chords[bar%len(chords)]
-        st=bar*4*beat
-        for j,p in enumerate(ch[1:]):
-            note(max(0,st-.65)+j*.031,p,.034 if tech else .045,4.35,'bow',[.2,.7,.36,.84][j])
-        note(st,ch[0],.123,3.8,'bass',.5)
-        pattern=[(0,1),(1.5,3),(2,4),(3.5,2)] if tech else [(0,4),(1.5,3),(2.5,1)]
-        if not tech and bar in (2,5,6,7,9):
-            pattern=[(0,1),(.5,2),(1,3),(1.5,4),(2.5,3),(3,2),(3.5,3)]
-        if not tech and bar==11: pattern=[(0,1),(.12,3),(.24,4),(.32,3)]
-        for k,(delay,j) in enumerate(pattern):
-            note(st+beat*delay,ch[j]+(12 if (k==1 and bar%3==1) else 0),.08 if k else .146,3,'key',.32+.11*j)
-        if bar>0 and st<duration-3:
-            t=np.arange(int(SR*.42))/SR
-            for b in [0,2]:
-                add(st+b*beat,.094*np.sin(2*np.pi*(49*t+1.33*(1-np.exp(-41*t))))*np.exp(-13*t))
-            air(st+beat*.86,.19,.009)
-            air(st+beat*2.93,.26,.007)
-    for i in ([0,8,16,24,32,40] if tech else [0,4.667,8.667,15.33,19.33,22,24.67,28.67]):
-        air(max(0,i-1.45),2.45,.019 if not tech else .009)
-    for delay,decay in [(.037,.11),(.081,.085),(.139,.09),(.257,.095),(.50,.133),(.75,.108),(1,.084)]:
-        a=int(delay*SR)
-        mix[a:] += mix[:-a,::-1]*decay
-    mix *= (np.minimum(1,np.arange(n)/(.13*SR))*np.minimum(1,np.arange(n)[::-1]/(1.65*SR)))[:,None]
-    mix = np.tanh(mix * (.145/max(.005,mix.std())))
+            sig = (np.sin(q)+.24*np.sin(2*q)+.09*np.sin(3*q))*(1-np.exp(-31*t))*np.exp(-.93*t)
+        add(frame, sig*amp*np.minimum(1, (dur-t)*12), pan)
+
+    def swell(frame, length, level):
+        for pan in (.12, .88):
+            t = np.arange(round(length * SR/FPS))/SR
+            z = np.cumsum(rng.standard_normal(len(t)))
+            z = (z-np.roll(z, 42))/6.5 - (z-np.roll(z, 650))/100
+            add(frame-length/2, level*z*np.sin(np.pi*t*FPS/length)**2, pan)
+
+    def pulse(frame, level):
+        t = np.arange(SR//2)/SR
+        add(frame, level*np.sin(2*np.pi*(49*t+1.33*(1-np.exp(-41*t))))*np.exp(-11*t))
+
+    chords = [(38, 57, 62, 64, 69), (34, 53, 57, 62, 65), (41, 57, 60, 65, 67), (36, 55, 60, 64, 67),
+              (31, 50, 57, 58, 65), (34, 53, 60, 62, 69), (38, 52, 57, 62, 65), (36, 55, 60, 62, 67)]
+    # Leave the opening slits and the dive free of percussion. Accelerate
+    # the figure in the ice gallery without changing the underlying clock.
+    if tech:
+        sequence = [2, 3, 0, 4, 5, 7, 0, 1, 2, 3, 4, 0, 5, 6, 3, 4, 1, 2, 3, 0, 7]
+    else:
+        sequence = [0, 0, 1, 2, 3, 4, 5, 6, 0, 1, 3, 6, 7, 2, 3]
+    for bar, idx in enumerate(sequence):
+        ch = chords[idx]
+        start = bar*4*BEAT
+        for j, p in enumerate(ch[1:]):
+            note(start-24+j*.8, p, .033 if tech else .045, 4, 'bow', [.2, .7, .36, .84][j])
+        note(start, ch[0], .112, 3.55, 'bass')
+        pattern = [(0, 1), (1.5, 3), (2, 4), (3.5, 2)] if tech else [(0, 4), (1.5, 3), (2.5, 1)]
+        if not tech and 7 <= bar <= 9:
+            pattern = [(0, 1), (.5, 2), (1, 3), (1.5, 4), (2.5, 3), (3, 2), (3.5, 3)]
+        if not tech and bar in (0, 10, 14):
+            pattern = [(0, 1)]
+        for k, (delay, j) in enumerate(pattern):
+            note(start+BEAT*delay, ch[j]+(12 if k == 1 and bar % 3 == 1 else 0),
+                 .072 if k else .124, 3, 'key', .32+.11*j)
+        if tech or 1 <= bar <= 9 or bar == 13:
+            pulse(start, .085)
+            if 7 <= bar <= 9 or tech:
+                pulse(start+2*BEAT, .062)
+            swell(start+BEAT, 6, .007)
+            swell(start+3*BEAT, 6, .006)
+
+    mark = duration*FPS - 72
+    if tech:
+        for f in [0, 144, 288, 432, 552, 720, 840]:
+            swell(f, 40, .012)
+            note(f, 81, .044, 1.6, 'glass', .65)
+    else:
+        for f, p, pan in [(0, 74, .25), (24, 81, .7), (36, 76, .4), (48, 86, .56)]:
+            note(f, p, .13, 2.8, 'glass', pan)
+        for f in (48, 156, 240, 360, 432, 468, 504, 604):
+            swell(f, 54 if f in (240, 504, 604) else 30, .028 if f in (360, 504, 604) else .019)
+            pulse(f, .126)
+        for j, f in enumerate((516, 534, 546, 579, 596, 606, 612, 624)):
+            note(f, [76, 81, 74, 76, 79, 84, 88, 91][j], .079, 2, 'glass', rng.uniform(.17, .83))
+
+    swell(mark+8, 46, .021)
+    for j, pitch in enumerate((74, 81, 76, 86)):
+        note(mark+j*3, pitch, .096, 2.5, 'glass', .16+.22*j)
+    note(mark+24, 38, .155, 2, 'bass')
+    for pitch in (57, 62, 66, 69):
+        note(mark+24, pitch, .089, 2, 'key')
+    for delay, decay in [(.037, .11), (.081, .085), (.139, .09), (.257, .095), (.50, .133), (.75, .108), (1, .084)]:
+        a = int(delay*SR)
+        mix[a:] += mix[:-a, ::-1]*decay
+    if not tech:
+        # Muffle the mix during the dive; let the upper partials break
+        # through at the moving waterline, frame 604.
+        a, b = 492*SR//FPS, 613*SR//FPS
+        wet = mix[a:b].copy()
+        for _ in range(2):
+            integral = np.pad(wet, ((24, 24), (0, 0))).cumsum(axis=0, dtype=float)
+            wet = (integral[48:]-integral[:-48])/48
+        amount = np.interp(np.arange(b-a)*FPS/SR, [0, 12, 103, 121], [0, .88, .88, 0])
+        mix[a:b] += amount[:, None]*(wet-mix[a:b])
+
+    mix *= np.minimum(1, np.arange(n)/(.016*SR))[:, None]
+    mix *= np.minimum(1, np.arange(n)[::-1]/(1.15*SR))[:, None]
+    mix = np.tanh(mix*(.145/max(.005, mix.std())))
     mix *= .87/np.max(np.abs(mix))
-    with wave.open(str(path),'wb') as f:
-        f.setparams((2,2,SR,0,'NONE',''))
+    with wave.open(str(path), 'wb') as f:
+        f.setparams((2, 2, SR, 0, 'NONE', ''))
         f.writeframes((mix * 32767).astype('<i2').tobytes())

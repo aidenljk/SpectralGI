@@ -1,10 +1,13 @@
 package dev.spectralgi;
 
+import com.mojang.blaze3d.systems.RenderSystem;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
+import net.minecraft.block.enums.CameraSubmersionType;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.render.Camera;
+import net.minecraft.client.render.FogShape;
 import net.minecraft.client.render.RenderTickCounter;
 import net.minecraft.client.render.chunk.ChunkBuilder;
 import net.minecraft.client.texture.SpriteAtlasTexture;
@@ -41,9 +44,9 @@ public final class SpectralClient {
     private static final double[] UPSCALE = {1.5, 1.724, 2.0, 3.0};   // output / render size per auto mode
     private static final String[] AUTO_KEYS = {"spectralgi.dlss.quality", "spectralgi.dlss.balanced", "spectralgi.dlss.performance", "spectralgi.dlss.ultra_performance"};
     static final double budget = Settings.number("budgetMs", 15, 4, 50);
-    private static int autoLevel = 2, autoSamples;
-    private static double autoAverage;
-    private static long autoChanged;
+    private static FrameBudget autoBudget;
+    private static int autoLevel, budgetW, budgetH, budgetDenoiser;
+    private static Presets.Preset budgetPreset;
     static boolean neuralCache = Settings.flag("neuralCache", false);
     // ReSTIR DI for the lamps at the camera-visible surface (native flag 256; never in the reference mode)
     static boolean restir = Settings.flag("restir", true);
@@ -190,6 +193,12 @@ public final class SpectralClient {
     /** View and projection of the current frame (shader pack uniforms, ShaderPost). */
     static final Matrix4f lastView = new Matrix4f(), lastProjection = new Matrix4f();
 
+    /** The background behind a reconstructed cutout must not contain the same rasterized leaf. */
+    public static void beforeTerrain(Camera camera) {
+        farField.captureSky(tracing() && denoiser > 0 && compositeFog && !reference && Scene.coversRenderDistance()
+                && camera.getSubmersionType() == CameraSubmersionType.NONE);
+    }
+
     public static void render(RenderTickCounter tick, Camera camera, Matrix4f view, Matrix4f projection,
                               Runnable rasterWaterAndGlass) {
         presented = false;
@@ -261,9 +270,11 @@ public final class SpectralClient {
             Scene.sync(camera.getBlockPos());
             if (Scene.count() == 0) return;
             LiveEntities.frame();                     // entities: shadows, reflections, moving held lights
-            Presets.frame(client, camera, lastGpu, budget);   // Adaptive picture preset (no-op for the others)
             int displayW = client.getFramebuffer().viewportWidth, displayH = client.getFramebuffer().viewportHeight;
             if (displayW < 1 || displayH < 1) return;
+            prepareBudget(displayW, displayH);
+            // Don't move a DLSS ladder based on OptiX fallback costs. Resolution owns that budget.
+            if (dlssOn) Presets.frame(client, camera, lastGpu, budget);
             int outW, outH;
             if (useDlss(displayW, displayH)) {
                 width = dlssSizes[0]; height = dlssSizes[1]; outW = displayW; outH = displayH;
@@ -277,11 +288,23 @@ public final class SpectralClient {
             lastLens = lens.clone(); lastOriginX = cameraFrame.originX(); lastOriginZ = cameraFrame.originZ();
             lastExposure = NativeBridge.exposure();
             if (Cinema.recording()) Cinema.recordFrame(lens, lastOriginX, lastOriginZ, lastExposure);
+            boolean fogged = compositeFog && camera.getSubmersionType() == CameraSubmersionType.NONE;
+            float daylight = !reference && CameraFrame.lightLook && camera.getSubmersionType() == CameraSubmersionType.NONE
+                    ? lens[17] : 0;
+            float aerial = fogged && lens[31] == 0 ? CameraFrame.aerialStrength * daylight : 0;
+            // Reconstruct the fade with the surface it belongs to, not the nearest depth in a jittered footprint.
+            boolean nativeFog = denoiser > 0 && !reference;
+            if (nativeFog) {
+                float[] c = RenderSystem.getShaderFogColor();
+                NativeBridge.terrainFog(fogged ? RenderSystem.getShaderFogStart() : 0, fogged ? RenderSystem.getShaderFogEnd() : 0,
+                        RenderSystem.getShaderFogShape() == FogShape.SPHERE, c[0], c[1], c[2], c.length > 3 ? c[3] : 1, aerial);
+            }
             lastGpu = presenter.prepare(width, height, outW, outH, lens, flags | (reference ? 32 : denoiser > 0 ? 8 : 0) | (neuralCache && !reference ? 128 : 0) | (restir && !reference ? 256 : 0) | (restirGi && !reference ? 512 : 0), bounces, photons);
             if (lastGpu > 0 && lastGpu < 500) gpuEma = gpuEma <= 0 ? lastGpu : gpuEma * .95 + lastGpu * .05;
             // Far field: vanilla's opaque terrain beyond the traced sections, re-lit with a model fitted to the trace
             // (before vanilla's water / glass of those sections is blended over it).
-            if (!reference) farField.apply(client, camera, view, projection, lens, presenter.tracedTexture(), presenter.tracedDepth());
+            if (!reference) farField.apply(client, camera, view, projection, lens, presenter.tracedTexture(), presenter.tracedDepth(),
+                                           aerial, nativeFog && fogged, daylight);
             // Draw the vanilla water / glass of the sections outside the traced ring (resident ones are traced; the
             // remaining translucent sections still draw at their normal stage).
             boolean depthMask = glGetBoolean(GL_DEPTH_WRITEMASK);
@@ -295,12 +318,11 @@ public final class SpectralClient {
             }
             // Vanilla's terrain fog over the traced pixels (not under water / lava: the trace has the real medium there).
             Presenter.Fog fog = null;
-            if (compositeFog && camera.getSubmersionType() == net.minecraft.block.enums.CameraSubmersionType.NONE)
-                fog = new Presenter.Fog(com.mojang.blaze3d.systems.RenderSystem.getShaderFogColor(),
-                        com.mojang.blaze3d.systems.RenderSystem.getShaderFogStart(), com.mojang.blaze3d.systems.RenderSystem.getShaderFogEnd(),
-                        com.mojang.blaze3d.systems.RenderSystem.getShaderFogShape() == net.minecraft.client.render.FogShape.SPHERE,
-                        new org.joml.Matrix4f(projection).mul(view).invert());
-            presenter.composite(projection.m22(), projection.m32(), fog);
+            if (fogged && !nativeFog)
+                fog = new Presenter.Fog(RenderSystem.getShaderFogColor(), RenderSystem.getShaderFogStart(),
+                        RenderSystem.getShaderFogEnd(), RenderSystem.getShaderFogShape() == FogShape.SPHERE,
+                        new Matrix4f(projection).mul(view).invert(), aerial);
+            presenter.composite(projection.m22(), projection.m32(), fog, daylight);
             presented = true;
             if (dlssOn && !NativeBridge.dlssActive()) {
                 // DLSS failed inside the renderer: stay on the OptiX path (no retry every frame).
@@ -349,10 +371,29 @@ public final class SpectralClient {
     static String statusLine() {
         // (the renderer's own DLSS status line - sizes, model, failure reasons - stays as it reports it)
         String dlss = dlssStatus.equals(DLSS_NONE) ? Lang.get("spectralgi.status.dlss_none") : dlssStatus.equals(DLSS_OFF) ? Lang.get("spectralgi.status.dlss_off") : dlssStatus;
-        String preset = Presets.status(true);
+        String preset = dlssOn ? Presets.status(true) : "";
         if (!preset.isEmpty()) return Lang.get("spectralgi.status.adaptive", dlss, preset);
         if (!dlssOn || dlssQuality >= 0) return dlss;
         return Lang.get("spectralgi.status.auto", dlss, Lang.get(AUTO_KEYS[autoLevel]));
+    }
+
+    private static void prepareBudget(int displayW, int displayH) {
+        // A taller window can double the work without changing the capped ray width.
+        // Reset both the timing window and the learned costs, not on individual rung changes.
+        int mode = reference ? -1 : denoiser;
+        boolean auto = mode == 2 && dlssQuality < 0;
+        if (displayW == budgetW && displayH == budgetH && mode == budgetDenoiser &&
+                budgetPreset == Presets.preset && auto == (autoBudget != null)) return;
+        budgetW = displayW; budgetH = displayH;
+        budgetDenoiser = mode;
+        budgetPreset = Presets.preset;
+        lastGpu = gpuEma = 0;
+        resolution.reset();
+        long now = System.nanoTime();
+        if (budgetPreset == Presets.Preset.ADAPTIVE) Presets.resetBudget(now);
+        autoLevel = 2;
+        autoBudget = auto ? new FrameBudget(AUTO_MODES.length) : null;
+        if (auto) autoBudget.reset(now, true);
     }
 
     private static boolean useDlss(int displayW, int displayH) {
@@ -373,21 +414,15 @@ public final class SpectralClient {
         return dlssOn;
     }
 
-    /** Automatic DLSS mode: one step cheaper when the GPU time stays above the budget, one step better well below it. */
+    /** DLSS Auto has no bounce steps. Every change costs a history reset. */
     private static int autoMode() {
+        if (!dlssOn) return AUTO_MODES[autoLevel];
         long now = System.nanoTime();
-        if (lastGpu > 0 && lastGpu < 200) {
-            autoAverage = autoSamples++ < 8 ? lastGpu : autoAverage * .94 + lastGpu * .06;
-            if (autoSamples > 45 && now - autoChanged > 2_000_000_000L) {
-                // Step up only when the better mode's predicted cost (render pixels scale with
-                // 1/upscale^2) still fits; otherwise modes would alternate, each switch resetting DLSS.
-                double up = autoLevel > 0 ? autoAverage * Math.pow(UPSCALE[autoLevel] / UPSCALE[autoLevel - 1], 2) : Double.MAX_VALUE;
-                // The budget bounds the native (CUDA) time with no slack: section uploads, the GL composite
-                // and the CPU come on top of it in the whole frame.
-                int next = autoAverage > budget ? Math.min(AUTO_MODES.length - 1, autoLevel + 1)
-                         : up < budget * .85 ? autoLevel - 1 : autoLevel;
-                if (next != autoLevel) { autoLevel = next; autoChanged = now; autoSamples = 0; }
-            }
+        double ratio = autoLevel > 0 ? UPSCALE[autoLevel] / UPSCALE[autoLevel - 1] : 1;
+        int next = autoBudget.choose(0, autoLevel, lastGpu, budget, ratio * ratio, true, true, now);
+        if (next != autoLevel) {
+            autoLevel = next;
+            autoBudget.reset(now, true);
         }
         return AUTO_MODES[autoLevel];
     }

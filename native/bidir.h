@@ -104,7 +104,7 @@ inline V mergeAt(const State& st,const Hitinfo& hi,const std::vector<Vertex>& li
     grid.query(hi.p,sqrtf(cfg.radius2),[&](int i) {
         const Vertex& lv=lights[i];
         const V d=lv.p-hi.p;
-        if (dot3(d,d)>cfg.radius2) return;
+        if (!onMergeDisk(d,cfg.radius2,hi.sc.bsdf.ng,lv.sc.bsdf.ng)) return;
         if (OFF.maxDepth>0 && st.len+lv.len>OFF.maxDepth+1) return;     // the same length rule as connections (GPU too)
         const V wl=lv.sc.wo;
         const SpecEval e=evalDirS(hi.sc,hi.sc.wo,wl,st.w);
@@ -272,9 +272,9 @@ template<class T> void sppmIteration(const T& tracer,const Lights& L,const Camer
                 grid.query(hi.p,rmax,[&](int k) {
                     const int at=owner[k];
                     const V d=vp[at].p-hi.p;
-                    if (dot3(d,d)>px[at].r2) return;
+                    if (!onMergeDisk(d,px[at].r2,vp[at].sc.bsdf.ng,hi.sc.bsdf.ng)) return;
                     const V phi=sppmFlux(vp[at],hi,st);
-                    if (maximum(phi)>0.f || true) hits[t].push_back({at,phi});
+                    hits[t].push_back({at,phi});
                 });
             };
             sppmPhoton(tracer,L,rng,w,deposit);
