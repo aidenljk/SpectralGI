@@ -60,7 +60,15 @@ final class Materials {
             case "soul_fire_0", "soul_fire_1", "soul_campfire_fire" -> emitter(7, true);
             case "jack_o_lantern" -> emitter(10, true);
             case "magma" -> emitter(2, true);
-            default -> name.endsWith("_froglight_top") || name.endsWith("_froglight_side") ? emitter(5, false) : 0;
+            // light sources of a journey beyond the overworld's surface: portals, lit berries, lichen, furnaces
+            case "nether_portal" -> emitter(1.25f, false);
+            case "cave_vines_lit", "cave_vines_plant_lit" -> emitter(9, true);
+            case "glow_lichen" -> emitter(1, false);
+            case "crying_obsidian" -> emitter(1.5f, true);
+            case "furnace_front_on", "blast_furnace_front_on", "smoker_front_on" -> emitter(6, true);
+            case "campfire_log_lit" -> emitter(4, true);
+            default -> name.endsWith("_froglight_top") || name.endsWith("_froglight_side") ? emitter(5, false)
+                    : name.endsWith("copper_bulb_lit") || name.endsWith("copper_bulb_lit_powered") ? emitter(5, false) : 0;
         };
     }
 

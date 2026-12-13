@@ -1,0 +1,28 @@
+# The stronghold: the last eye goes into the frame and the End portal opens.
+frames 216
+speed 0.75
+set traced player
+set distance 8
+set ev -1.1
+dimension overworld
+run gamemode creative
+player 379.6 32 2424.5 90 0
+wait 5
+run kill @e[type=silverfish]
+run setblock 375 34 2424 minecraft:stone_bricks
+run fill 370 34 2423 372 34 2425 minecraft:air
+run fill 370 34 2422 372 34 2422 minecraft:end_portal_frame[facing=south,eye=true]
+run fill 370 34 2426 372 34 2426 minecraft:end_portal_frame[facing=north,eye=true]
+run fill 369 34 2423 369 34 2425 minecraft:end_portal_frame[facing=east,eye=true]
+run fill 373 34 2423 373 34 2425 minecraft:end_portal_frame[facing=west,eye=true]
+run setblock 373 34 2424 minecraft:end_portal_frame[facing=west,eye=false]
+run item replace entity @s weapon.mainhand with minecraft:ender_eye
+run item replace entity @s weapon.offhand with minecraft:torch
+preroll 2
+set exposure lock
+at 0.2 walk 374.45 2424.5
+at 4.3 face 373.5 35.0 2424.5 0.5
+at 5.2 press use
+at 6.4 pitch 25 1.0
+cam -2 pos w 368.4 37.2 2420.9 look w 373.2 34.6 2424.6 fov 62
+cam 9 pos w 369.2 36.6 2421.4 look w 372.6 34.4 2424.5 fov 62 ease

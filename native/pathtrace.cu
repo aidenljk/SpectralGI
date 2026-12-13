@@ -930,6 +930,16 @@ SG bool previousPixel(V world,bool direction,float& px,float& py) {
     py=(.5f+.5f*dot3(rel,read3(c+9))/(z*c[12]))*params.prevHeight;
     return true;
 }
+// A traced entity moves on its own: where the point of a hit on its section was one frame ago, from the previous
+// positions of its quad's corners (Params.entityPrevious). Any other surface is where it was.
+SG V previousPoint(Hit h,V point) {
+    if(!params.entityPrevious || h.t<0.f || h.instance!=params.entityInstance) return point;
+    const float* corner=params.entityPrevious+12u*(h.primitive>>1);
+    const unsigned tri=h.primitive&1u;
+    const float v=(h.uv&65535u)*(1.f/65535.f), w=(h.uv>>16)*(1.f/65535.f);
+    const V a=read3(corner), b=read3(corner+3u*(1u+tri)), c=read3(corner+3u*(2u+tri));
+    return a+(b-a)*v+(c-a)*w;
+}
 SG void writeMotion(uint3 id,int at,V world,bool direction,float gloss,V normal) {
     if(params.dlssOn) return;   // DLSS gets its own motion vectors (writeDlss)
     float px=0.f,py=0.f;
@@ -1474,7 +1484,9 @@ extern "C" __global__ void __raygen__camera() {
     // (water), and the interface's transmittance to tint the albedo it reports.
     params.pixelInfo[at]={coverage,h.t+slabDepth,virtualScale,guideTint.x,guideTint.y,guideTint.z,0.f,0};
     if(!params.dlssOn) params.guide[at]=four(normal*guideClass,distance);
-    writeMotion(id,at,point,!hitSomething,gloss,normal);
+    // (a traced entity's pixel follows the entity, not the terrain behind it)
+    const V was=hitSomething?previousPoint(h,point):point;
+    writeMotion(id,at,was,!hitSomething,gloss,normal);
     // The composite is depth-tested against vanilla's depth buffer with the FIRST surface (glass and
     // water surfaces included), so geometry the tracer has not received yet is not painted over.
     // A camera under water sees nothing beyond the traced region through the water: a ray that leaves the region covers
@@ -1512,7 +1524,7 @@ extern "C" __global__ void __raygen__camera() {
         // behind it, placed at its virtual position along the camera ray.
         // Mostly opaque texels of glass (frames of stained glass) are shaded as opaque surfaces.
         bool glass=hitSomething && dielectric(first.material) && first.coverage<.5f;
-        V gNormal=normal, gPoint=point, diffuse=gray(0.f), f0=gray(0.f);
+        V gNormal=normal, diffuse=gray(0.f), f0=gray(0.f);
         float rough=1.f, distance=hitSomething?h.t:0.f;
         // Water is included: describing its surface as a rough mirror (roughness 0.5, no albedo) told
         // the reconstruction that everything seen through it is blurry lighting, and it blurred it.
@@ -1526,7 +1538,7 @@ extern "C" __global__ void __raygen__camera() {
         }
         float nv=fabsf(dot3(dir,gNormal));
         float depth=hitSomething?distance*dot3(dir,read3(params.camera+3)):1e4f;
-        writeDlssGuides(id,at,jx,jy,gPoint,!hitSomething,diffuse,hitSomething?specularAlbedo(f0,rough,nv):gray(0.f),
+        writeDlssGuides(id,at,jx,jy,was,!hitSomething,diffuse,hitSomething?specularAlbedo(f0,rough,nv):gray(0.f),
                         gNormal,rough,depth);
     }
 }

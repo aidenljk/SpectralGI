@@ -202,6 +202,7 @@ public final class SpectralClient {
     public static void render(RenderTickCounter tick, Camera camera, Matrix4f view, Matrix4f projection,
                               Runnable rasterWaterAndGlass) {
         presented = false;
+        LiveEntities.begin();
         lastView.set(view); lastProjection.set(projection);
         if (RenderQueue.postHook == null) RenderQueue.postHook = ShaderPost::offlineImage;
         MinecraftClient client = MinecraftClient.getInstance();
@@ -493,10 +494,23 @@ public final class SpectralClient {
         // promo capture at the END of the frame: mid-frame (in render) the framebuffer had only the opaque terrain -
         // no water, no glass, no traced composite
         if (PromoQa.ENABLED) PromoQa.frame(MinecraftClient.getInstance());
+        if (Film.ENABLED) Film.frame(MinecraftClient.getInstance());
         if (qa != null) qa.frame(presented, failed, lastGpu, width, height, flags, bounces, photons, presenter.mode());
     }
 
     static void qaFlags(int mask) { flags=mask; }
+
+    /** GPU time of the last traced frame (not smoothed) and its internal size, for capture statistics. */
+    static double lastFrameGpuMs() { return lastGpu; }
+    static int renderWidth() { return width; }
+    static int renderHeight() { return height; }
+
+    /** WorldMixin: this frame's traced picture already contains the entity, the game must not draw it on top. */
+    public static boolean entityTraced(net.minecraft.entity.Entity entity) { return LiveEntities.traced(entity); }
+
+    /** Film director (Film): this frame's camera {x, y, z, yaw, pitch} or null, and its field of view or 0. */
+    public static double[] filmCamera(float tickDelta) { return Film.camera(tickDelta); }
+    public static float filmFov() { return Film.fov(); }
 
     public static void close() {
         if (initialized) {

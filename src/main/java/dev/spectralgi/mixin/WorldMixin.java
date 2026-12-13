@@ -53,6 +53,13 @@ abstract class WorldMixin {
         stack.multiply(rotation);
     }
 
+    // WorldRenderer.renderEntity: traced entities are part of the path-traced picture, not drawn on top of it
+    @Inject(method = "method_22977", at = @At("HEAD"), cancellable = true, remap = false)
+    private void spectralgi$tracedEntity(net.minecraft.entity.Entity entity, double x, double y, double z, float tickDelta,
+            net.minecraft.client.util.math.MatrixStack matrices, VertexConsumerProvider consumers, CallbackInfo ci) {
+        if (SpectralClient.entityTraced(entity)) ci.cancel();
+    }
+
     @Redirect(method = "method_3251", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/class_846$class_849;method_3641(Lnet/minecraft/class_1921;)Z"), remap = false)
     private boolean spectralgi$skipTracedTranslucency(ChunkBuilder.ChunkData data, RenderLayer layer) {

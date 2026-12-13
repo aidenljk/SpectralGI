@@ -1,0 +1,20 @@
+# She draws and looses.
+frames 96
+speed 0.6
+set traced all
+set distance 12
+set ambient 0.03
+dimension the_end
+run gamemode creative
+run data merge entity @e[type=ender_dragon,limit=1] {DragonPhase:10}
+player 0.5 61 60.5 180 -32
+wait 3
+run item replace entity @s weapon.mainhand with minecraft:bow
+run item replace entity @s weapon.offhand with minecraft:torch
+preroll 1.5
+set exposure lock
+at -1.4 fly @e[type=ender_dragon,limit=1] -40 96 40 -40 96 40 9 180 0
+at 0.3 hold use on
+at 2.6 hold use off
+cam -1.5 pos h -1.7 1.25 2.9 look p 0 1.5 0 fov 38
+cam 4 pos h -1.2 1.35 2.5 look p 0 1.55 0 fov 38 ease

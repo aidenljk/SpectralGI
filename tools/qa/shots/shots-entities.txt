@@ -1,0 +1,7 @@
+# Regression views for entity capture and block emitters (coast world copy; a platform above the sea): mobs in
+# sunlight (the game draws them, the tracer casts their shadows), the light sources of a journey at midnight, and a
+# last view that only removes the platform again
+go|6000|tp @s 2145.5 175 1303.5 0 20|12
+mobs|6000|fill 2136 158 1294 2154 158 1312 minecraft:smooth_stone;fill 2136 159 1294 2154 170 1312 minecraft:air;kill @e[type=!player,distance=..40];summon minecraft:cow 2143.5 159 1306.5 {NoAI:1b,Rotation:[160f,0f]};summon minecraft:villager 2146.5 159 1306.5 {NoAI:1b,Rotation:[200f,0f]};summon minecraft:armor_stand 2145.5 159 1308.5 {ShowArms:1b,Rotation:[180f,0f]};setblock 2148 159 1307 minecraft:glass;tp @s 2145.5 160.2 1299.5 0 12|20
+lights|18000|kill @e[type=!player,distance=..40];fill 2143 159 1309 2146 163 1309 minecraft:obsidian;fill 2144 160 1309 2145 162 1309 minecraft:nether_portal[axis=x];setblock 2140 159 1306 minecraft:crying_obsidian;setblock 2141 159 1308 minecraft:furnace[lit=true,facing=north];setblock 2149 159 1306 minecraft:campfire[lit=true];setblock 2151 160 1308 minecraft:stone;setblock 2151 160 1307 minecraft:glow_lichen[south=true];setblock 2138 163 1307 minecraft:stone;setblock 2138 162 1307 minecraft:cave_vines[berries=true];tp @s 2145.5 160.2 1299.5 0 8|25
+clear|6000|kill @e[type=!player,distance=..40];fill 2136 158 1294 2154 170 1312 minecraft:air;tp @s 2145.5 175 1303.5 0 20|5

@@ -1,0 +1,11 @@
+# Still for the offline renderer: the scene of this frame as out/st-dawn/dawn.sgscene (see ../README.md).
+frames 1
+set traced player
+set distance 12
+run gamemode creative
+dimension overworld
+time 23420
+ground 1357 2128 -90 0
+preroll 1
+at -0.2 snapshot dawn 12
+cam 0 pos p -5.8 1.3 1.8 look p 6 2.3 -0.5 fov 42

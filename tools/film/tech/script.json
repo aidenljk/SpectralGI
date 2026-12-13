@@ -1,0 +1,40 @@
+{
+  "comment": "Narration of 'How Light Travels': one entry per sentence, [start, end] in seconds of the film. The picture is cut to these times; the same lines are the subtitles and narration.*.md (python tech.py --script). Paced for a voice: at most about 4.8 Chinese syllables or 2.9 English words a second, 0.8 s between sentences, more at a chapter.",
+  "duration": 181,
+  "chapters": [
+    {"at": 0, "zh": "开场", "en": "Opening"},
+    {"at": 9, "zh": "光路", "en": "Light paths"},
+    {"at": 36, "zh": "实时", "en": "Real time"},
+    {"at": 66, "zh": "光谱", "en": "Spectral"},
+    {"at": 91, "zh": "波长重连", "en": "Reconnection"},
+    {"at": 123, "zh": "自适应", "en": "Adaptive"},
+    {"at": 151, "zh": "水下与实测", "en": "Under water, measured"}
+  ],
+  "lines": [
+    {"t": [1.0, 4.4], "zh": "光从哪里来，又到哪里去？", "en": "Where does light come from, and where does it go?"},
+    {"t": [5.0, 8.6], "zh": "SpectralGI 用路径追踪回答这个问题。", "en": "SpectralGI answers by tracing its paths."},
+    {"t": [10.0, 14.0], "zh": "每个像素，都从相机向场景射出一条光路。", "en": "For every pixel, a path leaves the camera."},
+    {"t": [14.8, 20.6], "zh": "它在方块表面反弹、折射、被吸收，直到遇见太阳、天空或一盏灯。", "en": "It bounces, refracts and is absorbed, until it meets the sun, the sky or a lamp."},
+    {"t": [21.6, 26.4], "zh": "一条光路只是一次随机的尝试，结果满是噪点。", "en": "One path is a single random try, and the result is noise."},
+    {"t": [27.2, 34.4], "zh": "把足够多的光路平均起来，才是这个像素应有的颜色。", "en": "Average enough of them, and you have the colour the pixel should be."},
+    {"t": [37.0, 42.2], "zh": "实时模式下，每帧每个像素只有一条光路，最多反弹十二次。", "en": "In real time: one path per pixel per frame, up to twelve bounces."},
+    {"t": [43.0, 49.4], "zh": "ReSTIR 在像素与帧之间复用光源样本，神经辐射缓存让光路提前结束。", "en": "ReSTIR reuses light samples across pixels and frames; a neural radiance cache ends paths early."},
+    {"t": [50.2, 55.6], "zh": "最后由 DLSS 光线重建，把这些噪点还原成干净的画面。", "en": "DLSS Ray Reconstruction then turns the noise into a clean image."},
+    {"t": [56.4, 63.0], "zh": "在 RTX 5060 笔记本上，微电影每帧的 GPU 耗时是 14 到 37 毫秒。", "en": "On a laptop RTX 5060, every frame of the short film took 14 to 37 milliseconds of GPU time."},
+    {"t": [67.0, 71.6], "zh": "离线渲染器不再用红、绿、蓝三个数字描述光。", "en": "The offline renderer does not describe light with three numbers."},
+    {"t": [72.4, 76.8], "zh": "每条光路同时携带四个波长。", "en": "Every path carries four wavelengths at once."},
+    {"t": [77.6, 83.4], "zh": "玻璃、水和冰对每个波长的折射略有不同，于是光会色散。", "en": "Glass, water and ice bend each one a little differently, so light disperses."},
+    {"t": [84.2, 89.4], "zh": "水吸收红光，所以深处是蓝色的。", "en": "Water absorbs red, so the deep turns blue."},
+    {"t": [92.0, 97.8], "zh": "色散也带来麻烦：从水面上方看下去，四个波长在水面分道扬镳。", "en": "Dispersion has a price: seen from above, the four wavelengths part at the water surface."},
+    {"t": [98.6, 104.4], "zh": "它们落在不同的地方，只有一个波长算数，画面满是彩色噪点。", "en": "They land in different places; only one counts, and the image fills with colour noise."},
+    {"t": [105.2, 112.6], "zh": "波长重连让四个波长在水下第一个散射点重新汇合，各自落在自己的成像位置上。", "en": "Wavelength reconnection brings all four back to the first scattering point, each at its own place on the film."},
+    {"t": [113.4, 121.6], "zh": "每个样本的彩色噪点更少，光谱一点没丢；但样本也更贵，等时间下并不总是划算。", "en": "Each sample is cleaner and no spectrum is lost; it also costs more, and at equal time it does not always pay."},
+    {"t": [124.0, 128.6], "zh": "没有哪一种算法在整幅画面上都最高效。", "en": "No single estimator is efficient everywhere in an image."},
+    {"t": [129.4, 137.0], "zh": "自适应积分器把画面切成 16 像素见方的小块，边渲染边测量每一块的方差和耗时。", "en": "Adaptive cuts the image into 16-pixel tiles and measures variance and cost in each as it renders."},
+    {"t": [137.8, 143.8], "zh": "这一块用引导路径追踪，那一块用双向估计器，难的地方多给采样。", "en": "Guided path tracing here, a bidirectional estimator there, and more samples where it is hard."},
+    {"t": [144.6, 149.6], "zh": "我们证明了，在什么条件下这样的选择仍然无偏。", "en": "And we prove under which conditions these choices stay unbiased."},
+    {"t": [152.0, 157.6], "zh": "在水下，路径追踪的分块沿着视线收集焦散光子。", "en": "Under water, path-traced tiles gather caustic photons along the line of sight."},
+    {"t": [158.4, 164.2], "zh": "同样的时间，不同随机种子之间的差异减少了 79.6%。", "en": "In equal time, the variation between random seeds falls by 79.6 percent."},
+    {"t": [165.0, 171.2], "zh": "这里的每个数字都来自实测。方法、代码和两篇论文全部公开。", "en": "Every number here was measured. The method, the code and two papers are public."}
+  ]
+}

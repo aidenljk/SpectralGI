@@ -361,6 +361,11 @@ struct Params {
     float coverageBand;         // width of the coverage fade before camera[C_RADIUS] (0: the old max(4, .42 radius))
     int depthCycle;             // DLSS: -1 starts the stationary depth window, +1 completes it
     TerrainFog fog;             // live display only; never part of a snapshot or light transport
+    // Traced entities (real time): the section camera rays see instead of the game drawing its entities. They move
+    // on their own, so the motion of their pixels needs where each quad corner was one frame ago: 4 x 3 floats per
+    // quad of the instance entityInstance, relative to the floating origin (null: no such section this frame).
+    const float* entityPrevious;
+    unsigned int entityInstance;
 };
 // Floating-origin phase offsets of the procedural water waves (waterNormal in optics.cuh): with world = local + origin
 // the waves at a local point equal those at the world point if each sine gets the origin's phase, reduced mod 2 pi

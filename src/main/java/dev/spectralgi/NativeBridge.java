@@ -148,6 +148,9 @@ public final class NativeBridge {
     /** LabPBR _s (spec) and _n (normal) RGBA8 atlases with the block atlas layout (row 0 = top). */
     public static native void pbrAtlas(int width, int height, ByteBuffer spec, ByteBuffer normal);
     public static native void section(int sx, int sy, int sz, ByteBuffer quads, int count);
+    /** Traced entities: where the corners of the section's quads were one frame ago (12 floats per quad, section-local,
+     *  the order of the quads just uploaded), for the motion of their pixels. count 0: unknown. */
+    public static native void sectionPrevious(int sx, int sy, int sz, ByteBuffer positions, int count);
     /** Block-atlas rows per unit v (live entity textures appended below the block atlas); 0 = the whole atlas. */
     public static native void atlasRows(int rows);
     public static native void remove(int sx, int sy, int sz);

@@ -1,0 +1,12 @@
+# Still for the offline renderer: the scene of this frame as out/st-home/home.sgscene (see ../README.md).
+frames 1
+set traced player
+set distance 12
+run gamemode creative
+dimension overworld
+time 12150
+player 1277.5 84 476.5 90 4
+wait 4
+preroll 1
+at -0.2 snapshot home 12
+cam 0 pos p 6.0 3.4 1.6 look p -22 1.0 -2.5 fov 46

@@ -159,7 +159,9 @@ Any setting can also be given on the Java command line as `-Dspectralgi.<name>=<
 Settings without a button, for the config file: `budgetMs` (frame-time budget of the automatic modes, default 15),
 `animatedTextures` (default true), `shaderPackFull` (default true: run every post-processing pass that can run),
 `traceRadiusMax` (largest automatic traced distance in chunks, default 12), `hdri` (command line only: a `.hdr`
-environment map that replaces the daytime sky).
+environment map that replaces the daytime sky), `tracedEntities` (experimental, not in the v0.2 release: 1 path
+traces your own character in third person instead of letting the game draw it, 2 every nearby entity; what the
+capture leaves out, such as enchantment glint and glowing eyes, is then not shown).
 
 ## 9. Troubleshooting
 

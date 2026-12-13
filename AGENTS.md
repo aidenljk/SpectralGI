@@ -16,6 +16,8 @@ README and papers are in English.
   `promo/showcase/`: promo scenes modelled in code and baked headlessly from vanilla block models (no game),
   with camera tracks and render scripts (see its README; `*.sh` render on rented Linux GPUs, built by
   `tools/build-linux.sh`).
+  `film/`: the three films (see its README): shot scripts for the in-game director (`Film.java`), `shoot.py`,
+  the editor `cut.py`, `microfilm.py`, `promo.py`, `tech.py` with the browser-drawn walkthrough in `tech/`, `site.py`.
 - `tests/`: headless Java test programs, `native/probe.cpp` (CPU build of the device code), `shaderpacks/` (test packs).
 - `local.properties` (not in git, see `local.properties.example`): `deps`, `instance`, `qaGame`, `data`, `jdk`, `gxx`.
   Python tools read it through `tools/sgienv.py`, PowerShell tools through `tools/Env.ps1`.
@@ -76,6 +78,17 @@ are jar resources, so rebuild the jar after the device code before running Java 
   used by Adaptive.
 - Exposure adaptation, DLSS history and the neural cache make consecutive real-time captures differ: compare
   repeated captures of one setting before reading a difference between settings.
+- Film takes (`-Dspectralgi.film=`, `tools/film/shoot.py`) run server commands as an operator and move the player:
+  only in a throw-away game directory. The director owns the game clock; settings a shot script changes (`set`)
+  last until the next shot's set-up. Entity selectors do not find dead entities.
+- Equal-time comparisons need the machine to themselves: check for other renders, encodes and games first (the
+  maintainer may be playing), repeat a pair in the opposite order, and report every pair. Stop your own processes by
+  PID after checking what they are, never by name: `java.exe` is also the maintainer's game. Games started by
+  `Launch.ps1` show only `@...launch-N.args` on their command line.
+- ffmpeg converts RGB to YUV with BT.601 by default: name the matrix (`scale=out_color_matrix=bt709`) whenever a
+  result is tagged BT.709, as `tools/film/cut.py` does.
+- Text patched into sources through a shell here-document can lose one level of backslashes (a backslash-n arrives
+  as a line break inside a string literal): check the compiler output, or build the escape from `chr(92)`.
 - Offline film shift (`OfflineParams.filmShift`, set by `NativeBridge.offlineFilm`): cinema frames for the Ray
   Reconstruction post-process (`-Dspectralgi.cinemaRr`, `tools/promo/RrDenoise.java`) move every pixel's filter centre
   by the frame's jitter. Any code that maps between film positions and pixels (camera rays, splats, reconnection) must

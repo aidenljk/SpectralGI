@@ -7,8 +7,9 @@ photographs and film, in one Fabric mod.
 
 > **SpectralGI v0.2** · Minecraft Java 1.21.1, Fabric Loader, Windows x64, NVIDIA RTX GPUs.
 
-[Watch *After dusk* (32 s)](https://spectralgi.logicneko.com/#films) ·
-[How light travels (44 s)](https://spectralgi.logicneko.com/?film=tech#films) ·
+Films: [*Where the Light Reaches*](https://spectralgi.logicneko.com/#films) (2 min, recorded in the game) ·
+[*Measured Light*](https://spectralgi.logicneko.com/?film=show#films) (offline renders) ·
+[*How Light Travels*](https://spectralgi.logicneko.com/?film=tech#films) (how it works, 3 min) ·
 [In-game comparison](https://spectralgi.logicneko.com/#forest) ·
 [Player manual](docs/manual.md)
 
@@ -23,6 +24,14 @@ trade-off, an independent check for light leaking between surfaces, and a case w
 | ![Reef under water](docs/images/underwater-reef.jpg) | ![Cherry grove](docs/images/cherry-grove.jpg) |
 
 All images are unretouched offline renders of ordinary Minecraft worlds (1280x720, 30 minutes on an RTX 5060 Laptop GPU).
+
+| | |
+| --- | --- |
+| ![Kelp forest](docs/images/kelp-forest.jpg) | ![Lava cavern](docs/images/lava-cavern.jpg) |
+| ![Village at dusk](docs/images/village-dusk.jpg) | ![The End portal](docs/images/end-portal.jpg) |
+
+Locations of the short film, captured in the game and rendered with Adaptive: 2560x1440 (shown at 1920x1080), 6 to 9
+minutes each on the same GPU, also unretouched.
 
 ## What it does
 
@@ -116,7 +125,9 @@ with the jar on the class path.
 ## Documentation
 
 - [`docs/manual.md`](docs/manual.md): the player manual ([中文](docs/manual.zh-CN.md)).
-- [`docs/validation.md`](docs/validation.md): forest and flight tests, Adaptive, underwater benchmarks and film commands.
+- [`docs/validation.md`](docs/validation.md): forest and flight tests, Adaptive, underwater benchmarks, the reconnection
+  rerun and the films' measurements.
+- [`tools/film/README.md`](tools/film/README.md): how the three films are shot, rendered and cut.
 - [`docs/devlog.md`](docs/devlog.md): the development log with every design decision, measurement and rejected idea.
 - [`AGENTS.md`](AGENTS.md): layout, build and verification notes for contributors and coding agents.
 - [PRISM](https://github.com/aidenljk/PRISM): the papers on the Adaptive integrator and on wavelength reconnection,

@@ -1,0 +1,26 @@
+# Diamonds: she mines a vein by torch light.
+frames 192
+set traced all
+set distance 10
+set ev 0.5
+run gamemode creative
+player 1304.5 -51 2205.5 90 -12
+wait 5
+run kill @e[type=item]
+run setblock 1302 -49 2205 minecraft:deepslate_diamond_ore
+run setblock 1302 -48 2205 minecraft:deepslate_diamond_ore
+run setblock 1302 -49 2204 minecraft:deepslate_diamond_ore
+run setblock 1302 -48 2204 minecraft:deepslate_diamond_ore
+run setblock 1302 -47 2204 minecraft:deepslate_diamond_ore
+run item replace entity @s weapon.mainhand with minecraft:iron_pickaxe
+run item replace entity @s weapon.offhand with minecraft:torch
+run gamemode survival
+run effect give @s minecraft:resistance infinite 4 true
+preroll 2
+set exposure lock
+at -1.5 face 1302.9 -48.6 2205.5 0.8
+at 0.6 hold attack on
+at 6.5 hold attack off
+at 7.0 cmd gamemode creative
+cam -2 pos w 1307.3 -48.7 2208.3 look w 1302.8 -49.4 2205.0 fov 44
+cam 8 pos w 1306.2 -49.1 2207.6 look w 1302.8 -49.3 2205.0 fov 44

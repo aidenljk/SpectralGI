@@ -15,12 +15,26 @@ import java.nio.ByteOrder;
  * Entity textures are appended below the block atlas (RESERVE rows) the first time they are needed; identical frames
  * are not uploaded again (the native section hash). -Dspectralgi.liveEntities=false turns it off,
  * -Dspectralgi.liveEntityRange (blocks, default 32).
+ *
+ * Traced entities (tracedEntities: 0 none, 1 the third-person player, 2 every captured entity; experimental): these
+ * go to a second section that camera rays do see, with the positions of the previous frame for the motion of their
+ * pixels, and the game does not draw them (WorldMixin asks traced()). They are then lit like the terrain: sun,
+ * shadow, bounced and lamp light. What the capture leaves out is not seen on them: enchantment glint, emissive
+ * eyes, translucent layers.
  */
 final class LiveEntities {
     private LiveEntities() {}
     static boolean enabled = Settings.flag("liveEntities", true);
     private static final int RANGE = Settings.integer("liveEntityRange", 32, 4, 96);
     static boolean selfShadow = Settings.flag("selfShadow", false);
+    static volatile int traced = Settings.integer("tracedEntities", EntityCapture.TRACE_NONE, 0, 2);
+    private static int[] tracedKey;
+    private static java.util.Set<Integer> tracedIds = java.util.Set.of();
+
+    /** Start of a frame's trace: until its entities are captured, the game draws every entity itself. */
+    static void begin() { tracedIds = java.util.Set.of(); }
+    /** Whether this frame's traced picture contains the entity (the game then leaves it out). */
+    static boolean traced(net.minecraft.entity.Entity entity) { return !tracedIds.isEmpty() && tracedIds.contains(entity.getId()); }
     private static final int RESERVE = 512;
     private static EntityCapture.Region region;
     private static int[] key;
@@ -39,9 +53,9 @@ final class LiveEntities {
         }
         if (atlas == null) return;
         if (region == null || region.width != w || region.top != h) { region = new EntityCapture.Region(w, h, RESERVE); atlasExtended = false; }
-        EntityCapture.Frame f = EntityCapture.capture(region, RANGE, selfShadow);
+        EntityCapture.Frame f = EntityCapture.capture(region, RANGE, selfShadow, traced);
         if (f == null) return;
-        if (!region.patches.isEmpty() || (!atlasExtended && f.section() != null)) uploadAtlas(atlas, spec, normal, w, h);
+        if (!region.patches.isEmpty() || (!atlasExtended && (f.section() != null || f.traced() != null))) uploadAtlas(atlas, spec, normal, w, h);
         int[] next = {f.keyX(), f.keyY(), f.keyZ()};
         if (key != null && (f.section() == null || !java.util.Arrays.equals(key, next))) NativeBridge.remove(key[0], key[1], key[2]);
         if (f.section() != null) {
@@ -50,10 +64,20 @@ final class LiveEntities {
             if (++logged % 600 == 1) SpectralClient.LOG.info("Live entities: {} quads in section {} {} {}, {} lights in the table",
                     f.section().count(), next[0], next[1], next[2], NativeBridge.lightCount());
         } else key = null;
+        int[] nextTraced = f.traced() == null ? null : new int[]{f.traced().x(), f.traced().y(), f.traced().z()};
+        if (tracedKey != null && !java.util.Arrays.equals(tracedKey, nextTraced)) NativeBridge.remove(tracedKey[0], tracedKey[1], tracedKey[2]);
+        if (nextTraced != null) {
+            NativeBridge.section(nextTraced[0], nextTraced[1], nextTraced[2], f.traced().quads(), f.traced().count());
+            NativeBridge.sectionPrevious(nextTraced[0], nextTraced[1], nextTraced[2], f.previous(), f.traced().count());
+        }
+        tracedKey = nextTraced;
+        tracedIds = f.tracedIds();
     }
 
     private static void clear() {
         if (key != null) { NativeBridge.remove(key[0], key[1], key[2]); key = null; }
+        if (tracedKey != null) { NativeBridge.remove(tracedKey[0], tracedKey[1], tracedKey[2]); tracedKey = null; }
+        tracedIds = java.util.Set.of();
     }
 
     /** Block atlas + RESERVE rows holding every entity texture placed so far (and default PBR rows). */

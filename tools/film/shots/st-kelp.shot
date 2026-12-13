@@ -1,0 +1,20 @@
+# Offline still of the kelp forest: the swim of 03-kelp, captured near its end.
+frames 210
+speed 0.5
+set traced player
+set distance 12
+run gamemode creative
+dimension overworld
+time 4000
+player 1372 64 2132 -90 0
+wait 3
+player 1372 52 2132 -90 0
+wait 1
+run item replace entity @s weapon.mainhand with minecraft:air
+preroll 3
+set exposure lock
+at -3.0 hold sprint on
+at -3.0 hold forward on
+at 8.5 snapshot kelp 12
+cam -3 pos p 10 -0.6 5.0 look p 0 0.6 0 fov 50
+cam 9 pos p 3.0 0.2 3.2 look p 0 0.6 0 fov 50

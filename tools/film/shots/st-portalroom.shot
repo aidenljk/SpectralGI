@@ -1,0 +1,13 @@
+# Still for the offline renderer: the scene of this frame as out/st-portalroom/portalroom.sgscene (see ../README.md).
+frames 1
+set traced player
+set distance 12
+run gamemode creative
+dimension overworld
+player 374.45 35 2424.5 90 25
+wait 4
+run item replace entity @s weapon.mainhand with minecraft:air
+run item replace entity @s weapon.offhand with minecraft:torch
+preroll 1
+at -0.2 snapshot portalroom 12
+cam 0 pos w 369.2 36.6 2421.4 look w 372.6 34.4 2424.5 fov 62

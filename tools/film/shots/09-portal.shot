@@ -1,0 +1,25 @@
+# The ruined portal at dusk: she strikes the missing fire and the gate lights.
+frames 264
+speed 0.8
+set traced player
+set distance 12
+time 12850
+run gamemode creative
+run gamerule doFireTick false
+run fill 1315 66 2206 1319 71 2206 minecraft:air
+run fill 1320 65 2206 1320 72 2206 minecraft:obsidian
+run fill 1314 72 2206 1320 72 2206 minecraft:obsidian
+run fill 1318 66 2207 1319 76 2207 minecraft:air
+player 1317.5 63 2211.6 180 0
+wait 4
+run item replace entity @s weapon.mainhand with minecraft:flint_and_steel
+preroll 2
+set exposure lock
+at -0.5 walk 1317.5 2208.7
+at 2.6 face 1317.5 66.0 2206.55 0.6
+at 3.6 press use
+at 3.8 cmd execute if block 1317 66 2206 minecraft:air run setblock 1317 66 2206 minecraft:fire
+at 5.2 pitch -8 1.2
+cam -2 pos w 1320.9 65.5 2214.2 look w 1316.6 67.6 2206 fov 50
+cam 4.5 pos w 1320.2 65.9 2212.9 look w 1316.9 67.7 2206 fov 50
+cam 11 pos w 1319.5 66.1 2211.9 look w 1317.0 67.7 2206 fov 50 ease

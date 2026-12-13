@@ -1,0 +1,12 @@
+# Still for the offline renderer: the scene of this frame as out/st-cavern/cavern.sgscene (see ../README.md).
+frames 1
+set traced player
+set distance 12
+run gamemode creative
+dimension overworld
+player 1313.5 -50 2213.2 55 0
+wait 4
+run item replace entity @s weapon.mainhand with minecraft:torch
+preroll 1
+at -0.2 snapshot cavern 12
+cam 0 pos h 0.4 2.5 -5.2 look h 0 1.2 6 fov 58

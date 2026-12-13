@@ -1,0 +1,25 @@
+# Dusk at the village: she walks up to the first house as the light goes and the lamps take over.
+# The house keeps its own torches (one inside, one by the door); two more by the window, a lantern behind the glass
+# and two lantern posts by the path are placed for the shot.
+frames 240
+speed 0.7
+set traced player
+set distance 12
+time 12350
+run gamerule doMobSpawning false
+run setblock -257 97 2451 minecraft:wall_torch[facing=south]
+run setblock -255 97 2451 minecraft:wall_torch[facing=south]
+run setblock -256 97 2449 minecraft:lantern[hanging=true]
+run setblock -252 94 2454 minecraft:oak_fence
+run setblock -252 95 2454 minecraft:lantern
+run setblock -262 94 2455 minecraft:oak_fence
+run setblock -262 95 2455 minecraft:lantern
+ground -258 2458 180 0
+run item replace entity @s weapon.mainhand with minecraft:air
+preroll 2
+set exposure lock
+at 0 timelapse 5
+at 0.5 walk -258.5 2452.6
+at 6.0 snapshot village 12
+cam -2 pos p 4.6 2.4 4.2 look p -2 1.4 -12 fov 50
+cam 10 pos p 2.6 1.7 5.6 look p -2 1.7 -12 fov 50 ease

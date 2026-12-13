@@ -6,7 +6,8 @@ import java.util.Properties;
  * One promo still through the real render queue path (RenderQueue.renderPhoto: Adaptive, OIDN, EXRs, final.png,
  * render.txt) with the user's job settings, at a given size and time:
  * java -cp <jar>;. PromoRender.java <settings .job> <scene.sgscene> <output id> <seconds> [w] [h]
- * Outputs go to ./spectralgi/renders/<id>/.
+ * Outputs go to ./spectralgi/renders/<id>/. -Ddenoiser=NONE keeps final.png raw, -Dsamples=N stops after N iterations
+ * (for figures: convergence series, equal-time comparisons without a denoiser).
  */
 public final class PromoRender {
     public static void main(String[] a) throws Exception {
@@ -14,8 +15,8 @@ public final class PromoRender {
         try (var in = Files.newBufferedReader(Path.of(a[0]))) { p.load(in); }
         int w = a.length > 4 ? Integer.parseInt(a[4]) : 1280, h = a.length > 5 ? Integer.parseInt(a[5]) : 720;
         p.setProperty("width", "" + w); p.setProperty("height", "" + h);
-        p.setProperty("timeLimit", a[3]); p.setProperty("samples", "0"); p.setProperty("noiseThreshold", "0");
-        p.setProperty("denoiser", "OIDN"); p.setProperty("png", "true"); p.setProperty("exr", "true"); p.setProperty("devices", "GPU");
+        p.setProperty("timeLimit", a[3]); p.setProperty("samples", System.getProperty("samples", "0")); p.setProperty("noiseThreshold", "0");
+        p.setProperty("denoiser", System.getProperty("denoiser", "OIDN")); p.setProperty("png", "true"); p.setProperty("exr", "true"); p.setProperty("devices", "GPU");
         Class<?> os = Class.forName("dev.spectralgi.OfflineSettings");
         Method load = os.getDeclaredMethod("load", Properties.class); load.setAccessible(true);
         Object settings = load.invoke(null, p);

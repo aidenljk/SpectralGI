@@ -4,6 +4,6 @@
   "package": "dev.spectralgi.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": ["AtlasMixin", "SectionDataMixin", "RebuildMixin", "BuiltChunkMixin", "WorldMixin", "FrameMixin", "ShadowMixin",
-             "ParticleMixin", "TitleMixin", "SpriteMixin", "ImageAccess"],
+             "ParticleMixin", "TitleMixin", "SpriteMixin", "ImageAccess", "CameraMixin"],
   "injectors": { "defaultRequire": 1 }
 }

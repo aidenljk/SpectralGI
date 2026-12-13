@@ -183,7 +183,96 @@ frames. The v0.1.0 preset stayed at 1280 for 360 measured frames; the v0.2 prese
 in warm-up. This is **not** a same-quality speedup. The GPU budget is not a wall-time guarantee. The film's
 chart uses the full 900-frame Adaptive run, including the parts outside the matched segment.
 
-## Film masters
+## Wavelength reconnection at equal time: a rerun
+
+For the walkthrough film, the coast view of the reconnection paper (camera above the water, water dispersion on)
+was rendered again with reconnection off and on (`SPECTRALGI_RECONNECT`), 60 s each, consistent Adaptive, no
+denoiser, on an idle RTX 5060 Laptop GPU. The numbers are the renderer's own variance-based relMSE estimate, not an
+error against a reference image.
+
+| Size | Build | Off → on | Change |
+| --- | --- | --- | ---: |
+| 640 x 360 | original build ([`recon_ab.txt`](https://github.com/aidenljk/PRISM/blob/main/bench/results/recon_ab.txt)) | 0.0345 → 0.0184 | -47% |
+| 640 x 360 | v0.2 release jar | 0.0297 → 0.0206 | -31% |
+| 640 x 360 | working tree, by hand, seeds 1 and 2 | 0.0242 → 0.0233, 0.0254 → 0.0234 | -4%, -8% |
+| 640 x 360 | working tree, `figures.ps1`, seeds 1 and 2 | 0.0300 → 0.0233, 0.0256 → 0.0301 | -22%, +18% |
+| 1280 x 720 | v0.2 release jar | 0.0781 → 0.1330 | +70% |
+| 1280 x 720 | working tree, by hand, seeds 1 and 2 | 0.0842 → 0.1226, 0.0855 → 0.1220 | +46%, +43% |
+| 1280 x 720 | working tree, `figures.ps1`, seeds 1 and 2 | 0.0817 → 0.1415, 0.0866 → 0.1347 | +73%, +56% |
+
+The second pair of each size ran in the opposite order. A reconnected iteration cost about twice the GPU time (about
+540 against 1130 iterations at 640 x 360, 165 against 290 at 1280 x 720). The working tree differs from the release
+by the film director and traced entities; the offline estimators were not changed on purpose. Rows of one size and
+build differ by the run-to-run variation of a time-limited Adaptive run (the same seed gave 0.0242 and 0.0300
+without reconnection). A first pair at 1280 x 720, taken while a video encode
+loaded the CPU, gave 0.0925 → 0.1436.
+
+At 1280 x 720 reconnection lost in every pair. At 640 x 360 it won in five of six pairs, by less than the original
+record. Longer renders, other scenes and the error against a reference were not measured. The walkthrough therefore
+says that a reconnected sample is cleaner and costs more, and that it does not always pay at equal time; it shows the
+four `figures.ps1` pairs and the reference program's ratios (variance per sample / 4.27, time per sample x 11.9,
+[`recon_ref.txt`](https://github.com/aidenljk/PRISM/blob/main/bench/results/recon_ref.txt)).
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "$repo/tools/film/tech/figures.ps1" -Out $renders -Jar $jar `
+    -Scene $stills/cherry.sgscene -Water $coast -Job $stills/adaptive.job
+```
+
+A split screen of path tracing against Adaptive at equal time was planned for the same film and dropped. In the
+cavern of the short film (1280 x 720, 90 s each, no denoiser, a video encode loading the CPU during both runs) the
+estimates were 0.0350 for path tracing alone and 0.0457 for consistent Adaptive, which chose no bidirectional tile
+at that size and time. For a consistent estimator the estimate leaves out the merging bias. This is one pair
+without a reference, not a ranking. The film shows the tile decisions of the 2560 x 1440 still instead.
+
+## Films
+
+Three films replace the launch film on the site; [`tools/film/README.md`](../tools/film/README.md) has the scripts
+and commands. Their sources (takes, renders, music) are not part of the repository.
+
+- *Where the Light Reaches* (2:00) is cut from fifteen third-person takes of the real-time renderer: 2560 x 1440
+  output, traced at 1707 x 960, DLSS Ray Reconstruction (quality), 12 bounces, ReSTIR DI and GI, neural radiance
+  cache, 24 frames per game second on the director's clock. The player is path traced; the game draws other
+  entities. Exposure is fixed per shot. `14-fall` adds an invisible emissive block display for the dragon's death
+  rays, `05-village` five lamps (two torches, three lanterns) and `09-portal` the missing obsidian of a ruined
+  portal: props, placed by the script.
+- *Measured Light* (1:26) shows offline renders only: the five graded cinema shots below and eight Adaptive stills
+  of the short film's locations (2560 x 1440, 5 to 9 minutes each on the RTX 5060 Laptop GPU, Open Image Denoise),
+  with slow moves over the stills.
+- *How Light Travels* (3:01) is drawn in a browser from `tools/film/tech/script.json`. Its diagrams are schematic
+  (the dispersion diagram says that it is exaggerated). Its raw images are plain path tracing after 1 to 1024
+  samples per pixel, one real-time walk without a denoiser and with Ray Reconstruction (both traced at 1707 x 960),
+  a render without reconnection and the reef pair of the experiment above. The tile map is the final decision of
+  the cavern still's own render; that still and the kelp still behind the absorption curves are denoised.
+
+GPU time per frame of the fifteen takes, as recorded by the director (`frames.csv`; RTX 5060 Laptop GPU, nothing
+else on the GPU). Over all 3120 frames: 14.3 to 36.9 ms, median 25.0 ms.
+
+| Shot | Frames | GPU ms min / median / max |
+| --- | ---: | ---: |
+| `01-dawn` | 264 | 19.6 / 22.0 / 25.5 |
+| `02-cherry` | 216 | 25.4 / 28.9 / 30.3 |
+| `04-forest` | 192 | 25.3 / 26.5 / 31.3 |
+| `03-kelp` | 216 | 29.0 / 35.7 / 36.9 |
+| `05-village` | 240 | 22.0 / 23.9 / 27.1 |
+| `08-cavern` | 240 | 24.5 / 25.2 / 26.6 |
+| `08b-diamonds` | 192 | 24.6 / 25.3 / 26.1 |
+| `09-portal` | 264 | 21.1 / 24.8 / 26.7 |
+| `10-nether` | 168 | 25.3 / 28.8 / 34.6 |
+| `11-stronghold` | 216 | 23.9 / 26.3 / 27.8 |
+| `12-end` | 156 | 14.3 / 16.6 / 22.8 |
+| `13-bow` | 96 | 16.0 / 17.3 / 22.1 |
+| `14-fall` | 228 | 18.9 / 20.9 / 22.3 |
+| `15-egg` | 144 | 16.9 / 17.4 / 21.9 |
+| `16-home` | 288 | 19.8 / 22.6 / 27.8 |
+
+The time is the traced and reconstructed frame on the GPU. It excludes the game's own work, the read-back and the
+encoder, which is why the takes were recorded on a virtual clock and not at play speed.
+
+## Earlier film masters
+
+These are the films of the v0.2 launch, kept for reference; the site no longer shows them. Of their private inputs
+only the graded clips still exist (see the development log, 2026-12-13).
+
 
 Supply graded 2560 x 1440, 24 fps BT.709 ProRes files named `harbor-glide.mov`, `harbor-village.mov`,
 `cathedral-nave.mov`, `grotto-push.mov` and `sakura-stream.mov`. The stream source has its isolated

@@ -1,0 +1,30 @@
+# The dragon falls: light breaks out of it above the fountain and floods the island.
+# The game draws the death rays as untextured triangles, which the tracer does not capture. An invisible block
+# display of a froglight (view_range 0: the game does not draw it, the tracer still gets its faces) rises with the
+# dying dragon (two blocks a second) and grows with the rays, so the island is lit by them: a light prop, like a
+# torch placed for a shot. Selectors no longer find the dragon once it is dead: nothing moves it after that.
+frames 228
+set traced player
+set distance 12
+set ambient 0.03
+dimension the_end
+run gamemode creative
+run kill @e[type=block_display,tag=glow]
+run kill @e[type=experience_orb]
+run data merge entity @e[type=ender_dragon,limit=1] {DragonPhase:10}
+player 0.5 70 36.5 180 -20
+wait 3
+run execute in minecraft:the_end positioned 0 0 36 positioned over motion_blocking run tp @s ~ ~ ~ 180 -20
+run item replace entity @s weapon.mainhand with minecraft:bow
+run item replace entity @s weapon.offhand with minecraft:air
+run tp @e[type=ender_dragon,limit=1] 0.5 74 2 180 0
+run execute in minecraft:the_end run summon minecraft:block_display 0.5 71 2 {Tags:["glow"],view_range:0f,block_state:{Name:"minecraft:pearlescent_froglight"},transformation:{left_rotation:[0f,0f,0f,1f],right_rotation:[0f,0f,0f,1f],translation:[-0.1f,-0.1f,-0.1f],scale:[0.2f,0.2f,0.2f]}}
+preroll 2.5
+set exposure lock
+at -2.4 fly @e[type=ender_dragon,limit=1] 0.5 74 2 0.5 74 2 1.8 180 0
+at -0.5 cmd data merge entity @e[type=ender_dragon,limit=1] {Health:0f}
+at 0.2 cmd data merge entity @e[type=block_display,tag=glow,limit=1] {start_interpolation:0,interpolation_duration:120,transformation:{translation:[-2.5f,9.5f,-2.5f],scale:[5f,5f,5f]}}
+at 6.3 cmd data merge entity @e[type=block_display,tag=glow,limit=1] {start_interpolation:0,interpolation_duration:62,transformation:{translation:[-9f,9.4f,-9f],scale:[18f,18f,18f]}}
+at 9.46 cmd kill @e[type=block_display,tag=glow]
+cam -2.5 pos p 2.0 2.6 7.5 look w 0.5 72 2 fov 68
+cam 9.5 pos p 1.6 2.35 6.3 look w 0.5 74.5 2 fov 68 ease

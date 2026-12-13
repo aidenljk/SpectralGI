@@ -1,0 +1,18 @@
+# The Nether: she steps down a crimson ledge beside a lavafall.
+frames 168
+speed 0.5
+set traced player
+set distance 12
+set ev 0.3
+dimension the_nether
+player 207.5 46 296.4 0 0
+wait 5
+run gamemode creative
+run item replace entity @s weapon.mainhand with minecraft:air
+preroll 2
+set exposure lock
+smooth 0.3 0.5 0.6
+at 0.4 walk 207.4 299.6
+at 4.6 turn -70 1.6
+cam -2 pos w 207.9 48.9 305.2 look p 0.9 1.9 -1.0 fov 60
+cam 7 pos w 207.5 48.5 304.2 look p 0.9 1.7 -1.0 fov 60 ease

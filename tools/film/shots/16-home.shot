@@ -1,0 +1,19 @@
+# Home: she stands on the hill by the cherry tree while the sun goes down; the camera lifts away.
+frames 288
+set traced player
+set distance 14
+dimension overworld
+time 11750
+run gamemode creative
+player 1277.5 84 476.5 90 4
+wait 5
+run execute in minecraft:overworld positioned 1277.5 0 476.5 positioned over motion_blocking_no_leaves run tp @s ~ ~ ~ 90 4
+run item replace entity @s weapon.mainhand with minecraft:air
+run item replace entity @s weapon.offhand with minecraft:air
+run kill @e[type=item]
+preroll 2
+set exposure lock
+at 0 timelapse 3
+cam -2 pos p 3.6 1.75 1.0 look p -12 2.2 -1.5 fov 46
+cam 5 pos p 6.0 3.4 1.6 look p -22 1.0 -2.5 fov 46
+cam 12 pos p 11.5 9.5 3.0 look p -40 -4 -4 fov 46 ease

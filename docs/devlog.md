@@ -1271,3 +1271,70 @@ the same DLSS RR feature (DLAA) as the real-time path instead of OIDN, which fla
   SpectralGI versions to `.spectralgi/rollback/`. Do not delete other mods with a similar filename.
 - For the launch film, keep the graded offline sequence separate from the in-game footage. The canopy
   and pine comparisons use matched camera poses, not two different parts of a flight.
+
+### 2026-12-13: three films, a director in the game, a new site
+
+- The launch film tried to be three things at once. It is now three films with one job each (`tools/film`): a short
+  film recorded in the game, a showcase that only shows offline renders, and a walkthrough of how the light is
+  computed. The site was rewritten around them.
+- `Film.java` is a director inside the mod (`-Dspectralgi.film=`): it replaces the game clock (every rendered frame
+  is 1/24 s of game time, for the client and the integrated server), drives the player and the camera from a script
+  and pipes frames to ffmpeg. A take is therefore repeatable frame by frame whatever a frame costs, and the same walk
+  can be recorded twice with different settings (the walkthrough's raw / reconstructed wipe).
+- Third person needs the player in the traced picture, not rasterized on top of it: `tracedEntities` puts chosen
+  entities into a second entity section that camera rays see (key y + 2 ENTITY_KEY_Y), with last frame's corner
+  positions for motion vectors, and the game skips drawing them. Other entities stay secondary-only as before.
+- Emitters in entity sections were already lights. A block display of an emissive block is therefore a movable area
+  light, and with `view_range:0` the game does not draw it while the tracer still captures it. `14-fall` uses one for
+  the dragon's death rays (untextured triangles the capture ignores). The first three takes showed no light at all:
+  the camera stood below a ledge and saw only faces turned away from it. Check where a light can reach before
+  doubting the light table.
+- New block emitters for the places such a journey goes (`Materials.classify`): nether portals, lit cave vines,
+  glow lichen, crying obsidian, lit furnaces, blast furnaces and smokers, the lit logs of a campfire, lit copper
+  bulbs. They change how these blocks look for everyone, not only in takes. `tools/qa/shots/shots-entities.txt`
+  shows them at midnight, and three mobs in sunlight: against the v0.2 jar the daylight views agree to 0.02 of 255
+  in mean luminance (the game still draws the mobs, the tracer still casts their shadows) and the night view differs
+  by the new lights.
+- The ambient floor can be set per shot (`set ambient`, `CameraFrame.ambient`): .03 in the End, where no light
+  reaches most of what the camera sees. It returns to its default with the next shot.
+- Entity selectors skip dead entities: nothing addressed with `@e` moves a dying dragon. It rises 0.1 block a tick;
+  frame the shot for that.
+- Colour: ffmpeg converts RGB to YUV with BT.601 unless told otherwise, and the edit tagged the result BT.709. Flat
+  patches came back with green 200 -> 172 and red 200 -> 214. `cut.py` now names the matrix in every conversion
+  (clips, stills, titles) and the round trip is within 2 of 255. The earlier films were cut with the old default.
+- The walkthrough is drawn on a canvas by a page that takes the film time as its only input, and a headless browser
+  renders it frame by frame (6 frames a second at 1440p). Variable fonts, gradients and glows come for free, and the
+  narration lives in one JSON file that times the picture, the subtitles and the script for a voice. Archivo's
+  multiplication sign fills in as a blot at light weights in a canvas: it is drawn as two strokes.
+- Figures need raw renders: `PromoRender` takes `-Ddenoiser=NONE` and `-Dsamples=N`; `SPECTRALGI_ADAPTIVE_TILES`
+  writes the final tile decisions of an Adaptive render. The site's Adaptive card and the film show that map
+  instead of an illustration.
+- A web copy of a film must fit the 25 MiB limit of the asset bundle. Grain costs most of the bits at that size, so
+  the web copies are cut from the picture without the grain of the master's look, as H.264 and AV1.
+- The walkthrough was written to say that reconnection lowers the estimated error at equal time, as the two
+  original GPU runs had. The rerun for its figure did not agree: on the coast view, 60 s, the estimate rose by 43 to
+  73% at 1280 x 720 in five pairs (release jar and working tree) and fell in four of five pairs at 640 x 360, by 4 to
+  31% (`docs/validation.md` has every pair). The sentence and the figure were changed to what was measured: a
+  cleaner and costlier sample that does not always pay at equal time. Why the gain shrank since the original record,
+  and what longer renders do, is open.
+- The same film planned a split screen of path tracing against Adaptive at equal time. The one pair rendered for it
+  (cavern, 1280 x 720, 90 s) had the lower estimate for path tracing, with no bidirectional tile chosen. It was not
+  repeated; the film shows the tile decisions of the 2560 x 1440 still instead of a comparison.
+- Narration pace was first set by eye and came out at up to 6.4 Chinese syllables a second with 0.4 s between
+  sentences: no room for a voice. The times now live in `script.json` alone (at most 4.85 syllables or 2.94 English
+  words a second, 0.8 s between sentences) and each scene maps them to its design clock with `warp()`.
+- Two things went wrong around the GPU. A game started by `Launch.ps1` gets its JVM options from an argument file,
+  so a search for `spectralgi.film` in command lines found no game, `quit` did nothing, and a second instance hung on
+  the first one's world lock. And a PowerShell one-liner that stops processes by matching their command line matches
+  itself: it ended before it reached the renders, which then shared the GPU with two runs of a comparison (discarded)
+  and with one still (rendered again).
+  `shoot.py` now reads the argument files, and refuses to start while another Minecraft runs on the machine.
+- Without DLSS the real-time tracer renders at most 1280 wide and adapts the width to its time budget. For a raw
+  frame of the size Ray Reconstruction receives: `-Dspectralgi.maxWidth=1707 -Dspectralgi.adaptive=false`.
+- Workspace cleanup, about 100 GB: the throw-away game directories and captured frames of the December forest and
+  flight work, benchmark render outputs, extracted native libraries and the earlier promo's previews and editions
+  are deleted. Kept: every CSV, JSON, script and log of those runs (`archive/records-2026-12-13`, 19 MB), the raw
+  EXR frames and graded clips of the five cinema shots, and the released v0.2 jar as
+  `data/baseline/spectralgi-0.2.0-release-e083d66d.jar` (a default build overwrites `build/libs`). The earlier
+  walkthrough and launch film can no longer be rebuilt: their reef, noon, flight and pan inputs were among the
+  captures.

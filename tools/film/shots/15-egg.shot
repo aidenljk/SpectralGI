@@ -1,0 +1,20 @@
+# The fountain opens; she walks up to the egg.
+frames 144
+speed 0.7
+set traced player
+set distance 12
+set ambient 0.03
+dimension the_end
+run gamemode creative
+run kill @e[type=experience_orb]
+player 0.5 62 13.5 180 -8
+wait 3
+run execute in minecraft:the_end positioned 0 0 13 positioned over motion_blocking run tp @s ~ ~ ~ 180 -8
+run item replace entity @s weapon.mainhand with minecraft:air
+run item replace entity @s weapon.offhand with minecraft:air
+preroll 1.5
+set exposure lock
+at -1.4 map 10
+at 0.3 walk 0.5 5.6
+cam -1.5 pos w 5.2 64.6 -5.8 look w 0.2 66.4 0.6 fov 50
+cam 6 pos w 4.2 65.2 -5.0 look w 0.2 66.6 0.6 fov 50 ease

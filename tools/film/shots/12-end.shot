@@ -1,0 +1,21 @@
+# The End: the dragon comes for her.
+frames 156
+set traced all
+set distance 12
+set ambient 0.04
+dimension the_end
+run gamemode creative
+player 0.5 61 60.5 180 -8
+wait 4
+run item replace entity @s weapon.mainhand with minecraft:bow
+run item replace entity @s weapon.offhand with minecraft:air
+run data merge entity @e[type=ender_dragon,limit=1] {DragonPhase:10}
+run tp @e[type=ender_dragon,limit=1] 0.5 86 4 180 0
+preroll 1
+set exposure lock
+at -1.0 fly @e[type=ender_dragon,limit=1] 0.5 86 4 0.5 86 4 0.9 180 0
+at -0.1 fly @e[type=ender_dragon,limit=1] 0.5 86 4 0.5 71 84 6.0 180 0
+at 0.8 pitch -38 3.0
+cam -1 pos p 2.4 0.8 5.0 look w 0.5 79 18 fov 60
+cam 3.2 pos p 2.6 0.8 5.2 look w 0.5 77 44 fov 60
+cam 6.5 pos p 2.6 0.8 5.2 look w 0.5 78 58 fov 60 ease

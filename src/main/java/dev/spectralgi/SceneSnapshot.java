@@ -22,6 +22,8 @@ public final class SceneSnapshot {
     public record Section(int x, int y, int z, int count, ByteBuffer quads) {}
     /** Section keys of entity quads: the terrain key's y + ENTITY_KEY_Y (native keyY() maps it back). */
     public static final int ENTITY_KEY_Y = 8192;
+    /** Real time only: the key offset of traced entities (camera rays see their section, the game does not draw them). */
+    public static final int TRACED_KEY_Y = 2 * ENTITY_KEY_Y;
 
     public float[] camera = new float[32];
     public int cameraMedium;           // material word of the medium around the camera (0 air)

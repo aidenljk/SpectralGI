@@ -1,0 +1,14 @@
+# She walks up the petal-strewn slope towards the cherry tree; the camera follows low behind her left shoulder.
+frames 216
+speed 0.6
+set traced player
+set distance 12
+set haze 0.0008
+time 700
+ground 1279 490 180 0
+run item replace entity @s weapon.mainhand with minecraft:air
+preroll 2.5
+set exposure lock
+at -2.0 walk 1279.5 474.5
+cam -2.5 pos p -4.6 1.1 5.4 look p 1.2 1.9 -7 fov 46
+cam 9.0 pos p -2.6 0.9 3.2 look p 0.8 2.2 -7 fov 46

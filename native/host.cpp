@@ -66,7 +66,10 @@ using Key = std::array<int, 3>;
 // Section keys with y >= 4096 hold the offline snapshot's entities (key y + 8192): the same place as the terrain
 // section, a key of its own (the snapshot's terrain stays untouched when entities move).
 constexpr int ENTITY_KEY_Y = 8192;
-inline int keyY(const Key& k) { return k[1] >= ENTITY_KEY_Y/2 ? k[1]-ENTITY_KEY_Y : k[1]; }
+// Entity sections are keyed at the camera's section with y + ENTITY_KEY_Y (seen by shadow rays, reflections and
+// bounces only: the game draws those entities) or y + 2 ENTITY_KEY_Y (traced entities: camera rays see them too).
+inline bool tracedEntities(const Key& k) { return k[1] >= 3*ENTITY_KEY_Y/2; }
+inline int keyY(const Key& k) { return tracedEntities(k) ? k[1]-2*ENTITY_KEY_Y : k[1] >= ENTITY_KEY_Y/2 ? k[1]-ENTITY_KEY_Y : k[1]; }
 constexpr unsigned photonCapacity = 1u << 20;
 constexpr std::size_t maxEmitters = 256;   // real-time light table (nearest first; the rest: BSDF hits only)
 enum Program { Photons, Camera, Resolve, Display, EnvBake, EnvRows, EnvMarginal, Exposure, LightGrid, Walk, Finish, Restir, RestirGi, WalkGi, Miss, Hit, ProgramCount };
@@ -245,6 +248,9 @@ struct Section {
     OptixTraversableHandle handle{};
     std::vector<LocalEmitter> lights;
     unsigned instance{};             // OptixInstance::instanceId of the current IAS
+    unsigned count{};                // quads
+    Buffer previous;                 // traced entities: the quads' corners one frame ago (setSectionPrevious)
+    unsigned previousQuads{};        // 0: none (the section's pixels then move with the camera only)
     uint64_t hash{};                 // FNV-1a of the quad data (detects real edits)
     std::vector<Quad> host;          // offline instance only: host copy for the CPU workers (Embree)
 };
@@ -406,6 +412,7 @@ public:
     void setAtlas(int width, int height, const unsigned char* pixels);
     void updateAtlas(int x, int y, int width, int height, const unsigned char* pixels);
     void setSection(Key key, const Quad* quads, unsigned count);
+    void setSectionPrevious(Key key, const float* positions, unsigned count);
     void remove(Key key);
     void reset();
     double render(GLuint pbo, int w, int h, const CameraBlock& camera, int flags, int bounces, int photonGrid);
@@ -1020,6 +1027,7 @@ void Renderer::setSection(Key key, const Quad* data, unsigned count) {
     // A changed resident section near the camera (an edit, not vanilla's lazy first build or an
     // identical rebuild) caps the classic history for a few frames so its lighting settles.
     next.hash = hash;
+    next.count = count;
     if (old != sections.end()) {
         float squared = 0;
         for (int axis=0; axis<3; ++axis) {
@@ -1035,11 +1043,31 @@ void Renderer::setSection(Key key, const Quad* data, unsigned count) {
     invalidate(key);
 }
 
+// Where the corners of a traced entity section's quads were one frame ago (section-local, 12 floats per quad in the
+// order of the quads just uploaded): the motion of entity pixels (pathtrace.cu previousPoint). Stored relative to
+// the floating origin, like the rays.
+void Renderer::setSectionPrevious(Key key, const float* positions, unsigned count) {
+    const auto found = sections.find(key);
+    if (found == sections.end()) return;
+    Section& section = found->second;
+    section.previousQuads = 0;
+    if (!positions || !count || count != section.count) return;
+    const size_t floats = size_t(count)*12;
+    section.previous.reserve(gpu, floats*sizeof(float));
+    auto stage = transfer(floats*sizeof(float));
+    const float offset[3] = {float(key[0]*16.0-originX), keyY(key)*16.0f, float(key[2]*16.0-originZ)};
+    auto* out = reinterpret_cast<float*>(stage.data());
+    for (size_t i=0; i<floats; ++i) out[i] = positions[i]+offset[i%3];
+    stage.to(section.previous.get(), 0, floats*sizeof(float));
+    section.previousQuads = count;
+}
+
 void Renderer::invalidate(Key key) {
     sceneDirty = true;
     lightsDirty = true;
     sceneChanged = true;
-    if (keyY(key)==key[1]) terrainChanged=true;  // entity sections are invisible to primary rays
+    // (the game's own entities are invisible to primary rays; traced ones change what the camera sees)
+    if (keyY(key)==key[1] || tracedEntities(key)) terrainChanged=true;
     // Section uploads (edits, and vanilla building sections lazily as they come into view)
     // no longer touch the real-time history: per-pixel depth/normal validation rejects
     // changed geometry, and changed lighting settles within the history cap.
@@ -1074,8 +1102,8 @@ void Renderer::rebuildScene() {
         i.transform[11]=float(key[2]*16.0-originZ);
         i.instanceId = static_cast<unsigned>(pointers.size());
         section.instance = i.instanceId;
-        // entity sections: secondary rays only (scene.cuh VIS_SECONDARY; offline rays use mask 255)
-        i.visibilityMask=keyY(key)!=key[1] ? 2u : 255u;
+        // entity sections: secondary rays only (scene.cuh VIS_SECONDARY; offline rays use mask 255), unless traced
+        i.visibilityMask=keyY(key)!=key[1] && !tracedEntities(key) ? 2u : 255u;
         i.traversableHandle=section.handle;
         inst.push_back(i);
         pointers.push_back(section.quads.get());
@@ -1499,6 +1527,10 @@ double Renderer::render(GLuint pbo,int w,int h,const CameraBlock& camera,int fla
         Params p{};
         p.scene=scene;
         p.sections=sectionTable.as<const Quad* const>();
+        p.entityInstance=~0u;
+        for (const auto& [key, section] : sections) if (tracedEntities(key) && section.previousQuads) {
+            p.entityPrevious=section.previous.as<const float>(); p.entityInstance=section.instance;
+        }
         p.atlas=atlas.as<unsigned char>();
         p.atlasWidth=atlasWidth; p.atlasHeight=atlasHeight; p.atlasUvHeight=atlasUvRows;
         p.emitters=emitterTable.as<Emitter>(); p.emitterCount=emitterCount;
@@ -2713,6 +2745,21 @@ std::string Renderer::adaptiveSummary() const {
         const int m=A.forced>=0?A.forced:A.mode[t];
         if (m) ++bd; else { ++pt; kSum+=A.k[t]; }
     }
+    // SPECTRALGI_ADAPTIVE_TILES=<file>: the final decision as text, for figures. "tiles X Y", then Y rows of X
+    // entries: B for a bidirectional tile, or the samples per iteration of a path-traced one.
+    if (const char* path=std::getenv("SPECTRALGI_ADAPTIVE_TILES")) {
+        if (std::FILE* f=std::fopen(path,"w")) {
+            std::fprintf(f,"tiles %d %d\n",A.tilesX,A.tilesY);
+            for (int y=0;y<A.tilesY;++y) {
+                for (int x=0;x<A.tilesX;++x) {
+                    const size_t t=size_t(y)*A.tilesX+x;
+                    if (A.forced>=0?A.forced:A.mode[t]) std::fprintf(f,"B "); else std::fprintf(f,"%d ",int(A.k[t]));
+                }
+                std::fprintf(f,"\n");
+            }
+            std::fclose(f);
+        }
+    }
     char line[400];
     std::snprintf(line,sizeof(line),"tile-local: %d image iterations (measuring ones excluded); tiles bidirectional %d / path traced %d"
                   " (mean %.2f samples/iteration); cost %.3g us per PT sample, %.3g us per bidirectional pixel; sun disc guided %s;"
@@ -3543,6 +3590,13 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_section(JNIEnv* env,jcla
         require(count>=0 && count<=(1<<20),"invalid section quad count");
         auto* data=count ? static_cast<const Quad*>(direct(env,buffer,size_t(count)*sizeof(Quad))) : nullptr;
         r.setSection({x,y,z},data,unsigned(count));
+    });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_sectionPrevious(JNIEnv* env,jclass,jint x,jint y,jint z,jobject buffer,jint count) {
+    withRenderer(env,[&](Renderer& r) {
+        require(count>=0 && count<=(1<<20),"invalid section quad count");
+        auto* data=count ? static_cast<const float*>(direct(env,buffer,size_t(count)*12*sizeof(float))) : nullptr;
+        r.setSectionPrevious({x,y,z},data,unsigned(count));
     });
 }
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_remove(JNIEnv* env,jclass,jint x,jint y,jint z) {

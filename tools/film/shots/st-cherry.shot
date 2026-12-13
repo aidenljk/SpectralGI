@@ -1,0 +1,11 @@
+# Still for the offline renderer: the scene of this frame as out/st-cherry/cherry.sgscene (see ../README.md).
+frames 1
+set traced player
+set distance 12
+run gamemode creative
+dimension overworld
+time 700
+ground 1279 484 180 0
+preroll 1
+at -0.2 snapshot cherry 12
+cam 0 pos p -3.4 1.0 4.2 look p 1.0 2.0 -7 fov 46

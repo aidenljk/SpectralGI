@@ -1,0 +1,22 @@
+# For 'How Light Travels': a walk through the morning forest, as the renderer shows it (DLSS Ray Reconstruction).
+# t1-raw.shot is the same walk without a denoiser: the film wipes from one to the other.
+frames 744
+speed 0.6
+set traced player
+set distance 12
+set haze 0.0012
+set exposure 0.73
+dimension overworld
+time 2600
+run gamemode creative
+player 1002.5 69 854.5 180 0
+wait 5
+run execute in minecraft:overworld positioned 1002.5 0 854.5 positioned over motion_blocking_no_leaves run tp @s ~ ~ ~ 180 0
+run item replace entity @s weapon.mainhand with minecraft:air
+run item replace entity @s weapon.offhand with minecraft:air
+preroll 2.5
+smooth 0.5 0.3 1.0
+at -2.0 walk 1002.6 850.5 1003.5 846.5 1005.5 841.5
+cam -2.5 pos p 2.2 1.3 -5.5 look p 0 1.45 0 fov 44
+cam 11 pos p 1.4 1.5 -4.4 look p 0 1.5 0 fov 44
+cam 31 pos p 0.3 1.6 -4.3 look p 0 1.5 0 fov 44 ease

@@ -21,7 +21,8 @@ final class CameraFrame {
     // adaptation), the minimum ambient floor and the optional HDRI gain/rotation.
     static float ev = Settings.number("exposure", 0, -8, 8);
     static float manual = Settings.number("manualExposure", 0, 0, 4096);
-    private static final float ambient = Settings.number("ambient", .0008f, 0, .25f);
+    static final float DEFAULT_AMBIENT = Settings.number("ambient", .0008f, 0, .25f);
+    static volatile float ambient = DEFAULT_AMBIENT;
     // Light look (Look, post.cu): bloom of strong light and the night look of weak light, a display post-process.
     static volatile boolean lightLook = Settings.flag("lightLook", true);
     static final float DEFAULT_AERIAL = .07f;

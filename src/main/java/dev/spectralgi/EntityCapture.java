@@ -68,8 +68,15 @@ final class EntityCapture {
         }
     }
 
-    /** One captured frame: the section (null if no entity) and its key. */
-    record Frame(SceneSnapshot.Section section, int keyX, int keyY, int keyZ) {}
+    /** One captured frame: the section (null if no entity) and its key. Real time with traced entities: their own
+     *  section (keyed y + TRACED_KEY_Y; null if none), where its quads' corners were in the previous captured frame
+     *  (12 floats per quad, local to the same section) and the ids of the entities in it. */
+    record Frame(SceneSnapshot.Section section, int keyX, int keyY, int keyZ, SceneSnapshot.Section traced,
+                 ByteBuffer previous, java.util.Set<Integer> tracedIds) {}
+    /** Traced entities: nobody, the third-person player, or every captured entity. */
+    static final int TRACE_NONE = 0, TRACE_PLAYER = 1, TRACE_ALL = 2;
+    // world positions of each traced entity's quad corners in the last captured frame (12 per quad), by entity id
+    private static HashMap<Integer, double[]> lastCorners = new HashMap<>();
 
     // ---- recording vertex consumers
     private static final class Layer implements VertexConsumer {
@@ -181,15 +188,15 @@ final class EntityCapture {
     }
 
     /** Render thread: the entities around the camera as one section; new textures are added to `region`. */
-    static Frame capture(Region region) { return capture(region, RANGE, false); }
+    static Frame capture(Region region) { return capture(region, RANGE, false, TRACE_NONE); }
 
     /** range: blocks around the camera; ownBody: keep the first-person camera entity's body (real time: it is invisible
      *  to camera rays there, VIS_SECONDARY, and casts the player's shadow / shows in reflections). */
-    static Frame capture(Region region, int range, boolean ownBody) {
+    static Frame capture(Region region, int range, boolean ownBody, int traced) {
         MinecraftClient client = MinecraftClient.getInstance();
         if (broken || range <= 0 || client.world == null || client.gameRenderer == null || SpectralClient.materials == null) return null;
         try {
-            return captureUnchecked(client, region, range, ownBody);
+            return captureUnchecked(client, region, range, ownBody, traced);
         } catch (RuntimeException | LinkageError e) {
             broken = true;                       // the feature switches itself off; the snapshot stays valid without it
             SpectralClient.LOG.warn("Entity capture disabled", e);
@@ -197,7 +204,7 @@ final class EntityCapture {
         }
     }
 
-    private static Frame captureUnchecked(MinecraftClient client, Region region, int range, boolean ownBody) {
+    private static Frame captureUnchecked(MinecraftClient client, Region region, int range, boolean ownBody, int traced) {
         var camera = client.gameRenderer.getCamera();
         Vec3d eye = camera.getPos();
         float tickDelta = client.getRenderTickCounter().getTickDelta(false);
@@ -205,12 +212,19 @@ final class EntityCapture {
         Entity self = client.getCameraEntity();
         boolean firstPerson = client.options.getPerspective().isFirstPerson();
         Recorder all = new Recorder(), own = new Recorder();
+        ArrayList<Recorder> tracedRecorders = new ArrayList<>();
+        ArrayList<Integer> tracedEntities = new ArrayList<>();
         dispatcher.setRenderShadows(false);
         try {
             for (Entity e : client.world.getEntities()) {
                 Vec3d p = e.getLerpedPos(tickDelta);
                 if (p.squaredDistanceTo(eye) > (double)range * range) continue;
                 Recorder into = e == self && firstPerson && !ownBody ? own : all;
+                // a traced entity gets its own recorder: its quads stay together, in the same order every frame
+                if (into == all && !(e == self && firstPerson) && (traced == TRACE_ALL || (traced == TRACE_PLAYER && e == self))) {
+                    into = new Recorder();
+                    tracedRecorders.add(into); tracedEntities.add(e.getId());
+                }
                 try {
                     dispatcher.render(e, p.x - eye.x, p.y - eye.y, p.z - eye.z, e.getYaw(tickDelta), tickDelta, new MatrixStack(), into, 0xF000F0);
                 } catch (RuntimeException ex) {
@@ -223,7 +237,42 @@ final class EntityCapture {
         int kx = (int)Math.floor(eye.x / 16), ky = (int)Math.floor(eye.y / 16), kz = (int)Math.floor(eye.z / 16);
         ArrayList<float[]> quads = new ArrayList<>();          // 4 vertices (x y z u v r g b a) + material, flattened
         ArrayList<Integer> materials = new ArrayList<>();
-        for (Recorder r : new Recorder[]{all, own}) for (Layer l : r.order) {
+        collect(all, false, region, quads, materials);
+        collect(own, true, region, quads, materials);
+        SceneSnapshot.Section section = quads.isEmpty() ? null : section(quads, materials, eye, kx, ky, kz, SceneSnapshot.ENTITY_KEY_Y);
+        if (traced == TRACE_NONE) return new Frame(section, kx, ky + SceneSnapshot.ENTITY_KEY_Y, kz, null, null, java.util.Set.of());
+        // Traced entities: their section and where each quad corner was in the previous frame. An entity seen for the
+        // first time, or one whose quads changed in number (armour put on), has no previous frame: it stands still.
+        ArrayList<float[]> tracedQuads = new ArrayList<>();
+        ArrayList<Integer> tracedMaterials = new ArrayList<>();
+        HashMap<Integer, double[]> corners = new HashMap<>();
+        ArrayList<double[]> before = new ArrayList<>();
+        for (int i = 0; i < tracedRecorders.size(); ++i) {
+            int first = tracedQuads.size();
+            collect(tracedRecorders.get(i), false, region, tracedQuads, tracedMaterials);
+            int count = tracedQuads.size() - first;
+            double[] now = new double[12 * count];
+            for (int q = 0; q < count; ++q) for (int k = 0; k < 4; ++k) {
+                float[] f = tracedQuads.get(first + q);
+                now[12 * q + 3 * k] = eye.x + f[9 * k]; now[12 * q + 3 * k + 1] = eye.y + f[9 * k + 1]; now[12 * q + 3 * k + 2] = eye.z + f[9 * k + 2];
+            }
+            double[] last = lastCorners.get(tracedEntities.get(i));
+            before.add(last != null && last.length == now.length ? last : now);
+            corners.put(tracedEntities.get(i), now);
+        }
+        lastCorners = corners;
+        if (tracedQuads.isEmpty()) return new Frame(section, kx, ky + SceneSnapshot.ENTITY_KEY_Y, kz, null, null, java.util.Set.of());
+        ByteBuffer previous = ByteBuffer.allocateDirect(tracedQuads.size() * 48).order(ByteOrder.nativeOrder());
+        for (double[] entity : before) for (int i = 0; i < entity.length; i += 3)
+            previous.putFloat((float)(entity[i] - kx * 16.0)).putFloat((float)(entity[i + 1] - ky * 16.0)).putFloat((float)(entity[i + 2] - kz * 16.0));
+        previous.flip();
+        return new Frame(section, kx, ky + SceneSnapshot.ENTITY_KEY_Y, kz,
+                section(tracedQuads, tracedMaterials, eye, kx, ky, kz, SceneSnapshot.TRACED_KEY_Y), previous, new java.util.HashSet<>(tracedEntities));
+    }
+
+    /** The recorded layers as quads: block-atlas layers keep their UVs and materials, other textures go to the region. */
+    private static void collect(Recorder r, boolean lightsOnly, Region region, ArrayList<float[]> quads, ArrayList<Integer> materials) {
+        for (Layer l : r.order) {
             int[] at = null;
             if (!l.blockAtlas) {
                 Identifier id = Identifier.tryParse(l.texture);
@@ -249,13 +298,17 @@ final class EntityCapture {
                     flat[9 * k + 3] = u; flat[9 * k + 4] = t;
                 }
                 int material = l.blockAtlas ? SpectralClient.materials.at(su * .25f, sv * .25f, 4) : 4;
-                if (r == own && (material & 255) != 5) continue;   // first person: only the held lights
+                if (lightsOnly && (material & 255) != 5) continue;   // first person: only the held lights
                 int kind = material & 255;
                 if (kind == 1 || kind == 2 || kind == 3 || kind == 6 || kind == 7) material = 4;   // no entity-sized media
                 quads.add(flat); materials.add(material);
             }
         }
-        if (quads.isEmpty()) return new Frame(null, kx, ky + SceneSnapshot.ENTITY_KEY_Y, kz);
+    }
+
+    /** Quads (camera-relative) as the section of the camera's terrain section (kx, ky, kz), keyed y + keyOffset. */
+    private static SceneSnapshot.Section section(ArrayList<float[]> quads, ArrayList<Integer> materials, Vec3d eye,
+                                                 int kx, int ky, int kz, int keyOffset) {
         ByteBuffer out = ByteBuffer.allocateDirect(quads.size() * SectionMesh.QUAD_BYTES).order(ByteOrder.nativeOrder());
         for (int i = 0; i < quads.size(); ++i) {
             float[] f = quads.get(i);
@@ -272,7 +325,7 @@ final class EntityCapture {
         }
         out.flip();
         EmitterMedia.mark(out, quads.size(), kx, ky, kz);     // held lights under water emit into it
-        return new Frame(new SceneSnapshot.Section(kx, ky + SceneSnapshot.ENTITY_KEY_Y, kz, quads.size(), out), kx, ky + SceneSnapshot.ENTITY_KEY_Y, kz);
+        return new SceneSnapshot.Section(kx, ky + keyOffset, kz, quads.size(), out);
     }
 
     /** Photo / recording base: entities into the snapshot, the atlas grown by the region (reserveRows: fixed size). */

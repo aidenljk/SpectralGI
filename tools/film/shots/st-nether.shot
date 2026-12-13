@@ -1,0 +1,11 @@
+# Still for the offline renderer: the scene of this frame as out/st-nether/nether.sgscene (see ../README.md).
+frames 1
+set traced player
+set distance 12
+run gamemode creative
+dimension the_nether
+player 207.4 46 299.6 -70 0
+wait 4
+preroll 1
+at -0.2 snapshot nether 12
+cam 0 pos w 207.5 48.5 304.2 look p 0.9 1.7 -1.0 fov 60

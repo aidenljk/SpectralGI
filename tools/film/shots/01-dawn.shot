@@ -1,0 +1,16 @@
+# First light: she watches the sun come up over the sea. The day arrives in ten seconds; exposure stays fixed.
+frames 264
+set traced player
+set distance 12
+set exposure 1.7
+time 23080
+run gamerule doMobSpawning false
+run kill @e[type=squid]
+run kill @e[type=glow_squid]
+ground 1357 2128 -90 0
+run item replace entity @s weapon.mainhand with minecraft:air
+preroll 2
+at -2 timelapse 0
+at 0 timelapse 4
+cam -2 pos p -7.8 1.15 2.3 look p 6 2.1 -0.6 fov 42
+cam 11 pos p -4.4 1.55 1.3 look p 6 2.4 -0.4 fov 42
