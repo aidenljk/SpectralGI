@@ -1,8 +1,10 @@
 #include "../../native/live/lamp_image.h"
+#include "../../native/live/lamp_depth.h"
 #include <cassert>
 #include <cstdio>
 #include <limits>
 #include <cmath>
+#include <initializer_list>
 
 // Include exact centre and half-pixel crossings as well as off-grid
 // phases. A clipped image deliberately loses flux outside the viewport.
@@ -26,6 +28,17 @@ static void check(float u,float v) {
 
 int main() {
     using namespace lampImage;
+    // Both the carved head and the non-luminous stem occlude raster
+    // terrain. Filter support alone must not stamp a depth silhouette.
+    for(unsigned m : {0x96605u,0x98005u,0x95005u}) {
+        assert(torchDepth(m,100.02f,110.27f)==100.02f);
+        assert(torchDepth(m,100.02f,10000.f)==100.02f);
+        assert(torchDepth(m,100.02f,18.5f)==18.5f);
+        assert(torchDepth(m,0.f,110.f)==110.f);
+        assert(torchDepth(m,std::numeric_limits<float>::quiet_NaN(),110.f)==110.f);
+    }
+    for(unsigned m : {0u,3u,4u,5u,0x96004u,0x18005u,0x48005u,0xb8005u})
+        assert(torchDepth(m,88.f,110.f)==110.f);
     const auto full = std::numeric_limits<unsigned>::max();
     const auto huge = std::numeric_limits<unsigned long long>::max();
     assert(capacity(0, huge) == 0);
@@ -52,6 +65,7 @@ int main() {
             assert(n && !(n & (n-1)));
             assert(2*previous <= n && n < 4*previous);
             assert(3*fill <= 2ull*n);
+            assert(n%depthRows==0 && n/depthRows>0);
             assert(n*sizeof(Pixel) <= 16u*1024*1024);
         }
     }

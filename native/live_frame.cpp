@@ -4,6 +4,7 @@
 #include "live/history_log.h"
 #include "live/raster.h"
 #include "live/lamp_image.h"
+#include "live/lamp_depth.h"
 
 namespace sgi {
 
@@ -589,8 +590,16 @@ void Renderer::reconstructLiveFrame(LiveFrame& frame) {
             CU(cuStreamWaitEvent(gpu.stream,ngxDone,0));
         } else if (evaluated && ngxSync==2) CU(cuCtxSynchronize());
         profile.mark(gpu.stream,"dlss-eval");
-        if (evaluated) runDisplay(p,dlss.outW,dlss.outH,true,frame.glow);
-        else {
+        if (evaluated) {
+            runDisplay(p,dlss.outW,dlss.outH,true,frame.glow);
+            // Correct the GL plane only. No depth feedback into guide
+            // reconstruction, the jitter cycle, or the light transport.
+            static const bool depthTest=hostOption::integer("SPECTRALGI_LAMP_DEPTH",1)!=0;
+            if (depthTest && p.lamps.cells && p.outputDepth && p.compositeDepth) {
+                const auto n=p.lamps.mask+1;
+                launch(LampImage,n/lampImage::depthRows,lampImage::depthRows);
+            }
+        } else {
             // This frame has no defined DLSS output: show the vanilla frame (alpha 0), then the
             // next frames use the OptiX denoiser.
             dlss.status=dlss.message();

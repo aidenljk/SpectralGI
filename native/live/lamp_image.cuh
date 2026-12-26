@@ -1,5 +1,6 @@
 #pragma once
 #include "lamp_image.h"
+#include "lamp_depth.h"
 
 // For a distant source the point sample at the pixel centre can miss
 // the luminous area in most frames. Integrate the direct camera image
@@ -60,11 +61,36 @@ SG void add(int x,int y,float w,V energy) {
     atomicAdd(&out->y,energy.y*w);
     atomicAdd(&out->z,energy.z*w);
 }
+// GL sees the torch even when every low-resolution jitter ray in a
+// 3 by 3 footprint missed it. Recover exactly that centre sample only
+// where the separate small-light filter contributed. A key has one
+// owner, so hits from overlapping light footprints cannot race.
+SG void resolveDepth(unsigned i) {
+    const auto cell=params.lamps.cells[i];
+    if(!cell.address || !(cell.r>0.f || cell.g>0.f || cell.b>0.f)) return;
+    const unsigned at=cell.address-1;
+    if((params.output[at]>>24)!=255u) return;
+    const int w=params.outWidth,h=params.outHeight;
+    const float* c=params.camera;
+    const V d=rayDirectionSized(c,float(at%w)+.5f,float(at/w)+.5f,w,h);
+    const float radius=c[C_RADIUS]>0.f?c[C_RADIUS]:FAR_RAY;
+    const Hit hit=trace(cameraOrigin(),d,primaryLimit(d,radius),OPTIX_RAY_FLAG_NONE,VIS_PRIMARY|VIS_LOOK);
+    if(!(hit.t>0.f)) return;
+    const float z=hit.t*dot3(d,read3(c+3));
+    float& depth=params.outputDepth[at];
+    depth=torchDepth(materialOf(hit),z,depth);
+}
 } // namespace lampImage
 
 extern "C" __global__ void __raygen__lampImage() {
     using namespace lampImage;
-    const unsigned id=optixGetLaunchIndex().x;
+    const uint3 index=optixGetLaunchIndex();
+    const auto size=optixGetLaunchDimensions();
+    if(size.y==depthRows) {
+        resolveDepth(index.x+size.x*index.y);
+        return;
+    }
+    const unsigned id=index.x;
     const Emitter& e=params.emitters[id/samples];
     const float portion=share(e);
     if(portion<=0.f) return;
