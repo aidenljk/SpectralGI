@@ -34,7 +34,10 @@ $outputDir = Split-Path -Parent ([IO.Path]::GetFullPath($OutFile))
 [IO.Directory]::CreateDirectory($outputDir) | Out-Null
 $argsList = @('-std=c++17','-O2','-DNDEBUG','-DNOMINMAX','-D_WIN32_WINNT=0x0A00','-Wall','-Wextra','-Wno-unknown-pragmas','-shared','-static','-static-libgcc','-static-libstdc++')
 foreach ($dir in $includeDirs) { $argsList += "-I$dir" }
-$argsList += @((Join-Path $project 'native\host.cpp'), (Join-Path $project 'native\offline.cpp'), $driverImport, '-lcfgmgr32','-ladvapi32','-lopengl32','-Wl,--strip-all','-o', $OutFile)
+foreach ($unit in @('host', 'renderer', 'optix_programs', 'geometry', 'emitter_table', 'geometry_build', 'water_geometry', 'atmosphere', 'realtime', 'live_frame', 'offline_render', 'adaptive', 'adaptive_budget', 'offline')) {
+    $argsList += (Join-Path $project "native\$unit.cpp")
+}
+$argsList += @($driverImport, '-lcfgmgr32','-ladvapi32','-lopengl32','-Wl,--strip-all','-o', $OutFile)
 & $Compiler @argsList
 if ($LASTEXITCODE -ne 0) { throw "Native compiler exited with $LASTEXITCODE." }
 Get-Item -LiteralPath $OutFile | Select-Object FullName,Length

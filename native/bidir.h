@@ -47,7 +47,7 @@ struct Primary {
             const float normal=sqrtf(-2.f*logf(fmaxf(1.f-rng.next(),1e-12f)))*cosf(2.f*PI*rng.next());
             const float effSigma=sigma*sqrtf(float(n));
             xi.v+=normal*effSigma;
-            xi.v-=floorf(xi.v);
+            xi.v=wrapSample(xi.v);
         }
         xi.modified=iteration;
         return xi.v;
@@ -63,7 +63,6 @@ struct Primary {
 // ------------------------------------------------------------------ hash grid (merging)
 struct Grid {
     std::vector<int> cellStart, indices; float cell=1.f; V lo; unsigned mask=0;
-    static unsigned hashOf(int x,int y,int z) { return unsigned(x*73856093)^unsigned(y*19349663)^unsigned(z*83492791); }
     void build(const std::vector<Vertex>& v,float radius) {
         cell=2.f*radius; lo=gray(1e30f);
         for (const Vertex& x : v) lo=vec(fminf(lo.x,x.p.x),fminf(lo.y,x.p.y),fminf(lo.z,x.p.z));
@@ -73,7 +72,7 @@ struct Grid {
         for (size_t i=0;i<v.size();++i) {
             if (!v[i].mergeable) { key[i]=~0u; continue; }
             const V q=(v[i].p-lo)*(1.f/cell);
-            key[i]=hashOf(int(q.x),int(q.y),int(q.z))&mask;
+            key[i]=cellKey(int(q.x),int(q.y),int(q.z))&mask;
             ++cellStart[key[i]+1];
         }
         for (unsigned i=0;i<size;++i) cellStart[i+1]+=cellStart[i];
@@ -87,7 +86,7 @@ struct Grid {
         // The 8 neighbouring cells may share hash buckets: visit every bucket once (no double counting).
         unsigned seen[8]; int n=0;
         for (int dz=0;dz<2;++dz) for (int dy=0;dy<2;++dy) for (int dx=0;dx<2;++dx) {
-            const unsigned k=hashOf(px+dx,py+dy,pz+dz)&mask;
+            const unsigned k=cellKey(px+dx,py+dy,pz+dz)&mask;
             bool dup=false;
             for (int j=0;j<n;++j) dup|=seen[j]==k;
             if (dup) continue;
@@ -141,6 +140,7 @@ struct VectorOwn {
     float scale() const { return 1.f; }                    // complete storage
 };
 struct GridMerger {
+    static constexpr bool enabled=true;
     const std::vector<Vertex>* all; const Grid* grid;
     V merge(const State& st,const Hitinfo& hi,const Config& cfg) { return grid?mergeAt(st,hi,*all,*grid,cfg):gray(0.f); }
 };
@@ -164,7 +164,7 @@ template<class F> void parallel(int threads,F&& f) {
 
 // BPT / VCM / PPM iteration: light subpaths (stored for merging), camera subpaths, splats. Adds one sample
 // per pixel to `out` (rgb per pixel for this iteration).
-template<class T> void vcmIteration(const T& tracer,const Lights& L,const Camera& cam,int mode,int iteration,unsigned seed,int threads,
+template<class T> void vcmIteration(const T& tracer,const Lights& L,const Camera& cam,int mode,int iteration,unsigned seed,float packet,int threads,
                                     std::vector<V>& out,const std::atomic<bool>& stop) {
     const int W=cam.W, H=cam.H, pixels=W*H;
     Config cfg;
@@ -181,8 +181,7 @@ template<class T> void vcmIteration(const T& tracer,const Lights& L,const Camera
     out.assign(size_t(pixels),gray(0.f));
     if (cfg.useVM) {
         // Shared wavelengths for this iteration (photons and camera vertices must agree).
-        Rng wr{hash32(seed^0x1234567u)};
-        const Wavelengths w=sampleWavelengths(wr.next());
+        const Wavelengths w=pathWavelengths(packet);
         std::vector<std::vector<Vertex>> parts(threads);
         parallel(threads,[&](int t) {
             for (int i=t;i<lightPaths && !stop.load();i+=threads) {
@@ -213,7 +212,7 @@ template<class T> void vcmIteration(const T& tracer,const Lights& L,const Camera
             for (int y=t;y<H && !stop.load();y+=threads) for (int x=0;x<W;++x) {
                 const int at=y*W+x;
                 Rng rng{hash32(seed*0x632be5abu^unsigned(at)*0x27d4eb2fu)};
-                const Wavelengths w=sampleWavelengths(rng.next());
+                const Wavelengths w=pathWavelengths(rng.next());
                 own.clear();
                 VectorSink sink{&own,&splats[t]};
                 lightSubpath(tracer,L,cam,rng,w,cfg,sink);
@@ -236,13 +235,11 @@ struct SppmPixel {
     double inst[3]{}, inst2[3]{};          // per-iteration estimates per channel and their squares (noise statistics only)
 };
 
-template<class T> void sppmIteration(const T& tracer,const Lights& L,const Camera& cam,int iteration,unsigned seed,int threads,
+template<class T> void sppmIteration(const T& tracer,const Lights& L,const Camera& cam,float packet,unsigned seed,int threads,
                                      std::vector<SppmPixel>& px,long long& emitted,const std::atomic<bool>& stop) {
     const int W=cam.W, H=cam.H, pixels=W*H;
-    Rng wr{hash32(seed^0x51ed270bu)};
-    const Wavelengths w=sampleWavelengths(wr.next());
+    const Wavelengths w=pathWavelengths(packet);
     std::vector<VisiblePoint> vp(static_cast<size_t>(pixels));
-    (void)iteration;
     parallel(threads,[&](int t) {
         for (int y=t;y<H && !stop.load();y+=threads) for (int x=0;x<W;++x) {
             const int at=y*W+x;

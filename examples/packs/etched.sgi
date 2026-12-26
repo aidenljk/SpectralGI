@@ -1,0 +1,6 @@
+spectralgi 1
+# Etched bands on clear and stained panes. Keep the ice profile from the atlas.
+let height = abs(fract(position.y) - .5)
+let grain = noise(position*12)
+let mask = smoothstep(.16,.2,height) * smoothstep(.34,.30,height)
+frost = mix(value, (.46 + .14*grain) * mask, source.x + source.y)

@@ -1,0 +1,25 @@
+spectralgi 1
+# Azimuth anchors the rays along an arc. The vertical shear follows
+# the viewing angle and the fine strands drift faster than the fold.
+let az = normalize(dir * vec3(1,.17,1))
+let t = time * .016
+let arc = 0.09 + 0.36*noise(az*2.62+t) + 0.12*noise(dir*8.1-t)
+let h = dir.y - arc
+let strands = .09 + noise(az*131+time*.075)*noise(az*17-t)
+let layers = exp(-pow((h-vec3(.204,.087,.036))*vec3(6,10,37),2))
+let night = smoothstep(-.04,-.24,sun.y)
+airglow = night * strands * layers * vec3(.009,.080,.047)
+# Broad profiles for the examples in docs/extensions.md. The cyan
+# shoulder is a colour choice and has a matching wavelength proposal.
+let red = exp(-pow((lambda-630)/3.5,2))
+let green = exp(-pow((lambda-557.7)/3.5,2))
+let violet = exp(-pow((lambda-427.8)/4,2))
+let cyan = exp(-pow((lambda-478)/10,2))
+sky_bands = vec3(red + .75*violet,green+0.43*cyan,violet+.1*red)
+# A broadband term also samples the night sky, leaves and water.
+# It changes only packet selection. Keep the source profiles above.
+wavelength = .16 + .26*red+green+.48*violet+0.43*cyan
+
+# Cool the shadows under the canopy.
+let tint = vec3(.64,.84,1.045)
+post = value*mix(tint,1,smoothstep(0,1.5,max(value.r,max(value.g,value.b))))

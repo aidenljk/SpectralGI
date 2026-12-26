@@ -110,6 +110,40 @@ public final class OpticsCheck {
         if(!(flux>1)) throw new AssertionError("Prism did not illuminate the receiver");
         return moment/flux;
     }
+    // Independent solid-angle quadrature of the immersed dielectric. The
+    // renderer uses visible-normal sampling in its preintegration instead.
+    static double immersedSpec(double nv,double a,double eta) {
+        final int rings=96, azimuths=192;
+        double a2=a*a, sv=Math.sqrt(a2+(1-a2)*nv*nv), sum=0;
+        for(int j=0;j<rings;j++) {
+            double nl=(j+.5)/rings, sl=Math.sqrt(a2+(1-a2)*nl*nl);
+            double visibility=.5/(nl*sv+nv*sl), side=Math.sqrt((1-nv*nv)*(1-nl*nl));
+            for(int i=0;i<azimuths;i++) {
+                double vl=nv*nl+side*Math.cos((i+.5)*Math.PI/azimuths);
+                double vh=Math.sqrt((1+vl)/2), nh=(nl+nv)/(2*vh);
+                double g=1+(a2-1)*nh*nh, d=a2/(Math.PI*g*g);
+                double tq=eta*eta-1+vh*vh;
+                double f=1;
+                if(tq>0) {
+                    double t=Math.sqrt(tq);
+                    double rs=(vh-t)/(vh+t), rp=(eta*eta*vh-t)/(eta*eta*vh+t);
+                    f=.5*(rs*rs+rp*rp);
+                }
+                sum+=d*visibility*f*nl;
+            }
+        }
+        return sum*2*Math.PI/(rings*azimuths);
+    }
+    static double immersedNormal(double albedo,double rough,double airF0,double host) {
+        double s=Math.sqrt(airF0), eta=(1+s)/((1-s)*host), a=rough*rough;
+        double transmission=1-immersedSpec(1,a,eta), average=0;
+        for(int i=0;i<96;i++) {
+            double mu=(i+.5)/96;
+            average+=2*mu*(1-immersedSpec(mu,a,eta))/96;
+        }
+        double r=(eta-1)/(eta+1);
+        return albedo*transmission*transmission/(Math.PI*average)+r*r/(4*Math.PI*a*a);
+    }
     static double predictedOffset(double index) {
         double cos=1/Math.sqrt(1+.6*.6), sin=.6*cos;
         double a=index*cos-Math.sqrt(1-index*index*sin*sin);
@@ -145,14 +179,11 @@ public final class OpticsCheck {
             double[] f=ratio(flat,straight,1), w=ratio(ripple,flat,1);
             double n=1.3335, transmission=1-Math.pow((n-1)/(n+1),2);
             double reflectance=Math.pow(((187/255.0)+.055)/1.055,2.4);
-            // Default material: LabPBR smoothness 40/255, F0 10/255. Camera and sun both on the
-            // normal: Ashikhmin-Shirley diffuse 28/(23 pi) Rd (1-F0) (1-.5^5)^2 plus GGX with
-            // D=1/(pi a^2), V=1/4, F=F0.
-            double f0=10/255.0, a=Math.pow(1-40/255.0,2), coupling=1-Math.pow(.5,5);
-            double brdf=28/(23*Math.PI)*reflectance*(1-f0)*coupling*coupling+f0/(4*Math.PI*a*a);
+            // F0 is authored in air. The receiver sees water on both paths.
+            double brdf=immersedNormal(reflectance,1-40/255.0,10/255.0,n);
             double predicted=12.6*brdf*transmission*Math.exp(-(.085+.014)*(4+3.5));
             double center=flat[4*(H/2*W+W/2)+1];
-            System.out.printf("Flat-water linear green radiance: GPU %.6f, independent Fresnel/Beer/GGX+AS %.6f%n",center,predicted);
+            System.out.printf("Flat-water linear green radiance: GPU %.6f, independent Fresnel/Beer/immersed GGX %.6f%n",center,predicted);
             System.out.printf("Flat water: photon / analytical straight transmission, mean %.6f, spatial SD %.6f%n",f[0],f[1]);
             System.out.printf("Rippled / flat receiver irradiance, mean %.6f, spatial SD %.6f%n",w[0],w[1]);
             check(Math.abs(f[0]-1)<.035 && f[1]<.06,"Flat-water photon normalization");
@@ -404,7 +435,13 @@ public final class OpticsCheck {
             NativeBridge.atlas(2,1,white);
             scene(true,false);
             float[] diverEye=camera(0,3.5f,1.75f,true,-1);
-            double once=total(snapshots(diverEye,16,5,24),reference(diverEye,16,5,3000),1);
+            // A refracted solar disc subtends only ~1.25e-5 of the cosine
+            // hemisphere. At 3k frames a single low-count reference gave
+            // 1.176 while 12 independent batches gave 1.018. Use a fixed 4x
+            // budget and keep the same threshold. Reset both histories.
+            float[] sunLive=snapshots(diverEye,16,5,24);
+            scene(true,false);
+            double once=total(sunLive,reference(diverEye,16,5,12000),1);
             System.out.printf("Sun under flat water, real time / reference (BSDF hits only): %.4f%n",once);
             check(Math.abs(once-1)<.15,"Sunlight through the water surface must be counted once");
             // Sky light through a thin film 8 blocks up, in haze: light samples that pass the film must

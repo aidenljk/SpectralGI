@@ -1,0 +1,8 @@
+spectralgi 1
+# Two rows of identical lamps on a pier. Repeat the pattern every 16 blocks.
+# The glass points down. The cap absorbs 85 percent of the upward emission.
+let cool = step(.5, fract(position.z/16))
+let cap = 1 - .85*step(.98, normal.y)
+# Approximate unit CIE Y for each Planck spectrum, before the cap.
+let bulb = mix(.96129*blackbody(2450), .99417*blackbody(8500), cool)
+illuminant = mix(value, cap*bulb, source.z)

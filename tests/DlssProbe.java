@@ -28,23 +28,30 @@ public final class DlssProbe {
             q.flip(); NativeBridge.section(0,0,0,q,4);
             int[] size=NativeBridge.dlss(2560,1600,0);
             System.out.println("status: "+NativeBridge.dlssStatus()+" size "+(size==null?"null":size[0]+"x"+size[1]));
-            if(size==null) return;
+            boolean require=Boolean.getBoolean("requireDlss");
+            if(size==null) {
+                if(require) throw new AssertionError(NativeBridge.dlssStatus());
+                return;
+            }
             System.out.println("range: opt "+size[0]+"x"+size[1]+" min "+size[2]+"x"+size[3]+" max "+size[4]+"x"+size[5]);
             float[] c=new float[32]; c[0]=.6f;c[1]=1.6f;c[2]=4;c[3]=0;c[4]=-.45f;c[5]=-.89f;c[6]=1;c[9]=0;c[10]=-.89f;c[11]=.45f;
             c[12]=.6f;c[13]=1.6f;c[14]=.5f;c[15]=.8f;c[16]=.3f;c[17]=1;c[23]=100;
             int[][] sizes={{1280,800},{1279,800},{1280,799},{1248,780},{1100,688},{1024,640},{960,600},{854,534},{853,533}};
             for(int[] s:sizes){
-                NativeBridge.dlss(0,0,0); int[] again=NativeBridge.dlss(2560,1600,0);
-                for(int i=0;i<4;i++) NativeBridge.render(0,s[0],s[1],cam,8|7,5,320);
+                NativeBridge.dlss(0,0,0); NativeBridge.dlss(2560,1600,0);
+                for(int i=0;i<4;i++) NativeBridge.render(0,s[0],s[1],c,8|7,5,320);
                 System.out.println(s[0]+"x"+s[1]+": active="+NativeBridge.dlssActive()+" "+NativeBridge.dlssStatus());
             }
-            if(true) return;
+            if(a.length==0) {
+                if(require && !NativeBridge.dlssActive()) throw new AssertionError(NativeBridge.dlssStatus());
+                return;
+            }
+            NativeBridge.dlss(0,0,0); NativeBridge.dlss(2560,1600,0);
             int W=size[0],H=size[1];
-            float[] c=new float[32]; c[0]=.6f;c[1]=1.6f;c[2]=4;c[3]=0;c[4]=-.45f;c[5]=-.89f;c[6]=1;c[9]=0;c[10]=-.89f;c[11]=.45f;
-            c[12]=.6f;c[13]=1.6f;c[14]=.5f;c[15]=.8f;c[16]=.3f;c[17]=1;c[23]=100;
             double total=0; int n=0;
             for(int i=0;i<90;i++){ double ms=NativeBridge.render(0,W,H,c,8|7,5,320); if(i>=30){ total+=ms; n++; } }
             System.out.printf("DLSS frame %.2f ms (render %dx%d -> 2560x1600), status %s%n",total/n,W,H,NativeBridge.dlssStatus());
+            if(require && !NativeBridge.dlssActive()) throw new AssertionError(NativeBridge.dlssStatus());
             ByteBuffer rgba=buffer(2560*1600*4);
             NativeBridge.readback(rgba);
             BufferedImage img=new BufferedImage(2560,1600,BufferedImage.TYPE_INT_RGB);

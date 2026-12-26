@@ -1,0 +1,6 @@
+# Camera looks east (+X). Slow time for the last two seconds of the shot.
+# shot_s elapsed_s wind_x wind_z cover rain thunder local wet sun_az sun_el daylight moon
+0     0      3.5   0.4   .48  0    0   0    .15  -18   4    .34  0
+2    21      4.0   1.1   .56  0    0   0    .11   -6  12   1     0
+4    42      3.5   2.8   .62  0    0   0    .06    9  20   1     0
+6    44      3.0   3.1   .62  0    0   0    .05    9  20   1     0

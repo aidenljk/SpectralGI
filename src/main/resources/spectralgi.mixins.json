@@ -2,8 +2,11 @@
   "required": true,
   "minVersion": "0.8",
   "package": "dev.spectralgi.mixin",
+  "plugin": "dev.spectralgi.mixin.TerrainPlugin",
   "compatibilityLevel": "JAVA_21",
-  "client": ["AtlasMixin", "SectionDataMixin", "RebuildMixin", "BuiltChunkMixin", "WorldMixin", "FrameMixin", "ShadowMixin",
-             "ParticleMixin", "TitleMixin", "SpriteMixin", "ImageAccess", "CameraMixin"],
+  "client": ["AtlasMixin", "SectionDataMixin", "RebuildMixin", "BuiltChunkMixin", "WorldMixin",
+             "TerrainStorage", "SectionLookup", "VanillaLayerMixin", "SodiumOutputMixin", "SodiumUploadMixin", "SodiumSectionsMixin", "SodiumLayerMixin",
+             "FrameMixin", "ShadowMixin", "BlockModelMixin", "LandscapeMixin",
+             "ParticleMixin", "WaterEntryMixin", "TitleMixin", "SpriteMixin", "SpriteImage", "ImageAccess", "CameraMixin"],
   "injectors": { "defaultRequire": 1 }
 }

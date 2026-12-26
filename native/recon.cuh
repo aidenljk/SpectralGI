@@ -10,16 +10,17 @@
 // from its own film point p_k. From x1 on all four wavelengths share one path (light sampling, merging, continuation),
 // so the deep part of the path keeps its four wavelengths.
 //
-// Estimator (exact): the path (lambda, x1) of wavelength lambda can be produced by any of the NW hero choices of a
-// packet that contains lambda (the hero is lane 0; lambda in lane m means the hero is the packet's lane 0 = lambda
-// shifted by m/NW, all with the same wavelength density). For hero k the density of x1 is
-//   q(p_k) D_k A_k (1 - F_k) P_k,
+// Condition on the unordered wavelength packet and its integration weights. All NW cyclic choices of hero
+// are equiprobable, including for balancedPacket (a wavelength can belong to many different packets).
+// The per-lane spectral weight remains attached to its wavelength for each rotation. For hero k the density of x1 is
+//   q(p_k) D_k A_k B_k P_k,
 // q = film sampling density of the path-traced pixels at p_k (their k samples x normalised pixel filter), D_k = |dp/dx1|
 // of lane k's camera -> surface -> x1 mapping (area measure on a surface, volume measure in the medium), A_k = the
-// probability of crossing the air to s_k (haze and fog free flight), 1 - F_k the refraction choice, P_k = the free
+// probability of crossing the air to s_k (haze and fog free flight), B_k the refraction probability (1 when the direct
+// solar reflection gets its own branch, otherwise 1 - F_k), P_k = the free
 // flight's probability of reaching x1 (surface) or its collision density there (medium) under the uniform 4-lane
 // mixture this segment is sampled with. Balance heuristic over the hero choices:
-//   weight of lane m = NW D_m T_m / sum_k q(p_k) D_k A_k (1 - F_k) P_k,
+//   weight of lane m = NW D_m T_m / sum_k q(p_k) D_k A_k B_k P_k,
 // T_m = lane m's own air transmittance, (1 - F_m) eta_m^2 and water transmittance (x sigma_s at a medium vertex), and
 // lane m's contributions are SPLATTED at p_m with the pixel filter (path-traced pixels only, __raygen__tilePT ->
 // reconImage -> __raygen__reconFold). With no dispersion every lane gives the ordinary path-tracing weight.
@@ -43,67 +44,93 @@ SG void laneAdd(SP& acc,const SP& s,const Wavelengths& w) {
         if((__float_as_uint(v)&0x7f800000u)!=0x7f800000u) acc.v[i]+=v;
     }
 }
-SG V laneRgb(float a,float lambda) { return xyzToRgbE(cieXYZ(lambda)*(a*(1.f/(NW*CIE_Y_INTEGRAL)))); }
+SG V laneRgb(float a,float lambda) { return xyzToRgbE(observerXYZ(lambda)*(a*(1.f/(NW*CIE_Y_INTEGRAL)))); }
 
-// BSDF / phase value per lane with each lane's own arrival direction; pdf: the hero's (lane 0 = v.wo), the density
-// continuations and light-sampling MIS use.
-// mask: the lanes to evaluate (a single-wavelength photon needs one; the others are 0). The surface's reflectance
-// spectra were upsampled once at the reconnection (L.d, L.f), not per call.
-SG SpecEval evalLanes(const Scatter& v,const LaneWo& L,V wi,const Wavelengths& w,unsigned mask=0xfu) {
-    if(OFF.reconnect&16) return evalScatterSpectral(v,wi,w);      // diagnostics (biased): the hero's direction for all
+// Normal fallback is view dependent. Near grazing incidence some
+// wavelengths use the normal map while others use the geometric normal.
+// A sole hero proposal can have zero density where a sibling scatters.
+SG V laneNormal(const Bsdf& b,V raw,V wo) {
+    if(b.leaf) return dot3(raw,wo)>=0.f?raw:-raw;
+    return dot3(raw,wo)>1e-4f?raw:b.ng;
+}
+
+// One surface continuation, drawn from the same equal-weight mixture
+// evaluated below for both NEE and continuation MIS. Use two otherwise
+// discarded bits of the component draw. Keep pSpec and the next two
+// random dimensions unchanged. The analytic phase laws have full support.
+SG bool sampleWalkBsdf(const Scatter& v,const LaneWo* lanes,unsigned& seed,V& wi) {
+    static_assert(NW==1 || NW==4,"The proposal uses a power-of-two lane count");
+    const unsigned bits=randomWord(seed);
+    const float u=float(bits>>8)*(1.f/16777216.f);
+    const float u1=random01(seed),u2=random01(seed);
+    Bsdf b=v.bsdf;
+    V wo=v.wo;
+    if(lanes && !(OFF.reconnect&16)) {
+        wo=lanes->wo[bits&(NW-1)];
+        b.ns=laneNormal(b,lanes->nsRaw,wo);
+    }
+    return sampleBsdfAt(b,wo,wi,u,u1,u2);
+}
+
+// BSDF / phase value per lane with each lane's own arrival direction.
+// The surface mixture also uses the rebuilt hero direction. Numerical
+// ray offsets make it slightly different from the original traced one.
+// The mask selects spectral values only. The surface proposal still
+// picks among all directions, even when only one value is requested.
+// Photon merging uses values alone and can skip unused directions.
+template<bool Proposal>
+SG SpecEval laneScattering(const Scatter& v,const LaneWo& L,V wi,const Wavelengths& w,unsigned mask) {
+    if(OFF.reconnect&16) {     // diagnostics (biased): the hero's direction for all
+        SpecEval r=evalScatterSpectral(v,wi,w);
+#pragma unroll
+        for(int i=0;i<NW;++i) if(!(mask&(1u<<i))) r.value.v[i]=0.f;
+        return r;
+    }
     SpecEval r; r.value=sp(0.f);
     if(v.medium) {
-        r.pdf=henyeyGreenstein(-dot3(v.wo,wi),v.g);
+        r.pdf=Proposal?phasePdf(v,-v.wo,wi):0.f;
 #pragma unroll
-        for(int i=0;i<NW;++i) if(mask&(1u<<i)) r.value.v[i]=henyeyGreenstein(-dot3(L.wo[i],wi),v.g);
+        for(int i=0;i<NW;++i) if(mask&(1u<<i))
+            r.value.v[i]=v.bubbles?bubble::phase(-L.wo[i],wi).value(w.l[i]):
+                v.aquatic?aquatic::lobes(-L.wo[i],wi).value(aquatic::fraction(v.particles,w.l[i])):
+                henyeyGreenstein(-dot3(L.wo[i],wi),v.g);
         return r;
     }
     r.pdf=0.f;
 #pragma unroll
     for(int i=0;i<NW;++i) {
-        if(!(mask&(1u<<i))) continue;
+        const bool active=mask&(1u<<i);
+        if(!Proposal && !active) continue;
         Bsdf b=v.bsdf;
-        if(b.leaf) b.ns=dot3(L.nsRaw,L.wo[i])>=0.f?L.nsRaw:-L.nsRaw;   // two-sided leaf (Bsdf::leaf)
-        else b.ns=dot3(L.nsRaw,L.wo[i])>1e-4f?L.nsRaw:b.ng;
+        b.ns=laneNormal(b,L.nsRaw,L.wo[i]);
         const BsdfParts p=evalBsdfParts(b,L.wo[i],wi);
-        r.value.v[i]=(p.spec<=0.f && p.diff<=0.f)?0.f:p.spec*(p.fres+(1.f-p.fres)*L.f.v[i])+p.diff*L.d.v[i]*(1.f-L.f.v[i]);
-        if(i==0) r.pdf=p.pdf;
+        if(Proposal) r.pdf+=p.pdf*(1.f/NW);
+        if(!active) continue;
+        if(metalId(b)) {
+            if(p.spec>0.f) r.value.v[i]=metalLane(b,p,conductorReturn(b,p),L.f.v[i],w.l[i]);
+        } else if(p.spec>0.f || p.diff>0.f || p.film>0.f) {
+            float value=dielectricLane(b,p,L.d.v[i],L.f.v[i],w.l[i]);
+            if(b.layer.sheen()>0.f)
+                value=pileLane(b,pileFactors(b,p),L.d.v[i],L.f.v[i],value);
+            if(b.coat) value=waterFilmLane(b,p,value,w.l[i]);
+            r.value.v[i]=value;
+        }
+        if(params.shaders.mask&graphics::WalkMask&graphics::ScatteringStages) {
+            auto in=graphics::scatterInputs(b,p.nv,p.nl,p.vh);
+            r.value.v[i]*=graphics::attenuation(in,w.l[i]);
+        }
     }
     return r;
 }
-
-// waterNormal (optics.cuh) and its derivatives along world x and z (the waves do not depend on y). Same constants and
-// operations as waterNormal: keep them in step.
-SG V waterNormalD(V n,V p,float time,const float* phase,V& ndx,V& ndz) {
-    ndx=gray(0.f); ndz=gray(0.f);
-    if(fabsf(n.y)<.92f || time<0.f) return n;
-    const float dirX[5]={.96f,-.55f,.32f,-.89f,.71f}, dirZ[5]={.28f,.83f,-.95f,-.45f,.70f};
-    const float wavelength[5]={5.3f,3.1f,1.9f,1.17f,.73f};
-    const float steepness[5]={.030f,.026f,.019f,.013f,.008f};
-    const float pa=phase?phase[0]:.13f*time, pb=phase?phase[1]:-.11f*time;
-    const float x=p.x+.35f*sinf(.21f*p.z+pa), z=p.z+.35f*sinf(.19f*p.x+pb);
-    const float xz=.35f*.21f*cosf(.21f*p.z+pa), zx=.35f*.19f*cosf(.19f*p.x+pb);   // dx'/dz, dz'/dx
-    float dx=0.f,dz=0.f, dxx=0.f,dxz=0.f,dzx=0.f,dzz=0.f;
-    for(int i=0;i<5;++i) {
-        const float k=2.f*PI/wavelength[i], omega=.55f*sqrtf(9.8f*k);
-        const float th=k*(dirX[i]*x+dirZ[i]*z)+1.7f*i+(phase?phase[2+i]:-omega*time);
-        const float s=steepness[i]*cosf(th), ds=-steepness[i]*sinf(th)*k;
-        const float gx=ds*(dirX[i]+dirZ[i]*zx), gz=ds*(dirX[i]*xz+dirZ[i]);
-        dx+=s*dirX[i]; dz+=s*dirZ[i];
-        dxx+=gx*dirX[i]; dxz+=gz*dirX[i]; dzx+=gx*dirZ[i]; dzz+=gz*dirZ[i];
-    }
-    const V m=vec(-dx,1.f,-dz);
-    const float L=sqrtf(dot3(m,m));
-    const V out=m*(1.f/L);
-    const V mx=vec(-dxx,0.f,-dzx), mz=vec(-dxz,0.f,-dzz);
-    ndx=(mx-out*dot3(out,mx))*(1.f/L); ndz=(mz-out*dot3(out,mz))*(1.f/L);
-    if(n.y>0.f) return out;
-    ndx=-ndx; ndz=-ndz;
-    return -out;
+SG SpecEval evalLanes(const Scatter& v,const LaneWo& L,V wi,const Wavelengths& w,unsigned mask=0xfu) {
+    return laneScattering<true>(v,L,wi,w,mask);
+}
+SG SP photonLaneValues(const Scatter& v,const LaneWo& L,V wi,const Wavelengths& w,unsigned mask) {
+    return laneScattering<false>(v,L,wi,w,mask).value;
 }
 
 // Refracted direction of the camera ray through the surface point s, and its derivatives along the plane tangents
-// e1, e2 (the normal rule of interfaceSpectralN: the wave normal for directions that meet it head-on, else the face).
+// e1, e2. Only reconnect ordinary Snell pairs. The hero estimator covers the two warped strips.
 // s is RELATIVE to the camera (world coordinates ~1000 blocks from the origin have a float step of ~6e-5: Newton never
 // reached its tolerance there and the hero's own root failed in a third of the coast's samples); cam: world position
 // of the camera, for the wave phase only.
@@ -112,10 +139,11 @@ SG bool reconRefract(V cam,V face,V e1,V e2,V s,float eta,float time,V& t,V& ta,
     const float Lc=sqrtf(dot3(rel,rel));
     const V in=rel*(1.f/Lc);
     const V ina=(e1-in*dot3(in,e1))*(1.f/Lc), inb=(e2-in*dot3(in,e2))*(1.f/Lc);
-    V ndx,ndz;
-    const V ns=waterNormalD(face,cam+s,time,params.wavePhase,ndx,ndz);
-    V n=face, na=gray(0.f), nb=gray(0.f);
-    if(dot3(in,ns)<-1e-3f) { n=ns; na=ndx*e1.x+ndz*e1.z; nb=ndx*e2.x+ndz*e2.z; }
+    V ndx,ndy,ndz;
+    const V n=waveNormal<true>(face,cam+s,time,params.waves,ndx,ndy,ndz);
+    if(dot3(face,n)<waveFrame::MIN_COS || !waveFrame::ordinary(-in,face,n)) return false;
+    const V na=ndx*e1.x+ndy*e1.y+ndz*e1.z;
+    const V nb=ndx*e2.x+ndy*e2.y+ndz*e2.z;
     const float cosI=-dot3(in,n);
     if(!(cosI>0.f)) return false;
     const float cIa=-(dot3(ina,n)+dot3(in,na)), cIb=-(dot3(inb,n)+dot3(in,nb));
@@ -124,6 +152,7 @@ SG bool reconRefract(V cam,V face,V e1,V e2,V s,float eta,float time,V& t,V& ta,
     const float cosT=sqrtf(1.f-sinT2), g=eta*cosI-cosT;
     const float cTa=eta*eta*cosI*cIa/cosT, cTb=eta*eta*cosI*cIb/cosT;
     t=in*eta+n*g;
+    if(!waveFrame::ordinary(-t,face,n)) return false;
     ta=ina*eta+n*(eta*cIa-cTa)+na*g;
     tb=inb*eta+n*(eta*cIb-cTb)+nb*g;
     return true;
@@ -169,18 +198,21 @@ SG bool reconSolve(V cam,V face,V e1,V e2,V x1,float eta,float time,V start,V& s
 }
 
 // Film position (pixels) of a point relative to the camera, the inverse of rayDirection; false behind the camera.
-SG bool filmPoint(V rel,float& px,float& py) {
+SG bool filmPoint(V eye,V rel,float& px,float& py) {
     const float* c=params.camera;
     const float z=dot3(rel,read3(c+3));
     if(!(z>1e-6f)) return false;
-    px=(.5f+.5f*dot3(rel,read3(c+6))/(z*c[12]*c[13]))*float(params.width);
-    py=(.5f+.5f*dot3(rel,read3(c+9))/(z*c[12]))*float(params.height);
+    const V shift=eye-read3(c);
+    const bidir::PixelPos a{dot3(shift,read3(c+6)),dot3(shift,read3(c+9))};
+    const auto film=bidir::projectSensor(c,rel,z,a,OFF.lens.invFocus);
+    px=film.x; py=film.y;
     return true;
 }
 
 // Diagnostics counters (SPECTRALGI_RECON_STATS): 0 starts, 1 reconnected, 2 hero root, 3 other roots, 4 closure, 5 hero
 // lane rejected, 6 other lanes rejected, 7 lanes invisible (reconValidate).
 SG void reconStat(int i) {
+    (void)i;
 #ifdef __CUDACC__
     if(OFF.reconStats) atomicAdd(OFF.reconStats+i,1u);
 #endif
@@ -189,9 +221,10 @@ SG void reconStat(int i) {
 // film points and wavelengths (accumulators cleared). false: the caller keeps the hero (collapse).
 // medium: x1 is a collision in the water (volume measure), else a surface with geometric normal n1.
 template<class T,class CM>
-SG bool reconResolve(const T& tracer,const CM& cm,ReconMem& m,V cam,V x1,bool medium,V n1,unsigned water,
-                     const Wavelengths& w,SP& beta) {
+SG bool reconResolve(const T& /*tracer*/,const CM& cm,ReconMem& m,V cam,V x1,bool medium,V n1,unsigned water,
+                     const Wavelengths& w,SP& beta,bool bubbleHit) {
     const ReconStart& rs=m.rs;
+    const KeyLight key=keyLight();
     const float time=params.camera[C_TIME];
     const V face=rs.face;
     const V e1=unit(cross3(face,fabsf(face.y)<.9f?vec(0.f,1.f,0.f):vec(1.f,0.f,0.f))), e2=cross3(face,e1);
@@ -206,41 +239,43 @@ SG bool reconResolve(const T& tracer,const CM& cm,ReconMem& m,V cam,V x1,bool me
         eta[k]=interfaceIndex(rs.b.from,w.l[k])/interfaceIndex(rs.b.to,w.l[k]);
         extA[k]=air.sigmaA.v[k]+air.sigmaS.v[k]; extW[k]=wat.sigmaA.v[k]+wat.sigmaS.v[k]; scW[k]=wat.sigmaS.v[k];
     }
-    // The hero's root (its traced point lies a ray offset off the exact path), then the family by the canonical anchor
-    // closure: the anchor A is the lane of the smallest wavelength - a property of the packet, not of the hero.
-    // r = N_A(hero root); s_i = N_i(r) for the other lanes; accepted iff N_A(s_i) = r for every i and the hero's rebuilt
-    // root is the one it started from. Any member then reproduces r and with it the same family, so the verdict is a
-    // property of the family (each path is always reconnected or always collapsed), with 2 NW - 2 solves instead of the
-    // NW (NW - 1) of testing every ordered pair (7 with the hero's polish, was 13).
     V s[NW];
-    if(!reconSolve(cam,face,e1,e2,X1,eta[0],time,S0,s[0])) { reconStat(2); return false; }
-    int A=0;
-    for(int k=1;k<NW;++k) if(lam[k]<lam[A]) A=k;
-    V r=s[0];
-    if(A!=0 && !reconSolve(cam,face,e1,e2,X1,eta[A],time,s[0],r)) { reconStat(3); return false; }
-    const V heroRoot=s[0];
-    s[A]=r;
-    for(int i=0;i<NW;++i) {
-        if(i==A) continue;
-        V q;
-        if(!reconSolve(cam,face,e1,e2,X1,eta[i],time,r,q)) { reconStat(3); return false; }
-        const V rj=X1-q;
-        const float tol=1e-4f*fmaxf(1.f,sqrtf(dot3(rj,rj)));
-        if(i==0) {                           // the hero: its rebuilt root (N_A of it was the first solve)
-            const V dq=q-heroRoot;
-            if(dot3(dq,dq)>tol*tol) { reconStat(4); return false; }
-            continue;
+    {
+        // The hero's root (its traced point lies a ray offset off the exact path), then the family by the canonical anchor
+        // closure: the anchor A is the lane of the smallest wavelength - a property of the packet, not of the hero.
+        // r = N_A(hero root); s_i = N_i(r) for the other lanes; accepted iff N_A(s_i) = r for every i and the hero's rebuilt
+        // root is the one it started from. Any member then reproduces r and with it the same family, so the verdict is a
+        // property of the family (each path is always reconnected or always collapsed), with 2 NW - 2 solves instead of the
+        // NW (NW - 1) of testing every ordered pair (7 with the hero's polish, was 13).
+        if(!reconSolve(cam,face,e1,e2,X1,eta[0],time,S0,s[0])) { reconStat(2); return false; }
+        int A=0;
+        for(int k=1;k<NW;++k) if(lam[k]<lam[A]) A=k;
+        V r=s[0];
+        if(A!=0 && !reconSolve(cam,face,e1,e2,X1,eta[A],time,s[0],r)) { reconStat(3); return false; }
+        const V heroRoot=s[0];
+        s[A]=r;
+        for(int i=0;i<NW;++i) {
+            if(i==A) continue;
+            V q;
+            if(!reconSolve(cam,face,e1,e2,X1,eta[i],time,r,q)) { reconStat(3); return false; }
+            const V rj=X1-q;
+            const float tol=1e-4f*fmaxf(1.f,sqrtf(dot3(rj,rj)));
+            if(i==0) {                           // the hero: its rebuilt root (N_A of it was the first solve)
+                const V dq=q-heroRoot;
+                if(dot3(dq,dq)>tol*tol) { reconStat(4); return false; }
+                continue;
+            }
+            s[i]=q;
+            if(OFF.reconnect&2) continue;        // diagnostics: no verification
+            V back;
+            if(!reconSolve(cam,face,e1,e2,X1,eta[A],time,q,back)) { reconStat(4); return false; }
+            const V db=back-r;
+            if(dot3(db,db)>tol*tol) { reconStat(4); return false; }
         }
-        s[i]=q;
-        if(OFF.reconnect&2) continue;        // diagnostics: no verification
-        V back;
-        if(!reconSolve(cam,face,e1,e2,X1,eta[A],time,q,back)) { reconStat(4); return false; }
-        const V db=back-r;
-        if(dot3(db,db)>tol*tol) { reconStat(4); return false; }
     }
     // per lane: film point, Jacobians, probabilities and its own transmission
     const float* c=params.camera;
-    const float K=(float(params.width)/(2.f*c[12]*c[13]))*(float(params.height)/(2.f*c[12]));
+    const float K=bidir::focalProduct();
     const V fwd=read3(c+3);
     const bool airScatter=spMax(air.sigmaS)>0.f, watScatter=spMax(wat.sigmaS)>0.f;
     float dens[NW], gain[NW], fx[NW], fy[NW];
@@ -253,7 +288,7 @@ SG bool reconResolve(const T& tracer,const CM& cm,ReconMem& m,V cam,V x1,bool me
         const float Lc=sqrtf(dot3(rel,rel));
         const V dk=rel*(1.f/Lc);
         float px,py;
-        if(!filmPoint(rel,px,py)) { if(k==0) { reconStat(5); return false; } continue; }
+        if(!filmPoint(cam,rel,px,py)) { if(k==0) { reconStat(5); return false; } continue; }
         const float q=cm.filmDensity(px,py);
         if(!(q>0.f)) { if(k==0) { reconStat(5); return false; } continue; }
         if(k==0) q0=q;
@@ -278,13 +313,20 @@ SG bool reconResolve(const T& tracer,const CM& cm,ReconMem& m,V cam,V x1,bool me
         const float span=fmaxf(0.f,b-a), fog=expf(-fogDepth(cam,dk,0.f,Lc));
         float pAir=1.f;
         if(airScatter) { pAir=0.f; for(int i=0;i<NW;++i) pAir+=expf(-air.sigmaS.v[i]*span); pAir*=1.f/NW; }
-        // water: the uniform four-lane mixture of the segment's free flight
+        // Every route sees the same event type and the same endpoint.
+        // At a bubble collision the endpoint density cancels out of the
+        // entire ratio. Survival to that endpoint depends on the route.
+        const bool waterHit=medium && !bubbleHit;
+        const float cloud=bubblesActive()?expf(-mist::depth(params.waves.bubbles,cam+s[k],uk,tau)):1.f;
         float pW=0.f;
-        if(medium) { for(int i=0;i<NW;++i) pW+=wat.sigmaS.v[i]*expf(-wat.sigmaS.v[i]*tau); pW*=1.f/NW; }
+        if(waterHit) { for(int i=0;i<NW;++i) pW+=wat.sigmaS.v[i]*expf(-wat.sigmaS.v[i]*tau); pW*=1.f/NW; }
         else if(watScatter) { for(int i=0;i<NW;++i) pW+=expf(-wat.sigmaS.v[i]*tau); pW*=1.f/NW; }
         else pW=1.f;
-        dens[k]=q*D*pAir*fog*(1.f-f.fresnel)*pW;
-        gain[k]=D*expf(-extA[k]*span)*fog*(1.f-f.fresnel)*f.eta*f.eta*expf(-extW[k]*tau)*(medium?scW[k]:1.f);
+        // A camera glint samples transmission with probability one.
+        // Physical Fresnel attenuation remains in the numerator.
+        const bool split=k==0?rs.split:cameraGlint(f,rs.b,key);
+        dens[k]=q*D*pAir*fog*(split?1.f:1.f-f.fresnel)*pW*cloud;
+        gain[k]=D*expf(-extA[k]*span)*fog*(1.f-f.fresnel)*f.eta*f.eta*expf(-extW[k]*tau)*(waterHit?scW[k]:1.f)*cloud;
         tk[k]=f.refracted; fx[k]=px; fy[k]=py;
         Z+=dens[k];
     }
@@ -319,7 +361,13 @@ SG void reconValidate(const T& tracer,ReconMem& m,V cam) {
     const V face=m.rs.face, x1=m.x1;
     const bool medium=m.medium!=0;
     const bool check=!(OFF.reconnect&4);      // diagnostics: no visibility (biased near occluders)
-    if(!check) Z=m.Zp;
+    // Fractional whitewater changes both transmission and the density
+    // of a successful refracted path. Apply it once to both sides of
+    // the balance heuristic, using each wavelength's actual crossing.
+    if(check) {
+        Z*=m.rs.clearArea;
+        m.acc.v[0]*=m.rs.clearArea;
+    } else Z=m.Zp;
 #pragma unroll 1
     for(int k=1;k<NW;++k) {
         if(!check || !(m.dens[k]>0.f)) continue;
@@ -330,17 +378,48 @@ SG void reconValidate(const T& tracer,ReconMem& m,V cam) {
         const V seg=x1-from;
         const float dist=sqrtf(dot3(seg,seg));
         bool seen=true;
+        float clearArea=1.f;
 #pragma unroll 1
         for(int r=0;r<2 && seen;++r) {
             const V ro=r==0?cam:from, rd=r==0?dk:seg*(1.f/dist);
             const float tmax=r==0?Lc*1.0005f+2e-3f:medium?dist:dist*1.001f+2e-3f;
             const Hit h=tracer.closest(ro,rd,tmax,true);
-            if(r==0) seen=h.t>=0.f && fabsf(h.t-Lc)<=1e-3f*fmaxf(1.f,Lc) && kind(materialOf(h))==3;
-            else seen=medium?h.t<0.f:(h.t>=0.f && fabsf(h.t-dist)<=2e-3f*fmaxf(1.f,dist));
+            if(r==0) {
+                const auto ref=m.rs.entrance;
+                seen=h.t>=0.f && h.instance==ref.instance && fabsf(h.t-Lc)<=1e-3f*fmaxf(1.f,Lc);
+                if(seen && h.primitive!=ref.primitive) {
+                    const Quad* q=params.sections[ref.instance];
+                    const Quad &a=q[ref.primitive>>1],&b=q[h.primitive>>1];
+                    seen=reconDomain::commonPlane(a,ref.primitive,b,h.primitive) && contactOf(a)==contactOf(b);
+                }
+                if(seen && sea::aerated(params.waves)) {
+                    clearArea=1.f-unpack(h,ro,rd).coverage;
+                    seen=clearArea>0.f;
+                }
+            }
+            else seen=medium?h.t<0.f:(h.t>=0.f && reconDomain::same(m.endpoint,h.instance,h.primitive) &&
+                                     fabsf(h.t-dist)<=2e-3f*fmaxf(1.f,dist));
         }
-        if(seen) Z+=m.dens[k]; else { m.dens[k]=0.f; m.acc.v[k]=0.f; reconStat(7); }
+        if(seen) {
+            Z+=m.dens[k]*clearArea;
+            m.acc.v[k]*=clearArea;
+        } else { m.dens[k]=0.f; m.acc.v[k]=0.f; reconStat(7); }
     }
     const float scale=m.Zp/(Z*m.qHero);       // true Z, and the hero's film density the path carried (reconResolve)
 #pragma unroll
     for(int k=0;k<NW;++k) m.acc.v[k]*=scale;
+#ifndef SPECTRALGI_PACKET
+    // The primary measurement already added foreground light. Replacing
+    // beta at x1 also discarded its deterministic camera transmission.
+    // Recover it once per visible lane, outside the random-walk state.
+    // No density factor: this is independent of free-flight survival.
+    if(params.sky.cloud || atmosphere::finiteAir() || landscape::captured()) {
+#pragma unroll 1
+        for(int k=0;k<NW;++k) if(m.acc.v[k]!=0.f) {
+            const V rel=m.sk[k];
+            const float L=sqrtf(dot3(rel,rel));
+            m.acc.v[k]*=atmosphere::laneTransmission(rel*(1.f/L),L,m.l[k]);
+        }
+    }
+#endif
 }

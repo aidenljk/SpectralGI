@@ -1,0 +1,21 @@
+HYG stellar catalogue subset for SpectralGI (hyg.bin)
+
+Adapted from HYG Database 4.1, David Nash / Astronomy Nexus, including
+data from the Hipparcos, Yale Bright Star and Gliese catalogues.
+https://github.com/astronexus/HYG-Database/blob/c7f7f883fe678cc7680169a50ccd7dcc49b060ce/hyg/README.md
+https://github.com/astronexus/HYG-Database/blob/c7f7f883fe678cc7680169a50ccd7dcc49b060ce/hyg/CURRENT/hygdata_v41.csv
+https://github.com/astronexus/HYG-Database/blob/c7f7f883fe678cc7680169a50ccd7dcc49b060ce/hyg/CURRENT/LICENSE
+
+The original HYG 4.1 data and this adapted catalogue are licensed under
+Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0).
+https://creativecommons.org/licenses/by-sa/4.0/
+
+Changes by the SpectralGI contributors
+  - Omit the Sun and select entries with visual magnitude <= 6.5.
+  - Retain J2000 right ascension and declination (radians), apparent
+    visual magnitude, and B-V. Replace 40 missing colours with B-V = 0.65.
+  - Store these fields as little-endian single-precision numbers.
+    The data can be regenerated with tools/spectrum/stars.py.
+
+The orientation, stellar colour approximation, exposure and optical
+profiles are rendering choices. The authors of HYG do not endorse this mod.

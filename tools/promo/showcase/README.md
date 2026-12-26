@@ -1,8 +1,13 @@
 # Showcase scenes (headless)
 
 For *After dusk* and the English and Chinese editions of *How light travels*, see the
-[final edit and measurement inputs](../../../docs/validation.md#film-masters). `films.py`, `plates.py` and
+[final edit and measurement inputs](../../../docs/validation.md#earlier-film-masters). `films.py`, `plates.py` and
 `score.py` share a 24 fps clock. The old `edit-promo.py` cut is not the one on the site.
+
+Run Showcase from the checkout root or set `-Drepo=<checkout>`. It looks for
+`java/client.jar` under `.deps` and writes to the sibling `../data` directory.
+Use `SPECTRALGI_DEPS` and `SPECTRALGI_DATA` to select other locations.
+`-Ddeps=...` and `-Ddata=...` take precedence over the environment.
 
 Scenes for the promo videos, modelled in code and baked without starting the game. The pipeline:
 
@@ -64,6 +69,25 @@ it per frame); under water, the sun's glints through the wavy surface sparkle at
 view, so the sun stands to the side of the camera there; mist lit from the front glares white, side light keeps the
 shafts readable.
 
+### Checking an archived underwater still
+
+Older lagoon stills can contain an air camera below the water. In the reef
+test an exposure of 0.32 gave an almost black frame. Run the commands from
+a scratch directory with the current jar and keep the old scene intact.
+
+```powershell
+$cli = @('--enable-native-access=ALL-UNNAMED', '-cp', $jar, 'dev.spectralgi.Headless')
+java @cli inspect $still --camera-medium probe
+java @cli bake $still reef-fixed.sgscene --camera-medium probe
+java @cli inspect reef-fixed.sgscene --camera-medium probe
+```
+
+Check the world position first, especially beside a wall or at the waterline.
+At the three original camera keys for `lagoon-reef`, the geometry returned
+`0x43d5ee03`. For a one-off photo, the same `--camera-medium probe` option
+can be passed directly to `photo`. A stills plan accepts `"camera-medium": "probe"`
+in the shot's `options`. Other shots keep their recorded medium.
+
 ## Adding a scene
 
 Write a `static Def name()` in `Scenes.java`, add it to `names()` and `build()`, put its shots in `d.shots`, then
@@ -81,13 +105,40 @@ The offline renderer also builds headless on Linux (`tools/build-linux.sh <out> 
 `libspectralgi.so` from host.cpp + offline.cpp through `native/platform.h`, `libngxbridge.so` with the Linux DLSS SDK;
 the device code is the jar's). Layout on a host (`SGI`, default `/opt/sgi`): `jdk/`, `ffmpeg`, `native/` (the two
 libraries, `libnvidia-ngx-dlssd.so.*`, the OIDN and TBB libraries), `src/` (jar, `tools/promo`), `scenes/showcase/<shot>/`.
-The shot, still and encoding scripts expect `src/spectralgi-0.2.0.jar`. Set `SGI_JAR` to an absolute path
+The shot, still and encoding scripts expect `src/spectralgi-0.5.0.jar`. Set `SGI_JAR` to an absolute path
 to render with a different build.
 
 - `render-shot.sh <shot> <seconds per frame> [frames] [w] [h]`: raw frames (resumable) -> `encode-shot.sh`
-  (RR DLAA -> crf 12 and crf 4 4:4:4 videos, then the AOV dumps are deleted). `FIRST=n` renders frames n.. only
-  (empty placeholder AOVs stand in for the others), `RENDER_ONLY=1` stops before RR, `OUT=` sets the work folder: one
-  shot split over two GPUs, the halves' AOVs moved into one folder, then `encode-shot.sh`.
+  (RR DLAA -> crf 12 and crf 4 4:4:4 videos, then the AOV dumps are deleted).
+  The renderer writes AOVs and any weather or star companions directly. It checks
+  `frames.index` before resuming. Use a fresh folder for older unindexed takes.
+  `FIRST=n` and `[frames]` select a zero-based range with exclusive end.
+  `RENDER_ONLY=1` stops before RR, `OUT=` sets the work folder. To split a shot
+  across GPUs, give each process a separate folder. The parts' frame files can be
+  moved into one folder, then `encode-shot.sh`. `encode-shot.sh` also writes the RR frames as half-float OpenEXR
+  (ZIP; linear radiance x the shot's exposure, before the display curve) to `$SGI/exr/<shot>/` (+ `FINAL`) for grading.
+- `rrlive.sh <shot> <aov dir> <first> <count> [gpu]`: RR of one render part while it renders (`RrDenoise -Dfollow`),
+  EXR frames to `$SGI/exr-live/<shot>/` so they can be downloaded as they appear (a part starts a fresh RR history;
+  the full-sequence pass replaces them). `vast/fetch-exr.py <hosts> <dest>` downloads them (final over live) over 4
+  tar streams per host, each killed after 120 s without data and retried; the shots seen FINAL are kept in its state
+  file, so a host can be destroyed once its frames are down. `rrfinal.sh <shot> <first> <count> <part>...`: the final
+  RR of the parts of a split shot that rendered on one host (one history across them).
+- `Grade.java <exr dir> [first] [count]` (local, CPU): exposure / white balance / contrast / saturation / lift /
+  vignette, then the renderer's display curve -> rgb48le on stdout for ffmpeg; `-Dpng=` grades one frame to a PNG.
+- `grade-promo.py clips <exr root> <clip dir> [ffmpeg] [shot...]` (local): Grade.java -> ProRes 422 HQ clip per shot
+  (`<shot>.mov`, 10-bit, BT.709 tags), with each shot's grade in `GRADES` and the frames in `REPAIR` replaced by the
+  mean of their neighbours (a first frame of a fresh RR history at a host seam); `grade-promo.py still ...` grades one
+  frame.
+- The promo edit (local, CPU, Java only): `edit-promo.py <clip dir> <work dir> <final dir> [ffmpeg] [--skip-render]`
+  runs `Music.java` (the soundtrack, synthesised: 120 BPM D minor, no samples or third-party music; `-Dstats=true`
+  prints each bus's level per section), then `Promo.java` (the picture in linear light: light-line intro, slit reveal,
+  prism wipe, zoom flash, light-first dissolve, line flash into the grotto, lower-third captions, and the last grotto
+  frames breaking into ~110k light particles that swirl into the SpectralGI wordmark, letter by letter, locking at 50 s
+  on the music's impact), then two-pass H.264 at 40 Mbit/s with AAC 320k, BT.709 tags, and a small 1080p copy.
+  The timeline is in frames at 24 fps and one beat is 12 frames, so the constants at the top of Promo.java and the
+  section times in Music.java move together. `Promo.java ... -Dscale=0.5 -Dpng=f,f,... -Dlangs=zh` renders single
+  frames to PNG for review (~1 s per frame at half size); a full render writes both language masters (ProRes) in one
+  pass. Fonts are Windows system fonts (Century Gothic wordmark, Microsoft YaHei UI, Bahnschrift, Segoe UI).
 - `render-stills.sh <seconds> <w> <h> <shot>...`: the final stills (OIDN) into `out/stills/`.
 - Run Java with `-Xss16m` (NGX initialisation overflows the default 1 MB thread stack: SIGSEGV in
   `NVSDK_NGX_CUDA_Init`) and `LD_LIBRARY_PATH=$SGI/native` (OIDN finds its core / device libraries); the scripts do.

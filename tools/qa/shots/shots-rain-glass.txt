@@ -1,0 +1,7 @@
+# Fresh disposable coast only. Use -FreshWorld -Full with -Dspectralgi.windHeading=180.
+# Pairs at equal time bracket the left pane. The roof ends at the outer wall.
+establish|2100|tp @s 1058.6 64.08 823.28 271 6|8
+cabin|2100|gamerule doTileDrops false;fill 1056 63 820 1061 63 828 minecraft:spruce_planks;fill 1056 64 820 1061 67 828 minecraft:stripped_spruce_log;fill 1057 64 821 1060 66 827 minecraft:air;fill 1061 64 821 1061 66 827 minecraft:dark_oak_planks;fill 1061 65 821 1061 66 827 minecraft:glass_pane;fill 1061 64 825 1061 66 825 minecraft:stripped_spruce_log;fill 1059 64 821 1060 64 827 minecraft:spruce_slab[type=top];setblock 1060 65 821 minecraft:lantern;setblock 1060 65 826 minecraft:potted_oxeye_daisy;setblock 1058 66 824 minecraft:lantern[hanging=true];gamerule doTileDrops true;tp @s 1058.6 64.08 823.28 271 6|7
+inside|2100|tp @s 1058.6 64.08 823.28 271 6;weather rain 10000|13
+beads|2100|tp @s 1060.96 63.87 823.31 278 9;weather rain 10000|5
+lamp|12400|tp @s 1062.05 63.95 822.39 77 3;weather rain 10000|7

@@ -1,0 +1,6 @@
+# Disposable copy of the coast QA world only. Views of the river and natural waterfall.
+river|9150|weather clear 9000;tp @s 1115.34 71.28 735.12 280 -10|10
+gorge|9140|tp @s 1118.02 68.23 734.3 294 -12|7
+stream|8900|tp @s 1119.81 71.04 736.44 264 21|6
+cliff|9200|tp @s 1118.7 80.2 740.5 242 28|7
+mist|12900|tp @s 1116.03 70.81 732.44 298 -13|7

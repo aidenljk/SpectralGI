@@ -5,16 +5,54 @@
 struct Vertex { float x,y,z,u,v; unsigned int rgba; };
 struct Quad { Vertex v[4]; unsigned int material; };
 struct F4 { float x,y,z,w; };
-struct PhotonCell { unsigned int key; float r,g,b; };
-// Parallelogram area light. corner.w = area, edgeU.w/edgeV.w = atlas uv at the corner,
-// uv = (du,dv) along edgeU then edgeV, info = (radiance scale, texel mask flag,
-// vertex tint bits, sampling power). Radiance is evaluated per texel exactly like a hit.
-// ident = (instance id bits, quad index bits): exact integer match for MIS on BSDF hits.
-// The face is sampled as its two real triangles (v0,v1,v2) and (v0,v2,v3), exactly as traced:
-// diag = (v2 - v0, area share of the first triangle), uv2 = (uv(v2) - uv(v0), 0, 0); corner.w = total area.
+#include "water_mask.h"
+namespace ray { struct Input; struct Output; }
+// Kind 5, bit 18. Uniform radiance is an integer in bits 19..31.
+// No atlas read or opacity mask. Colour comes from the first vertex.
+constexpr unsigned UNIFORM_EMITTER=1u<<18;
+#if defined(__CUDACC__) || defined(__CUDACC_RTC__)
+__host__ __device__
+#endif
+constexpr float encodedEmission(unsigned material) {
+    const unsigned code=(material>>8)&255u;
+    return material&UNIFORM_EMITTER?float(material>>19):code?.25f*float(code):5.f;
+}
+#include "environment.h"
+#include "solar_windows.h"
+#include "diffusion.h"
+#include "graphics.h"
+struct PhotonCell {
+    unsigned int key;
+    float r,g,b;
+    // Independent channel weights share random keys. A direction and
+    // its weighted priority change in one 64-bit atomic operation.
+    unsigned long long incoming[3];
+};
+// Area-light proposal. corner.w = sampled area, edgeU.w/edgeV.w = atlas uv at the corner,
+// uv = (du,dv) along edgeU then edgeV, info = (radiance scale, texel mask mode,
+// flat tint or component maxima, sampling power). A varying tint is
+// interpolated on the original face, exactly like a camera hit.
+// ident = (instance id bits, quad index bits, outside medium bits, varying tint).
+// Two triangles (v0,v1,v2) and (v0,v2,v3). An affine cutout may restrict
+// the proposal to a rectangle enclosing every nonzero texel.
+// diag = (v2 - v0, area share of the first triangle).
+// uv2 = (uv(v2) - uv(v0), area proposal restricted, camera-only head support).
 struct Emitter { F4 corner,edgeU,edgeV,uv,info,ident,diag,uv2; };
-// Per light-grid cell: up to LIGHT_SLOTS emitters with a normalized CDF (index ~0u = empty).
+// The left and right children are stored next to each other. A cut of the
+// tree partitions the power CDF without omitting a single emitting face.
+struct LightNode {
+    F4 center;                  // xyz = centre of range, w = squared bounding radius
+    unsigned first,end,child;   // half-open range of faces, zero child denotes a leaf
+    float power;
+};
+// Up to LIGHT_SLOTS faces, or an ordered partition if groupedLights.
+// Each index is the first face of a range ending at the next index.
+// The final range ends at emitterCount. ~0u is an empty ungrouped slot.
 struct LightSlot { unsigned int index; float cdf; };
+// Offline visibility probes. The live packet walk only needs potential,
+// an estimate of local lamp strength without any pilot rays.
+constexpr int LIGHT_PROBE_SAMPLES=8;
+struct LightPower { float key,sky,lamps,potential; };
 constexpr int LIGHT_GRID = 32, LIGHT_SLOTS = 16;
 constexpr float LIGHT_CELL = 4.f;
 // Two grid levels around the camera: level 0 cells of LIGHT_CELL (+-64 blocks), level 1 cells of LIGHT_CELL x
@@ -22,7 +60,6 @@ constexpr float LIGHT_CELL = 4.f;
 // = LIGHT_GRID^3 + local index; lightOrigin is level 0's, level 1's follows from it (lightLevelOrigin).
 constexpr int LIGHT_LEVELS = 2, LIGHT_COARSE = 4;
 constexpr int LIGHT_CELLS = LIGHT_GRID*LIGHT_GRID*LIGHT_GRID*LIGHT_LEVELS;
-constexpr int CAMERA_FLOATS = 32;
 constexpr int ENV_W = 128, ENV_H = 64;           // Lat-long environment used for lighting.
 constexpr int ENV_CDF = ENV_W*ENV_H + 2*ENV_H + 1;
 // Log2-luminance histogram (radiance units) over EXPOSURE_EV_MIN .. +SPAN: wide enough for any night and the sun's
@@ -33,24 +70,33 @@ constexpr int EXPOSURE_SLOTS = EXPOSURE_BINS + 4;
 // Exposure state (post.cu exposure): [0] exposure, [1] metered mean luminance, [2] mean history length (diagnostics).
 // Bloom pyramid levels of the light look (post.cu bloomSource / bloomDown / bloomUp).
 constexpr int EXPOSURE_STATE_FLOATS = 32, LOOK_LEVELS = 8;
-constexpr int WAVE_PHASES = 7;            // see wavePhases() below
 // A camera path segment queued by the primary pass (__raygen__camera) and traced by the walk pass
 // (__raygen__walk, one thread per start), so the walk does not carry the primary pass's state.
+constexpr int SPECTRAL_WALK=1024;   // live, four-wavelength transport
+constexpr int SPECTRAL_BALANCED=2048, SPECTRAL_FAST=4096; // early continuation sampling
+// Private launch controls only. Never accept these bits from a camera or pack.
+constexpr int FORWARD_WATER=1<<25;
+constexpr int FORWARD_WATER_GI=1<<26;
+constexpr int FLAT_WATER_ONLY=1<<27; // no side exits in the installed geometry
 struct PathStart {
     float origin[3], dir[3], weight[3];
     unsigned int media[2];
     unsigned int hit[4];        // primary Hit (t bits, primitive, instance, uv) for START_TRACED
     unsigned int pixel;
-    unsigned int bits;          // band+1 (2 bits) | START_* flags << 2 | nrc mode << 12
+    unsigned int bits;          // band+1 | flags<<2 | nrc<<12 | branch<<14 | cached guide length<<17
 };
 constexpr unsigned int START_GUIDE=1, START_SKYNEE=2, START_TRACED=4, START_DEMOD=8, START_NOSUN=16,
-                       START_SCATTERONLY=32, START_LIGHT=64, START_REFLECT=128, START_FAR=256;
+                       START_SCATTERONLY=32, START_LIGHT=64, START_REFLECT=128, START_FAR=256, START_FROTH=512;
 // Per-pixel values left by the primary pass for the walk and finish passes.
 struct PixelInfo {
+    // guideBase is the physical distance to the first surface. Sky,
+    // fog and canopy passes must never receive optical path lengths.
     float coverage, guideBase, virtualScale, tintR, tintG, tintB;
     float fog; int displayKind;    // live display only
 };
-constexpr int DISPLAY_DYNAMIC=1, DISPLAY_LEAF=2;
+// Environment reached by the dominant optical ray behind a smooth
+// dielectric. Its physical depth must remain at the interface for GL.
+constexpr int DISPLAY_DYNAMIC=1, DISPLAY_LEAF=2, DISPLAY_SPRAY=3, DISPLAY_OPTICAL_SKY=4;
 struct TurnResolve {
     unsigned* current;
     const unsigned* previous;
@@ -61,6 +107,11 @@ struct TerrainFog {
     float start, invRange, alpha, aerial;
     float rgb[3];              // vanilla fog colour, display encoded
     int sphere;
+};
+struct TerrainEdge {
+    const unsigned char* distance; // corner samples, in blocks to missing terrain
+    float x,z;                     // first corner relative to the floating origin
+    int side;
 };
 // ReSTIR DI (real time, flag RESTIR): one reservoir per pixel for the lamps at its primary surface. The sample is a lamp
 // face (index into the emitter table) and the three numbers emitterPoint() turns into a point on it, so any pixel or
@@ -93,20 +144,46 @@ constexpr int GUIDE_BINS=64, GUIDE_STRIDE=66;   // directions per cell; training
 constexpr int GUIDE_DISC=64;                    // sun disc histogram: GUIDE_DISC^2 bins over [-1,1]^2
 // Tile-local Adaptive statistics: per pixel and mode CAND_STRIDE floats (candStats), per tile ADAPT_STATS floats
 // (tileStats), per tile and mode ADAPT_MOMENTS floats (tileMoments), at most ADAPT_MAX_K path-traced samples per pixel.
-constexpr int CAND_STRIDE=8, ADAPT_STATS=16, ADAPT_MOMENTS=5, ADAPT_MAX_K=8, PHOTON_STATS=9;
-// candStats per pixel and mode: sums of the iteration estimates per channel (CS_R..CS_B), sum of their luminance-
-// weighted squares sum_c Y_c c_c^2 (CS_Q: the error measure is sum_c Y_c Var_c like the queue's noise metrics - the
-// variance of the luminance alone cancels colour noise, which with dispersion is most of the error), count, largest
-// luminance, within-iteration sum of squares (PT) / caustic light (bidirectional), its degrees of freedom (PT)
-constexpr int CS_R=0, CS_G=1, CS_B=2, CS_Q=3, CS_N=4, CS_MAX=5, CS_W=6, CS_DOF=7;
+constexpr int CAND_STRIDE=8, ADAPT_STATS=18, ADAPT_MOMENTS=5, ADAPT_MAX_K=8, PHOTON_STATS=9;
+// candStats per pixel and mode: running RGB mean (CS_R..CS_B), sum of luminance-weighted squared deviations
+// from that mean (CS_M2), count, largest absolute luminance, within-iteration sum of squares (PT) / caustic
+// light (bidirectional), degrees of freedom for the within-iteration estimate (PT).
+constexpr int CS_R=0, CS_G=1, CS_B=2, CS_M2=3, CS_N=4, CS_MAX=5, CS_W=6, CS_DOF=7;
+constexpr int RECON_PAIRED=2;       // One same-seed PT preview on a non-film iteration.
+static_assert(PHOTON_STATS>=CAND_STRIDE,"The ordinary preview uses inactive photon storage");
 constexpr float GUIDE_FLOOR=.1f;                // uniform share inside a trained guide
 constexpr float GUIDE_MIN_RECORDS=32.f;         // records before a cell is guided
 constexpr int GUIDE_PHOTON=0, GUIDE_IMPORTON=1, GUIDE_RADIANCE=2, GUIDE_IMPORTANCE=3;   // record kinds (guide.cuh)
+// Physical sensor width and axial focus determine focal length at the
+// captured field of view. In the scene one block represents one metre.
+// A zero inverse focus selects the original pinhole, with no RNG cost.
+struct Lens {
+    float invFocus, radiusX, radiusY, rotation;
+    int blades;
+};
+
+// A primary reflection remains in the original PathStart. Four disjoint
+// continuations write a radiance and final RNG state over their own input
+// direction / throughput. The next launch folds them in stack order.
+struct TransmissionPacket {
+    F4 origin;                       // w = path flags, bit cast
+    unsigned start, medium, outer, seed;
+    F4 lane[4];
+    // At most one more air-side water reflection per scalar lane.
+    // No other path state survives across this launch boundary.
+    struct Reflection { float origin[3], direction[3], weight; } pool[4];
+};
+static_assert(sizeof(TransmissionPacket)==208);
+struct TransmissionQueue {
+    TransmissionPacket* packets;
+    unsigned capacity;
+    enum Phase : unsigned { Disabled, Split, Pool, Reflect } phase;
+};
+
 struct OfflineParams {
-    const float* rgbTable;          // RGB_TABLE_RES^3 x 3 sigmoid coefficients (fitted on the host)
-    const float* emitterCdf;        // global CDF over params.emitters by power (every emitter has p > 0)
-    const unsigned int* emitterHash;// (instance + 1, quad, emitter index + 1) triples, open addressing
-    unsigned int hashMask;          // table entries - 1 (power of two)
+    const float* rgbTable;          // hue-radius sigmoid coefficients (reflectance.cuh)
+    int stratified;                 // diagnostic: use the earlier quarter-rotation wavelength proposal
+    float sharedPacket;             // host-selected uniform variate for this merging pass
     F4* sum;                        // per pixel: RGB sum, w = samples
     F4* sumSq;                      // per pixel: sums of r^2, g^2, b^2 over w independent estimates (noise statistics;
                                     // SPPM / MLT publish the equivalent moments n (mean^2 + (n-1) variance))
@@ -130,13 +207,13 @@ struct OfflineParams {
     float largeStep;                // PSSMLT large-step probability
     int manifold;                   // specular manifold sampling of sunlight through the water surface
     unsigned int cameraMedium;      // material word of the medium the camera is in (water with its biome tint, glass, ...)
-    unsigned int* overflow;         // fixed-capacity stores that subsampled (reservoirs, unbiased; counts for the manifest):
-                                    // [0] light vertices beyond 16 (BPT/MLT), [1] VCM vertex buffer (grown and redone),
+    unsigned int* overflow;         // storage diagnostics (counts for the manifest):
+                                    // [0] light vertices beyond 16 (BPT/MLT), [1] VCM light passes replayed after growth,
                                     // [2] MLT splats beyond 31, [3] VCM connection copy beyond 16
     float sceneCenter[3], sceneRadius;   // bounding sphere (infinite lights emit light paths from its disc)
     // GPU bidirectional integrators (offline.cu); device buffers owned by Renderer::bidirIteration.
     F4* image;                      // per-iteration image (BPT/VCM/PPM) or MLT group images
-    void* vertices;                 // bidir::Vertex[vertexCapacity] (VCM/PPM light vertices)
+    void* vertices;                 // VCM/PPM light vertices, MLT chains or the current BDPT tile
     unsigned int* vertexCount;
     unsigned int vertexCapacity;
     unsigned int* pathHead;         // first vertex of each light path, chained through pathNext
@@ -159,7 +236,7 @@ struct OfflineParams {
     int photons;
     float emitted;
     float* mltF;                    // bootstrap contributions
-    float* mltX; int* mltMod; float* mltBackup; int* mltBackupMod;   // primary samples [chain][mltDims]
+    float* mltX; int* mltMod; float* mltBackup; int* mltBackupMod;   // primary samples [mltDims][chain]
     void* mltCur;                   // bidir::SplatList per chain (current state's contributions)
     float* mltFc;                   // current scalar contribution (< 0: not initialised)
     int* mltIter; int* mltLastLarge; unsigned int* mltRng; unsigned int* mltSeed;
@@ -211,28 +288,37 @@ struct OfflineParams {
     const float* tileRel;           // per tile: 1 / reference brightness (variance-aware, relMSE-weighted guide training)
     int guideSecondMoment;          // path-traced guide training: 0 mean (default), 1 second moment (variance-aware), 2 the
                                     // same without the throughput factor (SPECTRALGI_GUIDE_MODE)
-    int ptcOff;                     // diagnostics (SPECTRALGI_PTC_OFF): 1 light tracing, 2 connections, 4 surface merging, 8 volume merging, 16 camera beam
+    int ptcOff;                     // diagnostics (SPECTRALGI_PTC_OFF): 1 light tracing, 2 connections, 4 surface merging, 8 water volume, 16 camera beam, 32 secondary beam, 64 primary glint split
                                     // of the PT tiles' caustic estimators off (their paths go back to the path tracer)
+    int waterGuide;                 // solar mixture below and above water, 8 distant mist, 9 camera probes
+    int shoreFootprint;             // probe the angular support of a reflected disc over a dry column
     int waveSplit;                  // 1: a dispersive refraction splits the packet into single-wavelength branches (0: collapse
                                     // to the hero wavelength, SPECTRALGI_WAVE_SPLIT=0)
+    int cameraSplit;                // 1: both primary Fresnel events, 2: also continue each refracted wavelength
+    int windowGuide;                // interior reflection proposal on smooth, camera-visible glass
+    float adaptiveSunShare;         // relative s=0 MIS adjustment, connection-only Adaptive
+    float discProposal;             // camera reflection floor within the key disc (connections only)
+    int adaptiveImages;             // independent detector samples of direct and once-reflected discs
     int waveCrn;                    // 1: wavelength branches of one split share their random numbers (SPECTRALGI_WAVE_CRN=0: off)
     int laneCheap;                  // 1: a wavelength branch ending at its first vertex merges without connections (SPECTRALGI_LANE_CHEAP)
     int dispDiag;                   // diagnostics only (SPECTRALGI_DISP_DIAG, biased): 1 camera paths, 2 light paths treat every
                                     // interface as non-dispersive; 4 camera paths: only their first refraction is dispersive
     float* photonStats;             // Adaptive, per pixel (PHOTON_STATS): moments of the photon estimators' part of the PT
-                                    // tiles' iteration estimates P (RGB), N = light paths: sum P (3), sum N sum_c Y_c P_c^2,
-                                    // sum N P (3), sum N, count (colour-aware like the candidate statistics)
-    int equiangular;                // 1: lamps are also sampled along every path segment in a scattering medium (equiangular,
-                                    // offline.cuh equiNee) with three-way MIS; 0 off (SPECTRALGI_EQUI=0)
+                                    // tiles' iteration estimates P (RGB), N = light paths: mean P (3), N-weighted centred sum of
+                                    // squares, N-weighted mean (3), sum N, count
+    int equiangular;                // Camera-to-lamp distance sampling. 0 off, 1 always where applicable, 2 use pilot.
+    int heroStrata;                 // Adaptive PT only, independent of the reconnection policy.
+    int heroControl;                // previous-film control on water entry
     float* tileMoments;            // Adaptive: per tile and mode (stride ADAPT_MOMENTS): this iteration's luminance sum and
-                                    // pixel count, then the moments (sum, sum of squares, count) of the per-iteration tile means
+                                    // pixel count, then the moments (mean, centred sum of squares, count) of the per-iteration tile means
     int reconnect;                  // Adaptive: camera-chain wavelength reconnection in path-traced tiles (recon.cuh), and light
                                     // paths split at every dispersive refraction (their lanes meet the reconnected camera paths)
+    int reconPilot;                 // 1: balanced crossover, 2: paired preview. Neither contributes to the film.
     F4* reconImage;                 // reconnected lanes splatted into path-traced pixels in this iteration (__raygen__reconFold)
     F4* reconOwn;                   // each path-traced pixel's own iteration estimate (the fold completes its moments)
     unsigned int* reconStats;       // diagnostics (SPECTRALGI_RECON_STATS): starts, reconnected, failure reasons (recon.cuh)
     F4* ptScratch;                  // Adaptive, 4 per pixel: running sums of a path-traced pixel's samples in this iteration
-    int ptSample;                   // the sample index this __raygen__tilePT launch takes (its tiles have k > ptSample)
+    int ptSample;                   // sample index, or -(first+1) for batched tilePTRecon and -1 for its fold
     const unsigned char* tileRecon; // per tile: 1 = its path-traced pixels run the reconnection (null: every one does)
     unsigned int* reconTileCount;   // per tile: reconnected samples while the host decides tileRecon (else null)
     // Ray Reconstruction post-process of a cinema render (Cinema, -Dspectralgi.cinemaRr): every pixel's filter centre moves
@@ -243,14 +329,31 @@ struct OfflineParams {
     float prevCamera[CAMERA_FLOATS];
     float probe[3];                 // mediumAt query point (__raygen__mediumAt)
     unsigned int* probeResult;
+    const ray::Input* queryInput;
+    ray::Output* queryOutput;
+    windowSun::Atlas windows;
+    Lens lens, previousLens;
+    TransmissionQueue transmission;  // used only by the interactive spectral launches
 };
+#include "live/lamp_image.h"
 struct Params {
     unsigned long long scene;
+    waterMask::View dryVolumes;
+    WaterMeshBuild waterMesh; // construction passes, plus instance id while tracing
+    unsigned long long brushedTable; // optional anisotropic conductor return energy
+    unsigned long long boundaryTable; // directional transmission of a dielectric in another medium
+    diffusion::Atlas diffusion;
     const Quad* const* sections; // Indexed by OptixInstance::instanceId.
     const unsigned char* atlas;  // RGBA8, OpenGL atlas row order.
     int atlasWidth, atlasHeight;
     const Emitter* emitters;
     int emitterCount;
+    unsigned liveMedium;          // real-time camera material, including the water tint
+    const unsigned* emitterCdf;     // inclusive final 32-bit draw of each positive-mass interval
+    const unsigned int* emitterHash;// (instance + 1, quad, emitter index + 1) triples, open addressing
+    unsigned int hashMask;          // table entries - 1 (power of two)
+    int groupedLights;
+    const LightNode* lightNodes;  // only needed while building the distribution
     const LightSlot* lightCells; // LIGHT_GRID^3 cells x LIGHT_SLOTS, x fastest.
     int lightOrigin[3];          // World cell coordinates of grid cell (0,0,0).
     const unsigned* specAtlas;   // Optional LabPBR _s / _n atlases with the block atlas layout.
@@ -288,6 +391,7 @@ struct Params {
     int meterOnly;              // Resolve only meters exposure (DLSS does the temporal work).
     int outWidth, outHeight;
     float jitter[2];            // Sample position inside the pixel in [0,1) for jittered real-time frames.
+    float meterMs;              // Elapsed frame time, fixed for deterministic headless previews.
     // Neural radiance cache (experimental): parameters, training records and their counter.
     const float* nrcParams;
     void* nrcRecords;
@@ -305,19 +409,25 @@ struct Params {
     // Depth-tested composite: first-hit view depth (distance along the camera axis, 1e4 = sky) per
     // render pixel, and its display-size copy stored right after the RGBA8 image in the same PBO.
     float* compositeDepth;      // DLSS: a second plane tracks the minimum in the current jitter cycle
+    unsigned* skyPlate;         // low-resolution display sky behind terrain, same projection as the frame
+    float* waterPath;           // optional full output size pinhole guide for post
     float* outputDepth;
-    PathStart* starts;          // walk queue (startCount entries, at most startCapacity)
-    unsigned int* startCount;
+    PathStart* starts;          // walk queue, at most startCapacity
+    unsigned int* startCount;  // front size, RGB extras requested or spectral packets, back size
     unsigned int startCapacity;
+    unsigned startOrder;        // group guide rays first, zero interleaves branches
     F4* accum;                  // per-pixel radiance summed by the walk pass (zeroed every frame)
     F4* accumDiffuse;           // classic path: first surface's diffuse part (w: 1 valid, 2 caustic-lit)
     PixelInfo* pixelInfo;
     const OfflineParams* offline;   // offline launches only
-    F4* env;                    // ENV_W x ENV_H radiance, w = luminance * sin(theta) sampling weight.
-    float* envCdf;              // Row CDFs, row sums, marginal CDF, total (ENV_CDF floats).
+    F4* env;                    // Sky proposal. x,y are cap height and span, w is density per sr.
+    float* envCdf;              // Global CDF, row powers, row endpoints, total power (ENV_CDF floats).
     const F4* hdri;             // Optional equirectangular HDRI (top row = up), normalized on load.
     int hdriWidth, hdriHeight;
-    float wavePhase[WAVE_PHASES];  // floating-origin phases of the water waves (wavePhases)
+    WaveField waves;
+    SkyDome sky;
+    Precipitation rain;
+    graphics::View shaders;
     int atlasUvHeight;          // atlas rows per unit v (0 = atlasHeight); offline snapshots append entity textures below
     unsigned int* histogram;    // EXPOSURE_BINS log-luminance bins.
     float* exposure;            // [0] adapted exposure, [1] metered average luminance.
@@ -335,7 +445,8 @@ struct Params {
     unsigned int* restirHit;
     int restirPrevValid;        // the previous frame's reservoirs refer to this frame's emitter table
     int restirMode;             // tests (SPECTRALGI_RESTIR_MODE): 1 initial visibility, 2 final visibility kept for the
-                                // next frame, 4 1/Z normalisation (else 1/M), 8 temporal reuse, 16 spatial reuse
+                                // next frame, 4 1/Z normalisation (else 1/M), 8 temporal reuse, 16 spatial reuse,
+                                // 32 temporal source, 64 permute, 128 larger tiles, 256 stratified light selection
     int restirCandidates, restirNeighbours;   // initial candidates per pixel, spatial neighbours
     float restirRadius, restirCap;            // spatial radius (pixels), temporal M cap (x candidates)
     // ReSTIR GI (flag RESTIR_GI): giCandidate = the walk's own sample of the frame (written at the primary vertex's
@@ -361,37 +472,17 @@ struct Params {
     float coverageBand;         // width of the coverage fade before camera[C_RADIUS] (0: the old max(4, .42 radius))
     int depthCycle;             // DLSS: -1 starts the stationary depth window, +1 completes it
     TerrainFog fog;             // live display only; never part of a snapshot or light transport
+    TerrainEdge terrain,previousTerrain;
+    int edgeChanged;
     // Traced entities (real time): the section camera rays see instead of the game drawing its entities. They move
     // on their own, so the motion of their pixels needs where each quad corner was one frame ago: 4 x 3 floats per
     // quad of the instance entityInstance, relative to the floating origin (null: no such section this frame).
     const float* entityPrevious;
     unsigned int entityInstance;
+    unsigned int sprayInstance; // one-based motion lookup, zero when the air contains no spray
+    const LightPower* lightPower;  // one per light-grid cell, null for global strategy weights
+    lampImage::Layer lamps;
 };
-// Floating-origin phase offsets of the procedural water waves (waterNormal in optics.cuh): with world = local + origin
-// the waves at a local point equal those at the world point if each sine gets the origin's phase, reduced mod 2 pi
-// in double precision here. [0], [1]: the domain warp along z / x, [2..6]: the five wave trains.
-#if !defined(__CUDACC__) && !defined(__CUDACC_RTC__)
-#include <cmath>
-// The time terms of the waves are folded in here as well (time = camera block C_TIME, seconds): in float on the
-// device, a world time of ~1e4 s added to the position term left a phase resolution of ~1e-3 rad, so the waves became a
-// staircase in position on the scale of the manifold solver's finite differences (noisy, biased caustics) and of
-// real-time pixels. Reduced mod 2 pi in double, every phase stays small.
-inline void wavePhases(double originX, double originZ, double time, float* out) {
-    const double dirX[5]={.96,-.55,.32,-.89,.71}, dirZ[5]={.28,.83,-.95,-.45,.70};
-    const double wavelength[5]={5.3,3.1,1.9,1.17,.73};
-    const double twoPi=6.283185307179586;
-    // The device evaluates these constants in float: use the same float values so the phase is exact.
-    auto f=[](double v) { return double(float(v)); };
-    if (!(time>=0.0)) time=0.0;
-    out[0]=float(std::fmod(f(.21)*originZ+f(.13)*time,twoPi));
-    out[1]=float(std::fmod(f(.19)*originX-f(.11)*time,twoPi));
-    for (int i=0;i<5;++i) {
-        const float kf=2.f*3.14159265358979323846f/float(wavelength[i]);
-        const double k=double(kf), omega=double(.55f*std::sqrt(9.8f*kf));
-        out[2+i]=float(std::fmod(k*(f(dirX[i])*originX+f(dirZ[i])*originZ)-omega*time,twoPi));
-    }
-}
-#endif
 static_assert(sizeof(Quad)==100 && sizeof(Vertex)==24 && sizeof(F4)==16 &&
-              sizeof(PhotonCell)==16 && sizeof(Emitter)==128 && sizeof(LightSlot)==8 &&
+              sizeof(PhotonCell)==40 && sizeof(Emitter)==128 && sizeof(LightSlot)==8 && sizeof(LightNode)==32 &&
               sizeof(PathStart)==68 && sizeof(PixelInfo)==32,"Unexpected device ABI");

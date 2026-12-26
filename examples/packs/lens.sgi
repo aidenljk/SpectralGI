@@ -1,0 +1,9 @@
+spectralgi 1
+# A little barrel distortion and lateral chromatic aberration, measured
+# in output pixels. The frame border is extended by edge clamping.
+let radial = uv-.5
+# Remove the unused Z contribution to the squared radius.
+let r2 = dot(radial,radial)-.25
+let center = uv-radial*r2*.045
+let offset = radial*texel*2
+post = vec3(tap(center+offset).r,tap(center).g,tap(center-offset).b)

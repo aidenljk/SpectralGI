@@ -10,7 +10,13 @@ final class Resolution {
 
     void reset() { width = 0; }  // Next call seeds a fresh window, even if maxWidth didn't change.
 
-    int width(int limit, double gpuMs) { return width(limit, Math.min(limit, Math.max(320, Math.round(limit * .55f))), gpuMs); }
+    int width(int limit, double gpuMs, boolean reference) {
+        // A single dynamic step discards the whole reference exposure. Keep
+        // the user's ray limit even if the last interactive frame was slow.
+        if (reference) return limit;
+        int minimum = Math.min(limit, Math.max(320, Math.round(limit * .55f)));
+        return width(limit, minimum, gpuMs);
+    }
 
     /** Width between minimum and limit that keeps the measured GPU time near the budget. */
     int width(int limit, int minimum, double gpuMs) {

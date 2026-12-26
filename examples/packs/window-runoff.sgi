@@ -1,0 +1,7 @@
+spectralgi 1
+# Vertical glass. A small wave travels down the pane through connected
+# beads. Keep the original mask and leave the dyed panes alone.
+let h = 32 * (position.x + position.z)
+let wave = sin(25 * position.y + 4 * time + 2 * sin(h))
+let fall = vec3(.06 * cos(h) * wave, -.09 * wave, 0)
+glass_water = value + fall * (source.x * value.z)

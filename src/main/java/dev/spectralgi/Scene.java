@@ -12,7 +12,7 @@ import net.minecraft.util.math.BlockPos;
 import net.minecraft.util.math.ChunkSectionPos;
 import org.lwjgl.system.MemoryUtil;
 
-/** Worker threads publish only successful vanilla builds. All GPU ownership stays on the render thread. */
+/** Worker threads publish only accepted terrain builds. All GPU ownership stays on the render thread. */
 public final class Scene {
     // Distance tiers. NEAR (config radius, default 5 sections) is the strict tier: full path tracing. The traced region
     // itself follows the game's render distance (config traceRadius: 0 = auto, at most AUTO_MAX; n = fixed), so
@@ -23,16 +23,24 @@ public final class Scene {
     private static int RADIUS = NEAR, Y_RADIUS = Math.min(NEAR + 1, 8), renderDistance = NEAR;
     private static final int UPLOADS = Settings.integer("uploads", 4, 1, 32);
     private static final Object lock = new Object();
-    private static final SectionMesh EMPTY = new SectionMesh();
+    private static final SectionMesh EMPTY = new SectionMesh(), UNLOAD = new SectionMesh();
     private static Map<Long, SectionMesh> changes = new HashMap<>();
     private static final Map<Long, SectionMesh> current = new HashMap<>(), gpu = new HashMap<>();
     private static final HashSet<Long> pending = new HashSet<>();
+    private static final SecondaryTerrain secondary = new SecondaryTerrain();
+    static final WorldHorizon horizon = new WorldHorizon();
     private static ByteBuffer staging;
     public static volatile long epoch = 1;
     private static long gpuEpoch;
     private static int lastX = Integer.MIN_VALUE, lastY, lastZ;
 
+    public static void terrainChanged(net.minecraft.client.world.ClientWorld world, int x, int z, boolean packet) {
+        if (net.minecraft.client.MinecraftClient.getInstance().world == world)
+            horizon.terrainChanged(x,z,packet);
+    }
+
     public static void clear() {
+        SpectralClient.forgetView();
         synchronized (lock) {
             ++epoch;
             changes.clear();
@@ -41,8 +49,22 @@ public final class Scene {
 
     public static void publish(long ownerEpoch, BlockPos pos, ChunkBuilder.ChunkData data) {
         if (ownerEpoch != epoch) return;
-        SectionMesh mesh = data == null ? null : ((SectionMesh.Owner)data).spectralgi$mesh();
-        long key = ChunkSectionPos.fromBlockPos(pos.asLong());
+        SectionMesh mesh = ((SectionMesh.Owner)data).spectralgi$mesh();
+        publish(ownerEpoch, ChunkSectionPos.fromBlockPos(pos.asLong()), mesh);
+    }
+
+    /** BuiltChunk.clear() recycles a slot, even on a simple camera move. It is never a block edit. */
+    public static void unload(long ownerEpoch, BlockPos pos) {
+        unload(ownerEpoch, ChunkSectionPos.fromBlockPos(pos.asLong()));
+    }
+
+    static void unload(long ownerEpoch, long key) {
+        synchronized (lock) {
+            if (ownerEpoch == epoch) changes.put(key, UNLOAD);
+        }
+    }
+
+    static void publish(long ownerEpoch, long key, SectionMesh mesh) {
         synchronized (lock) {
             if (ownerEpoch == epoch) changes.put(key, mesh == null || mesh.quadCount == 0 ? EMPTY : mesh);
         }
@@ -51,6 +73,9 @@ public final class Scene {
     static void sync(BlockPos pos) {
         if (gpuEpoch != epoch) {
             NativeBridge.reset();
+            LiveEntities.worldReset();
+            horizon.clear();
+            secondary.clear();
             gpu.values().forEach(m -> m.resident = false);
             gpu.clear();
             current.clear();
@@ -65,12 +90,12 @@ public final class Scene {
         if (batch != null) for (var entry : batch.entrySet()) {
             long key = entry.getKey();
             SectionMesh mesh = entry.getValue();
-            if (mesh == EMPTY) {
+            if (mesh == EMPTY || mesh == UNLOAD) {
                 current.remove(key);
                 pending.remove(key);
                 // A real deletion (the section's last block is gone) is part of the recorded scene state: replay
                 // removes it (count 0). Sections leaving the camera's range are not deletions and are not recorded.
-                if (gpu.containsKey(key) && Cinema.recording()) {
+                if (mesh == EMPTY && gpu.containsKey(key) && Cinema.recording()) {
                     synchronized (Cinema.pendingChanges) {
                         Cinema.pendingChanges.add(new SceneSnapshot.Section(ChunkSectionPos.unpackX(key), ChunkSectionPos.unpackY(key),
                                 ChunkSectionPos.unpackZ(key), 0, ByteBuffer.allocateDirect(0)));
@@ -99,6 +124,8 @@ public final class Scene {
         pending.removeIf(k -> !inRange(k));
         var order = new ArrayList<>(pending);
         order.sort(Comparator.comparingInt(Scene::distanceSquared));
+        int limit = uploadLimit();
+        long budget = 2_000_000L * Film.loadScale();
         long start = System.nanoTime();
         int n = 0;
         for (long k : order) {
@@ -109,13 +136,7 @@ public final class Scene {
                 if (staging != null) MemoryUtil.memFree(staging);
                 staging = MemoryUtil.memAlloc(bytes + bytes / 4).order(ByteOrder.nativeOrder());
             }
-            Contacts.Index[] around = new Contacts.Index[6];
-            for (int side = 0; side < 6; ++side) {
-                SectionMesh other = current.get(neighbour(k, side));
-                if (other != null) around[side] = other.faces();
-            }
-            mesh.write(staging, around);
-            EmitterMedia.mark(staging, mesh.quadCount, ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k));
+            pack(k, mesh, staging);
             NativeBridge.section(ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k),
                     staging, mesh.quadCount);
             if (Cinema.recording()) {
@@ -128,10 +149,23 @@ public final class Scene {
             }
             SectionMesh prev = gpu.put(k, mesh);
             if (prev != null) prev.resident = false;
+            else horizon.detailChanged(ChunkSectionPos.unpackX(k),ChunkSectionPos.unpackZ(k));
             mesh.resident = true;
             pending.remove(k);
-            if (++n >= UPLOADS || System.nanoTime() - start > 2_000_000L) break;
+            if (++n >= limit || System.nanoTime() - start > budget) break;
         }
+    }
+
+    /** Pack into either the reusable upload buffer or the snapshot's final, independently owned buffer. */
+    private static void pack(long k, SectionMesh mesh, ByteBuffer buffer) {
+        Contacts.Index[] around = new Contacts.Index[6];
+        for (int side = 0; side < 6; ++side) {
+            SectionMesh other = current.get(neighbour(k, side));
+            if (other != null) around[side] = other.faces();
+        }
+        mesh.write(buffer, around);
+        EmitterMedia.terrain(buffer, mesh.quadCount,
+                ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k));
     }
 
     /** Packed copies (shared-face media included) of every built section within `radius` sections of the camera. */
@@ -143,16 +177,9 @@ public final class Scene {
                     || Math.abs(ChunkSectionPos.unpackY(k) - lastY) > Math.max(radius, Y_RADIUS)) continue;
             SectionMesh mesh = e.getValue();
             if (mesh == null || mesh.quadCount == 0) continue;
-            Contacts.Index[] around = new Contacts.Index[6];
-            for (int side = 0; side < 6; ++side) {
-                SectionMesh other = current.get(neighbour(k, side));
-                if (other != null) around[side] = other.faces();
-            }
-            ByteBuffer buffer = ByteBuffer.allocateDirect(mesh.quadCount * SectionMesh.QUAD_BYTES + 64).order(ByteOrder.nativeOrder());
-            mesh.write(buffer, around);
-            EmitterMedia.mark(buffer, mesh.quadCount, ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k));
-            ByteBuffer exact = ByteBuffer.allocateDirect(mesh.quadCount * SectionMesh.QUAD_BYTES).order(ByteOrder.nativeOrder());
-            ByteBuffer src = buffer.duplicate(); src.position(0).limit(exact.capacity()); exact.put(src).flip();
+            int bytes = Math.multiplyExact(mesh.quadCount, SectionMesh.QUAD_BYTES);
+            ByteBuffer exact = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder());
+            pack(k, mesh, exact);
             out.add(new SceneSnapshot.Section(ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k), mesh.quadCount, exact));
         }
         return out;
@@ -169,6 +196,7 @@ public final class Scene {
         SectionMesh old = gpu.remove(k);
         if (old == null) return;
         old.resident = false;
+        horizon.detailChanged(ChunkSectionPos.unpackX(k),ChunkSectionPos.unpackZ(k));
         NativeBridge.remove(ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k));
     }
 
@@ -210,12 +238,13 @@ public final class Scene {
         }
     }
     static int radius() { return RADIUS; }
+    static int renderRange() { return renderDistance * 16; }
     /** The traced region reaches vanilla's render distance: nothing beyond it is drawn, the trace needs no fade-out. */
     static boolean coversRenderDistance() { return RADIUS >= renderDistance; }
     /** Strict-tier distance in blocks (camera paths beyond it use the far tier), or 0 when the whole region is strict. */
     static float tierDistance() { return NEAR >= RADIUS ? 0.f : NEAR * 16.f; }
 
-    static int count() { return gpu.size(); }
+    static int count() { return gpu.size() + horizon.count(); }
     // Coverage fade (pathtrace.cu): ends at this max-axis distance. With the whole render distance traced it lies beyond
     // the traced box (vanilla's fog ends the view, applied in the composite); otherwise it ends inside the box and the
     // far field (FarField) shades what lies beyond.
@@ -223,9 +252,35 @@ public final class Scene {
     static float coverageBand() { return coversRenderDistance() ? 16.f : Math.max(8.f, RADIUS * 16.f * .2f); }
     /** Light table radius (blocks): the lamps of every traced section (native: 48 at least, light grid level 1 at most). */
     static float lightRange() { return (RADIUS + 1) * 16.f; }
-    static int quads() { return gpu.values().stream().mapToInt(m -> m.quadCount).sum(); }
-    static boolean pending() { return !pending.isEmpty(); }
+    static int quads() { return horizon.faces() + gpu.values().stream().mapToInt(m -> m.quadCount).sum(); }
+    static boolean streaming() { return !pending.isEmpty() || horizon.pending(); }
+    static boolean rebuilding() { return secondary.pending(); }
+    static boolean pending() { return streaming() || rebuilding(); }
+    private static int uploadLimit() { return Math.min(32, UPLOADS * Film.loadScale()); }
+    static boolean resident(int x, int y, int z) {
+        return gpu.containsKey(ChunkSectionPos.asLong(x,y,z));
+    }
+    static boolean hasSection(int x, int y, int z) {
+        return current.containsKey(ChunkSectionPos.asLong(x, y, z));
+    }
+    private static int scanRadius() {
+        return SecondaryTerrain.mode == 2 ? Math.max(RADIUS, Math.min(renderDistance, 16)) : RADIUS;
+    }
+    private static int scanHeight() { return SecondaryTerrain.mode == 2 ? 16 : Y_RADIUS; }
+    static void fillSecondary(net.minecraft.client.MinecraftClient client, BlockPos eye) {
+        if (TerrainProvider.VANILLA && pending.size() < uploadLimit() * 6)
+            secondary.update(client.world, client.worldRenderer, eye, scanRadius(), scanHeight());
+    }
+    static void scheduleSecondary(net.minecraft.client.MinecraftClient client, int budget, SecondaryTerrain.Queue tasks) {
+        if (client.world == null || gpuEpoch != epoch || lastX == Integer.MIN_VALUE || pending.size() >= uploadLimit() * 6) return;
+        secondary.scan(client.world, client.gameRenderer.getCamera().getBlockPos(), scanRadius(), scanHeight(), budget, tasks);
+    }
+    static void syncHorizon(net.minecraft.client.world.ClientWorld world, BlockPos pos) {
+        horizon.sync(world, pos, renderDistance, RADIUS, Y_RADIUS);
+    }
     static void dispose() {
+        horizon.clear();
+        secondary.clear();
         if (staging != null) MemoryUtil.memFree(staging);
         staging = null;
     }

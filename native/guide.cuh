@@ -41,7 +41,13 @@ SG float guideCellSize(V p,int& level) {
 SG unsigned guideKey(V p,float& size) {
     int level; size=guideCellSize(p,level);
     const float inv=1.f/size;
-    const int x=int(floorf(p.x*inv)), y=int(floorf(p.y*inv)), z=int(floorf(p.z*inv));
+    // With the grid on integer planes, the *whole* support of a floor
+    // or wall can lie on a cell boundary. Independent intersections of
+    // that face then choose different proposals for reciprocal MIS.
+    // Shift all lookups and training records together. One third keeps
+    // the cuts off dyadic voxel coordinates at each power-of-two level.
+    constexpr float phase=1.f/3.f;
+    const int x=int(floorf(p.x*inv+phase)), y=int(floorf(p.y*inv+phase)), z=int(floorf(p.z*inv+phase));
     const unsigned k=hash32(unsigned(x)*73856093u^hash32(unsigned(y)*19349663u^hash32(unsigned(z)*83492791u+unsigned(level+2))));
     return k|1u;
 }

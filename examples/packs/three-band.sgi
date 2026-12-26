@@ -1,0 +1,9 @@
+spectralgi 1
+# Synthetic white light for testing metamerism. All sources emit the same
+# three bands, weighted to match flat unit radiance for the stock observer.
+# For a second exposure with the same geometry, add a line reading pigment = 0.
+let blue = exp(-pow((lambda-465)/6,2))
+let green = exp(-pow((lambda-525)/6,2))
+let red = exp(-pow((lambda-670)/6,2))
+illuminant = 6.374894*blue + 8.655427*green + 82.504309*red
+wavelength = blue + green + 3*red

@@ -1,0 +1,19 @@
+The standard observer table in SpectralGI uses the following dataset.
+
+CIE (2019). CIE 1931 colour-matching functions, 2 degree observer.
+International Commission on Illumination, Vienna. CIE 018:2019, Table 6.
+https://doi.org/10.25039/CIE.DS.xvudnb9b
+https://files.cie.co.at/Publications-datasets/CIE_xyz_1931_2deg.csv_metadata.json
+
+The data and the adapted numerical tables are distributed under
+Creative Commons Attribution-ShareAlike 4.0 International.
+https://creativecommons.org/licenses/by-sa/4.0/
+
+SpectralGI converts the 471 rows to single precision, integrates the curves,
+normalizes a flat spectrum under its RGB transform and fits a packet proposal and an
+absorption basis to the resulting sensor response. The tables are in
+observer_samples.h, packet_tables.cuh and absorption_table.h. The tools
+are observer.py, fit.py and absorption.py in tools/spectrum/. The same
+terms cover the CIE reference RGB integrals in pigment_data.h, derived
+by tools/materials/pigments.py. See pigments.txt for the separate USGS
+reflectance measurements.

@@ -1,0 +1,6 @@
+spectralgi 1
+# Bend the fibre axis slightly at tile scale. Leave non-wood at zero.
+let turn = .16 * (noise(position*.8) - .5)
+let x = value.y*cos(turn) - value.z*sin(turn)
+let y = value.y*sin(turn) + value.z*cos(turn)
+grain = vec3(1.12*value.x,x,y)

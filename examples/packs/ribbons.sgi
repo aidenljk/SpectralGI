@@ -1,0 +1,16 @@
+spectralgi 1
+# Teal ribbons on the northern horizon. Includes direct lighting, reflected and scattered light.
+let night = smoothstep(-.04, -.25, sun.y)
+let p = dir * 6 + time*.024
+let arc = dir.y - .21 - .32 * noise(p)
+let glow = exp(-abs(arc)*14) * (.1 + .9*noise(p*vec3(14, .125, 14)))
+sky = value + glow * night * smoothstep(.05, .22, dir.y) * vec3(.001,.013,.009)
+key = value * mix(1, vec3(.8,.88,1.18), night)
+# Keep the original texture signal, vary dry leaf roughness in world space.
+roughness = mix(value, .42 + .3 * noise(position*2), leaf)
+# Sample glossy surfaces more frequently while retaining all nonzero lobes.
+proposal = mix(value, .52, .4 * (1-roughness))
+roulette = clamp(value, .25, .92)
+# Gentle, display-linear lens falloff. This does not change metering or the raw EXR.
+let radius = (uv - vec3(.5,.5,0)) * vec3(1.4,1,0)
+post = value * (1 - .26 * dot(radius,radius))

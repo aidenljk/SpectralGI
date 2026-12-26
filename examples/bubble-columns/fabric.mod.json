@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "bubble_columns_example",
+  "version": "1.0.0",
+  "name": "Bubble Columns",
+  "environment": "client",
+  "entrypoints": { "spectralgi": ["example.BubbleColumns"] },
+  "depends": { "spectralgi": "*", "java": ">=21" }
+}

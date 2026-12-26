@@ -1,0 +1,49 @@
+SpectralGI reflectance references
+
+Kokaly, R.F., Clark, R.N., Swayze, G.A., Livo, K.E., Hoefen, T.M., Pearson, N.C.,
+Wise, R.A., Benzel, W.M., Lowers, H.A., Driscoll, R.L., and Klein, A.J. (2017).
+USGS Spectral Library Version 7 Data. U.S. Geological Survey data release.
+https://doi.org/10.5066/F7RR1WDJ
+Splib07a ASCII archive, https://data.usgs.gov/datacatalog/data/USGS%3A586e8c88e4b0f5ce109fccae
+CC0 1.0 Universal, https://creativecommons.org/publicdomain/zero/1.0/
+
+Selected absolute reflectances (AREF). ASD sample centres rounded to the nominal nm.
+The Ottawa quartz sand measurement is linearly interpolated on the original Beckman
+grid. The CSV holds unsigned reflectance codes from 0 to 65535 at 360 through 830 nm.
+The 1 nm spacing is a sampling interval, not the optical resolution of the instrument.
+The mapping to blocks and texture matches is a model by SpectralGI. These are not
+measured directional BRDFs, transmittances, or endorsements by the original authors.
+CIE observer credits and terms for the derived reference RGB are in observer.txt.
+
+code  name              record  file (splib07a_*.txt)
+   1  OAK                21769  Oak_Oak-Leaf-1_fresh_ASDFRa_AREF
+   2  SPRUCE             21072  Engelmann-Spruce_ES-Needls-1_ASDFRa_AREF
+   3  PINE               21532  Lodgepole-Pine_LP-Needles-1_ASDFRa_AREF
+   4  DRY_OAK            21778  Oak_Oak-Leaf-2_dried_ASDFRa_AREF
+   5  DRY_GRASS          21213  Grass_Golden_Dry_GDS480_ASDFRa_AREF
+   6  PINE_WOOD          20779  Wood_Beam_GDS363_Nw_Pine_2X4_ASDFRa_AREF
+   7  WEATHERED_CEDAR    18512  Cedar_Shake_GDS359_MedWeathr_ASDFRa_AREF
+   8  BRICK              18359  Brick_GDS353_Building_MedRed_ASDFRa_AREF
+   9  CONCRETE           18568  Concrete_GDS375_Lt_Gry_Road_ASDFRa_AREF
+  10  CALCITE             2257  Calcite_GDS304_75-150um_ASDFRb_AREF
+  11  QUARTZ              9344  Quartz_HS32.3B_ASDFRc_AREF
+  12  SAND               13218  Sand_DWO-3-DEL2ar1_no_oil_ASDFRa_AREF
+  13  WET_SAND           13234  Sand_DWO-3-DEL2ar2_wet_noOil_ASDFRa_AREF
+  14  SNOW               13518  Melting_snow_mSnw01a_ASDFRa_AREF
+  15  CARBON_BLACK        2320  Carbon_Black_GDS68_ASDFRa_AREF
+  16  MALACHITE           6689  Malachite_HS254.1B_ASDFRb_AREF
+  17  LAZURITE           18886  Lazurite_GDS792_RussianPrem_ASDFRa_AREF
+  18  YELLOW_OCHRE       20810  Yellow_ochre_GDS794_Germany_ASDFRa_AREF
+  19  BURNT_SIENNA       18852  Italian_burnt_sienna_GDS812_ASDFRa_AREF
+  20  UMBER              18999  Natural_umber_GDS809_(raw)_ASDFRa_AREF
+  21  WHITE_COTTON       18587  Cotton_Fabric_GDS437_White_ASDFRa_AREF
+  22  LICHEN             21505  Lichen_Xanthoparmelia-1_ASDFRb_AREF
+  23  RUST               20024  Rusted_Tin_Can_GDS378_MV99-6_ASDFRa_AREF
+  24  CINDER_BLOCK       18548  Cinder_Block_GDS356_Lg_Grey_ASDFRa_AREF
+  25  QUARTZ_SAND         9302  Quartz_GDS74_Sand_Ottawa_BECKc_AREF
+  26  BASALT             13145  Pyroxene_Basalt_CU01-20A_ASDFRa_AREF
+  27  TUFF               12553  Hydrated_Volc_Tuff_CU01-4A_ASDFRc_AREF
+  28  GREEN_REED         21863  P.austr._DWO-3-DEL-2b_grn.a_ASDFRa_AREF
+  29  GERANIUM           21102  Flower_Geranium-1_Red-Orange_ASDFRa_AREF
+  30  PETUNIA            21120  Flower_Petunia-1_Pink_ASDFRa_AREF
+  31  PANSY              21111  Flower_Pansy-1_Yellow_ASDFRa_AREF

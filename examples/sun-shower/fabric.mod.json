@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "sun_shower_example",
+  "version": "1.0.0",
+  "name": "Sun Shower",
+  "environment": "client",
+  "entrypoints": { "spectralgi": ["example.SunShower"] },
+  "depends": { "spectralgi": "*", "java": ">=21" }
+}

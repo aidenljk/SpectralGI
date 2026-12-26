@@ -1,6 +1,8 @@
+import dev.spectralgi.BlockMaterial;
 import java.awt.image.BufferedImage;
 import java.io.*;
-import java.lang.reflect.*;
+import dev.spectralgi.Contacts;
+import dev.spectralgi.SceneSnapshot;
 import java.nio.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -13,30 +15,34 @@ import javax.imageio.ImageIO;
  * (SectionMesh layout: 4 x (position, uv, colour) + material word, 100 bytes), on the block atlas (colour + PBR) of a
  * scene captured in the game. Sprites are found in that atlas by their pixels. Replicates what the game does at
  * capture time: vanilla's face vertex order and UVs, face culling, fluid faces (inset .001), biome tints, material
- * words (Materials.classify), shared transmissive faces (Contacts) and the medium around emissive faces (EmitterMedia).
+ * words (BlockMaterial), shared transmissive faces (Contacts) and the medium around emissive faces (EmitterMedia).
  */
-final class Baker {
+final class Baker implements AutoCloseable {
     static final int QUAD = 100;
     final ZipFile jar;
     final int atlasW, atlasRows;
     final ByteBuffer atlas;
-    final Object reference;                 // the captured SceneSnapshot whose atlases are reused
+    final SceneSnapshot reference;                 // the captured SceneSnapshot whose atlases are reused
     final Map<String, int[]> sprites = new HashMap<>();      // sprite name -> x, y, w, h (atlas pixels)
     final Map<String, Boolean> spriteAlpha = new HashMap<>(); // has transparent texels
     int grass = 0x91BD59, foliage = 0x77AB2F, water = 0x3F76E4;
     final Set<String> warned = new HashSet<>();
 
-    Baker(Path clientJar, Path referenceScene) throws Exception {
+    Baker(Path clientJar, Path referenceScene) throws IOException {
+        reference = SceneSnapshot.load(referenceScene);
+        atlasW = reference.atlasW;
+        atlasRows = reference.atlasUvRows > 0 ? reference.atlasUvRows : reference.atlasH;
+        atlas = reference.atlas.duplicate().order(ByteOrder.nativeOrder());
         jar = new ZipFile(clientJar.toFile());
-        Class<?> ss = Class.forName("dev.spectralgi.SceneSnapshot");
-        Method load = ss.getDeclaredMethod("load", Path.class); load.setAccessible(true);
-        reference = load.invoke(null, referenceScene);
-        atlasW = (int) ss.getField("atlasW").get(reference);
-        int rows = (int) ss.getField("atlasUvRows").get(reference);
-        atlasRows = rows > 0 ? rows : (int) ss.getField("atlasH").get(reference);
-        atlas = ((ByteBuffer) ss.getField("atlas").get(reference)).duplicate().order(ByteOrder.nativeOrder());
-        findSprites();
+        try {
+            findSprites();
+        } catch (IOException | RuntimeException bad) {
+            close();
+            throw bad;
+        }
     }
+
+    @Override public void close() throws IOException { jar.close(); }
 
     // ------------------------------------------------------------------ atlas
     static int argb(BufferedImage im, int x, int y) {
@@ -53,7 +59,9 @@ final class Baker {
         long h = 1469598103934665603L;
         for (int y = 0; y < w; ++y) for (int x = 0; x < w; ++x) {
             int p = px.applyAsInt(x0 + x, y0 + y);
-            if ((p >>> 24) == 0) p = 0;
+            // Sodium can replace transparent leaf pixels with RGB padding
+            // and alpha 1/255. Their colour is undefined for sprite lookup.
+            if ((p >>> 24) <= 1) p = 0;
             h = (h ^ p) * 1099511628211L;
         }
         return h;
@@ -70,7 +78,8 @@ final class Baker {
             String n = e.getName();
             if (!n.startsWith("assets/minecraft/textures/block/") || !n.endsWith(".png")) continue;
             String name = n.substring(32, n.length() - 4);
-            BufferedImage im = ImageIO.read(jar.getInputStream(e));
+            BufferedImage im;
+            try (var stream = jar.getInputStream(e)) { im = ImageIO.read(stream); }
             int w = im.getWidth();
             if (w != 16 && w != 32) continue;
             int[] at = null;
@@ -328,6 +337,74 @@ final class Baker {
         return full;
     }
 
+    // The six boundary silhouettes of one state in world orientation.
+    // Represent a face with one bit per 1/16 by 1/16 cell. Opposite sides
+    // use the same two axes so a partial neighbour never hides a larger face.
+    private static final class Coverage {
+        final int[][] row = new int[6][16];
+        void include(float[] a, float[] b) {
+            int[] lo = new int[3], hi = new int[3];
+            for (int i = 0; i < 3; i++) {
+                lo[i] = Math.round(Math.min(a[i], b[i]) * 16);
+                hi[i] = Math.round(Math.max(a[i], b[i]) * 16);
+            }
+            for (int d = 0; d < 6; ++d) {
+                int n = d < 2 ? 1 : d < 4 ? 2 : 0;
+                if ((d & 1) == 0 ? lo[n] != 0 : hi[n] != 16) continue;
+                int x = (n + 1) % 3, y = (n + 2) % 3;
+                int mask = (1 << hi[x]) - (1 << lo[x]);
+                for (int v = lo[y]; v < hi[y]; ++v) row[d][v] |= mask;
+            }
+        }
+        boolean hides(int d, Coverage own) {
+            boolean surface = false;
+            for (int v = 0; v < 16; ++v) {
+                int span = own == null ? 0xffff : own.row[d][v];
+                if ((span & ~row[d ^ 1][v]) != 0) return false;
+                surface |= span != 0;
+            }
+            return surface;
+        }
+    }
+
+    private final Map<String, Coverage> coverage = new HashMap<>();
+
+    private Coverage partial(String state) throws IOException {
+        if (coverage.containsKey(state)) return coverage.get(state);
+        String name = Voxel.base(state);
+        Coverage c = null;
+        // For these shapes the culling volume is the union of unrotated
+        // model boxes. Keep the face for unsupported or non-solid volumes.
+        if (name.endsWith("_slab") || name.endsWith("_stairs") || name.endsWith("_carpet")
+                || name.equals("snow") || name.equals("farmland") || name.equals("dirt_path")) {
+            c = new Coverage();
+            for (Part part : parts(state, 0)) for (Element el : model(part.model()).elements()) {
+                float[] a = el.from(), b = el.to();
+                if (el.axis() != null || a[0] < 0 || a[1] < 0 || a[2] < 0 || b[0] > 16 || b[1] > 16 || b[2] > 16)
+                    continue;
+                c.include(rotateBlock(new float[]{a[0]/16, a[1]/16, a[2]/16}, part.x(), part.y()),
+                        rotateBlock(new float[]{b[0]/16, b[1]/16, b[2]/16}, part.x(), part.y()));
+            }
+        }
+        coverage.put(state, c);
+        return c;
+    }
+
+    // The first corner's new face index is the number of quarter turns
+    // that restore the world-space UV basis. Rotate the explicit UV rectangle
+    // too, including cropped and mirrored textures on partial blocks.
+    private static int uvTurns(int dir, Part part) {
+        if (!part.uvlock() || (part.x() == 0 && part.y() == 0)) return 0;
+        int[] c = CORNERS[dir][0];
+        float[] point = rotateBlock(new float[]{c[0], c[1], c[2]}, part.x(), part.y());
+        int face = rotateDir(dir, part.x(), part.y());
+        for (int i = 0; i < 4; i++) {
+            int[] to = CORNERS[face][i];
+            if (point[0] == to[0] && point[1] == to[1] && point[2] == to[2]) return i;
+        }
+        throw new IllegalArgumentException("Non-orthogonal model rotation");
+    }
+
     int tintOf(String name) {
         if (name.equals("birch_leaves")) return 0x80A755;
         if (name.equals("spruce_leaves")) return 0x619961;
@@ -341,43 +418,15 @@ final class Baker {
         return grass;   // grass_block, short_grass, fern, tall grass, sugar cane, ...
     }
 
-    /** Materials.classify (dev.spectralgi), by sprite name; leaves: -1 */
-    static int classify(String name) {
-        if (name.endsWith("_leaves")) return -1;
-        if (name.startsWith("water_")) return 3;
-        if (name.equals("glass") || name.equals("glass_pane_top")) return 1;
-        if (name.equals("tinted_glass")) return 0x53505e02;
-        if (name.equals("ice") || name.startsWith("frosted_ice")) return 6;
-        if (name.equals("slime_block") || name.startsWith("honey_block")) return 7;
-        int marker = name.indexOf("_stained_glass");
-        if (marker > 0) {
-            Integer c = DYE.get(name.substring(0, marker));
-            return ((c == null ? 0xF9FFFE : c) & 0xffffff) << 8 | 2;
-        }
-        return switch (name) {
-            case "glowstone", "sea_lantern", "redstone_lamp_on", "beacon" -> emitter(5, false);
-            case "shroomlight" -> emitter(4.5f, false);
-            case "lava_still", "lava_flow" -> emitter(3.5f, false);
-            case "torch", "wall_torch" -> emitter(32, true);
-            case "soul_torch" -> emitter(20, true);
-            case "redstone_torch" -> emitter(8, true);
-            case "lantern" -> emitter(14, true);
-            case "soul_lantern" -> emitter(9, true);
-            case "end_rod" -> emitter(12, true);
-            case "fire_0", "fire_1", "campfire_fire" -> emitter(10, true);
-            case "soul_fire_0", "soul_fire_1", "soul_campfire_fire" -> emitter(7, true);
-            case "jack_o_lantern" -> emitter(10, true);
-            case "magma" -> emitter(2, true);
-            default -> name.endsWith("_froglight_top") || name.endsWith("_froglight_side") ? emitter(5, false) : 0;
-        };
+    private record Material(int solid, int cutout) {
+        Material(String name) { this(BlockMaterial.vanilla(name, false), BlockMaterial.vanilla(name, true)); }
     }
-    private static int emitter(float scale, boolean masked) { return 5 | Math.clamp(Math.round(scale * 4), 1, 255) << 8 | (masked ? 1 << 16 : 0); }
-    /** DyeColor.getEntityColor() */
-    static final Map<String, Integer> DYE = Map.ofEntries(Map.entry("white", 0xF9FFFE), Map.entry("orange", 0xF9801D),
-            Map.entry("magenta", 0xC74EBD), Map.entry("light_blue", 0x3AB3DA), Map.entry("yellow", 0xFED83D), Map.entry("lime", 0x80C71F),
-            Map.entry("pink", 0xF38BAA), Map.entry("gray", 0x474F52), Map.entry("light_gray", 0x9D9D97), Map.entry("cyan", 0x169C9C),
-            Map.entry("purple", 0x8932B8), Map.entry("blue", 0x3C44AA), Map.entry("brown", 0x835432), Map.entry("green", 0x5E7C16),
-            Map.entry("red", 0xB02E26), Map.entry("black", 0x1D1D21));
+    private final Map<String, Material> materials = new HashMap<>();
+
+    private int classify(String sprite, boolean cutout) {
+        Material material = materials.computeIfAbsent(sprite, Material::new);
+        return cutout ? material.cutout() : material.solid();
+    }
 
     // ------------------------------------------------------------------ baking
     /** quads per section key (sx, sy, sz) */
@@ -406,6 +455,18 @@ final class Baker {
         return new float[]{(s[0] + u / 16f * s[2]) / atlasW, (s[1] + v / 16f * s[3]) / atlasRows};
     }
 
+    private CapturedTints recorded;
+
+    void bakeCommands(Voxel world) throws IOException {
+        recorded = new CapturedTints(reference);
+        try { bake(world); }
+        finally { recorded = null; }
+    }
+
+    private int waterColor(int x, int y, int z) {
+        return recorded == null ? water : recorded.sample(x, y, z, null, water);
+    }
+
     void bake(Voxel world) throws IOException {
         sections.clear(); quadCount = 0;
         for (var e : world.blocks.entrySet()) {
@@ -418,7 +479,7 @@ final class Baker {
             long seed = (x * 3129871L) ^ (z * 116129781L) ^ y;
             seed = seed * seed * 42317861L + seed * 11L;
             boolean waterlogged = wet(state);
-            for (Part p : parts(state, seed)) bakePart(world, x, y, z, name, p);
+            for (Part p : parts(state, seed)) bakePart(world, x, y, z, name, state, p);
             if (waterlogged) water(world, x, y, z);
         }
     }
@@ -446,7 +507,7 @@ final class Baker {
         return b.append(']').toString();
     }
 
-    private void bakePart(Voxel w, int x, int y, int z, String name, Part part) throws IOException {
+    private void bakePart(Voxel w, int x, int y, int z, String name, String state, Part part) throws IOException {
         Model m = model(part.model());
         boolean cutout = false;
         for (Element el : m.elements()) for (Face f : el.faces().values()) { String s = resolve(m, f.texture()); if (s != null && Boolean.TRUE.equals(spriteAlpha.get(s))) cutout = true; }
@@ -464,6 +525,8 @@ final class Baker {
                     if (n != null) {
                         String nb = Voxel.base(n);
                         if (opaque(n)) continue;
+                        Coverage neighbour = partial(n);
+                        if (neighbour != null && neighbour.hides(cd, partial(state))) continue;
                         if (nb.equals(name) && (TRANSLUCENT_SAME.contains(name) || name.endsWith("stained_glass"))) continue;
                     }
                 }
@@ -476,24 +539,26 @@ final class Baker {
                 }
                 float[] r = face.uv() != null ? face.uv() : defaultUv(dir, el.from(), el.to());
                 int rot = face.rotation();
-                if (part.uvlock() && (part.x() != 0 || part.y() != 0)) {   // world-aligned UVs of the rotated face
-                    int fd = rotateDir(dir, part.x(), part.y());
-                    float[] lo = {16, 16, 16}, hi = {0, 0, 0};
-                    for (float[] p : pos) for (int a = 0; a < 3; ++a) { lo[a] = Math.min(lo[a], p[a] * 16); hi[a] = Math.max(hi[a], p[a] * 16); }
-                    r = defaultUv(fd, lo, hi); rot = 0;
-                }
+                int turns = uvTurns(dir, part);
                 // vanilla BakedQuadFactory: the face's UVs move towards their centre by the sprite's frame delta
                 // (4 / the atlas size in pixels), against bleeding across the sprite border
                 float shrink = 4f / Math.max(atlasW, atlasRows), cu0 = (r[0] + r[2]) / 2, cv0 = (r[1] + r[3]) / 2;
                 r = new float[]{r[0] + (cu0 - r[0]) * shrink, r[1] + (cv0 - r[1]) * shrink, r[2] + (cu0 - r[2]) * shrink, r[3] + (cv0 - r[3]) * shrink};
                 float[][] corner = {{r[0], r[1]}, {r[0], r[3]}, {r[2], r[3]}, {r[2], r[1]}};
                 float[][] uv = new float[4][];
-                for (int v = 0; v < 4; ++v) { float[] cu = corner[(v + rot / 90) % 4]; uv[v] = atlasUv(sprite, cu[0], cu[1]); }
+                for (int v = 0; v < 4; ++v) {
+                    float[] cu = corner[(v + rot / 90) % 4];
+                    float u = cu[0], t = cu[1];
+                    for (int i = 0; i < turns; ++i) {
+                        float old = u; u = t; t = 16 - old;
+                    }
+                    uv[v] = atlasUv(sprite, u, t);
+                }
                 int tint = face.tint() >= 0 ? tintOf(name) : 0xFFFFFF;
+                if (face.tint() >= 0 && recorded != null)
+                    tint = recorded.sample(x, y, z, sprites.get(sprite), tint);
                 int colourTint = (tint >> 16 & 255) | (tint & 0xff00) | (tint & 255) << 16;   // r | g << 8 | b << 16
-                int material = classify(sprite);
-                if (material == -1) material = nonSolid ? 4 | 1 << 8 : 0;
-                else if (material == 0) material = nonSolid ? 4 : 0;
+                int material = classify(sprite, nonSolid);
                 int kind = material & 255;
                 int alphas = kind == 5 ? emitterMedium(w, x, y, z, pos) : 0xffffffff;
                 emit(x, y, z, pos, uv, colourTint, alphas, material);
@@ -529,7 +594,7 @@ final class Baker {
         if (!wet) return 0;
         double h = isWater(w, px, py + 1, pz) ? 1 : 8 / 9.0;
         if (cy >= py + h) return 0;
-        int word = 3 | (water & 0xFFFFFF) << 8;
+        int word = 3 | (waterColor(px, py, pz) & 0xFFFFFF) << 8;
         return word;   // byte v of the word goes to vertex v's alpha
     }
 
@@ -541,7 +606,7 @@ final class Baker {
         return s != null && (Voxel.base(s).equals("water") || wet(s));
     }
 
-    private void water(Voxel w, int x, int y, int z) throws IOException { fluid(w, x, y, z, "water", "water_still", "water_flow", water); }
+    private void water(Voxel w, int x, int y, int z) throws IOException { fluid(w, x, y, z, "water", "water_still", "water_flow", waterColor(x, y, z)); }
 
     /** FluidRenderer for a source block: top at 8/9 (1 under more fluid), faces inset by .001, still sprite on top */
     private void fluid(Voxel w, int x, int y, int z, String kindName, String still, String flow, int tint) throws IOException {
@@ -554,7 +619,7 @@ final class Baker {
         };
         float h = same.test(1) ? 1f : 8f / 9f;
         int colourTint = (tint >> 16 & 255) | (tint & 0xff00) | (tint & 255) << 16;
-        int material = classify(still);
+        int material = classify(still, false);
         if (waterKind) material = 3 | ((tint >> 16 & 255) << 16 | (tint & 0xff00) | (tint & 255)) << 8;
         int alphas = waterKind ? 0xffffffff : 0;
         for (int d = 0; d < 6; ++d) {
@@ -583,55 +648,63 @@ final class Baker {
 
     // ------------------------------------------------------------------ scene
     /** the sections with Contacts marks (shared transmissive faces), as SceneSnapshot.Section records */
-    List<Object> sectionRecords() throws Exception {
-        Class<?> contacts = Class.forName("dev.spectralgi.Contacts"), indexC = Class.forName("dev.spectralgi.Contacts$Index");
-        Method add = contacts.getMethod("add", indexC, ByteBuffer.class, int.class, int.class);
-        Method mark = contacts.getMethod("mark", ByteBuffer.class, indexC, indexC.arrayType());
-        Constructor<?> newIndex = indexC.getDeclaredConstructor(); newIndex.setAccessible(true);
+    List<SceneSnapshot.Section> sectionRecords() {
         Map<Long, ByteBuffer> bufs = new HashMap<>();
-        Map<Long, Object> idx = new HashMap<>();
+        Map<Long, Contacts.Index> idx = new HashMap<>();
         for (var e : sections.entrySet()) {
-            byte[] bytes = e.getValue().toByteArray();
-            ByteBuffer b = ByteBuffer.allocateDirect(bytes.length).order(ByteOrder.nativeOrder());
-            b.put(bytes).flip();
+            ByteBuffer b = ByteBuffer.allocateDirect(e.getValue().size()).order(ByteOrder.nativeOrder());
+            b.put(e.getValue().toByteArray()).flip();
             bufs.put(e.getKey(), b);
-            Object index = newIndex.newInstance();
-            add.invoke(null, index, b.duplicate().order(ByteOrder.nativeOrder()), bytes.length / QUAD, 0);
+            var index = new Contacts.Index();
+            Contacts.add(index, b.duplicate().order(ByteOrder.nativeOrder()), b.remaining() / QUAD, 0);
             idx.put(e.getKey(), index);
         }
-        Class<?> sectionC = Class.forName("dev.spectralgi.SceneSnapshot$Section");
-        Constructor<?> rec = sectionC.getDeclaredConstructor(int.class, int.class, int.class, int.class, ByteBuffer.class);
-        List<Object> out = new ArrayList<>();
-        int[][] side = {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}};
+        List<SceneSnapshot.Section> out = new ArrayList<>();
+        int[][] sides = {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}};
         for (var e : bufs.entrySet()) {
             long k = e.getKey();
             int sx = Voxel.kx(k), sy = Voxel.ky(k), sz = Voxel.kz(k);
-            Object around = java.lang.reflect.Array.newInstance(indexC, 6);
-            for (int s = 0; s < 6; ++s) java.lang.reflect.Array.set(around, s, idx.get(sectionKey(sx + side[s][0], sy + side[s][1], sz + side[s][2])));
+            var around = new Contacts.Index[6];
+            for (int i = 0; i < sides.length; ++i) {
+                int[] side = sides[i];
+                around[i] = idx.get(sectionKey(sx + side[0], sy + side[1], sz + side[2]));
+            }
             ByteBuffer b = e.getValue();
-            mark.invoke(null, b.duplicate().order(ByteOrder.nativeOrder()).position(0), idx.get(k), around);
-            out.add(rec.newInstance(sx, sy, sz, b.capacity() / QUAD, b));
+            Contacts.mark(b, idx.get(k), around);
+            out.add(new SceneSnapshot.Section(sx, sy, sz, b.remaining() / QUAD, b));
         }
         return out;
     }
 
-    /** a SceneSnapshot with the reference's atlases, these sections and the given camera block / exposure */
-    Object snapshot(float[] camera, float exposure, int width, int height) throws Exception {
-        Class<?> ss = Class.forName("dev.spectralgi.SceneSnapshot");
-        Object s = ss.getDeclaredConstructor().newInstance();
-        System.arraycopy(camera, 0, (float[]) ss.getField("camera").get(s), 0, 32);
-        ss.getField("originX").set(s, 0.0); ss.getField("originZ").set(s, 0.0);
-        ss.getField("exposure").set(s, exposure);
-        ss.getField("width").set(s, width); ss.getField("height").set(s, height);
-        for (String f : new String[]{"atlasW", "atlasH", "pbrW", "pbrH", "atlasUvRows"}) ss.getField(f).set(s, ss.getField(f).get(reference));
-        for (String f : new String[]{"atlas", "spec", "normal"}) ss.getField(f).set(s, ss.getField(f).get(reference));
-        @SuppressWarnings("unchecked") List<Object> list = (List<Object>) ss.getField("sections").get(s);
-        list.addAll(sectionRecords());
+    /** An absolute-coordinate showcase scene. Only the atlas is shared with the reference. */
+    SceneSnapshot snapshot(float[] camera, float exposure, int width, int height) {
+        var s = new SceneSnapshot();
+        s.camera = camera.clone();
+        s.exposure = exposure;
+        s.width = width;
+        s.height = height;
+        s.atlasW = reference.atlasW;
+        s.atlasH = reference.atlasH;
+        s.atlasUvRows = reference.atlasUvRows;
+        s.pbrW = reference.pbrW;
+        s.pbrH = reference.pbrH;
+        s.atlas = reference.atlas;
+        s.spec = reference.spec;
+        s.normal = reference.normal;
+        s.sections.addAll(sectionRecords());
         return s;
     }
 
-    static void save(Object snapshot, Path file) throws Exception {
-        Method save = snapshot.getClass().getMethod("save", Path.class);
-        save.invoke(snapshot, file);
+    /** Replay a build script at its recorded pose, including the floating origin and weather. */
+    SceneSnapshot replay() {
+        var s = snapshot(reference.camera, reference.exposure, reference.width, reference.height);
+        s.originX = reference.originX;
+        s.originZ = reference.originZ;
+        s.cameraMedium = reference.cameraMedium;
+        s.hdri = reference.hdri;
+        s.hdriW = reference.hdriW;
+        s.hdriH = reference.hdriH;
+        s.fitLandscape();
+        return s;
     }
 }

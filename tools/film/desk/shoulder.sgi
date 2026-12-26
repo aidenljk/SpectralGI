@@ -1,0 +1,5 @@
+spectralgi 1
+# A neutral shoulder above display white. Preserve the sign and hue of the input.
+let peak = max(1.0, max(value.r, max(value.g, value.b)))
+let mapped = 1.0 + 0.38 * log(1.0 + (peak - 1.0) / 0.38)
+post = value * (mapped / peak)

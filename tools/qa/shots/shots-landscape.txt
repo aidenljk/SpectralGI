@@ -1,0 +1,5 @@
+day|4300|tp @s 988.5 116 835.5 270 -5;weather clear 10000;tick freeze|12
+high|3400|tp @s 988.5 292 835.5 270 27|6
+coast|3400|tp @s 988.5 234 835.5 265 17|5
+morning|23200|tp @s 988.5 112 835.5 270 -5|5
+release|3400|tick unfreeze;tp @s 988.5 116 835.5 270 10|4

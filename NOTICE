@@ -3,9 +3,24 @@ Copyright 2026 The SpectralGI Authors
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
-This repository contains source code only. Release builds of the mod bundle
-third-party runtime libraries that keep their own licenses and are not covered
-by the Apache License of this project:
+Spectral data have their own terms. See the attribution and conversion notes
+in src/main/resources/assets/spectralgi/ and tools/materials/README.md.
+
+  * The CIE standard observer and adapted numerical tables are CC BY-SA
+    4.0. See observer.txt. The optional CIE lamp packs in examples/packs/
+    carry their own citations and CC BY-SA 4.0 notices.
+  * The lunar surface uses NASA SVS CGI Moon Kit data from LROC and LOLA.
+    See lunar.txt for credits, processing and NIST irradiance measurements.
+  * The HYG 4.1 star catalogue subset is CC BY-SA 4.0. See stars.txt.
+  * Diffuse starlight uses NASA SVS Deep Star Maps 2020 by Ernie Wright.
+    See galaxy.txt for credits and the conversion model.
+  * The solar spectrum and ozone absorption tables are CC BY 4.0.
+    See daylight.txt for the authors, sources and changes.
+  * The USGS spectra and refractiveindex.info data are CC0 1.0.
+    See pigments.txt and tools/materials/README.md respectively.
+
+Release builds of the mod bundle third-party runtime libraries that keep
+their own licenses.
 
   * NVIDIA DLSS Ray Reconstruction (nvngx_dlssd.dll) and the NGX SDK loader
     linked into ngxbridge.dll - NVIDIA RTX SDKs License.

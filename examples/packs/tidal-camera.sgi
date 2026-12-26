@@ -1,0 +1,11 @@
+spectralgi 1
+# Optional display transform. The linear film always keeps the transport color.
+# In air, soften cyan only along short liquid paths, including through glass.
+# Zero (dry) and -1 (no recorded guide) leave the source exactly alone.
+let cast = (min(value.g,value.b)-value.r)/max(.03,luma(value))
+let shoal = smoothstep(.06,.65,water_path)*(1-smoothstep(2.5,5.5,water_path))
+let air = shoal*(1-underwater)*(.26-.08*saturate(moonlight))*smoothstep(.05,.4,cast)
+# Below water, use a partial white balance. Reduce the gain when looking up
+# through the sky window. The direction is stable across camera jitter.
+let dive = underwater*(1-.72*smoothstep(.56,.82,view_ray.y))
+post = mix(value,luma(value),air)*mix(1,vec3(1.52,1.02,.89),dive)

@@ -80,6 +80,44 @@ final class ShaderPack {
         return out;
     }
 
+    /** What will be rendered, independent of directory, zip order and timestamps.
+     * Expanded sources can exceed writeUTF's 64 KiB limit. Frame the long fields explicitly. */
+    String fingerprint(boolean full, float strength, String selection) throws IOException {
+        var digest = SceneSnapshot.digest();
+        try (var out = new java.io.DataOutputStream(
+                new java.security.DigestOutputStream(java.io.OutputStream.nullOutputStream(), digest))) {
+            out.writeUTF("offline-post-v1");
+            out.writeUTF(name);
+            out.writeBoolean(full);
+            out.writeFloat(strength);
+            out.writeUTF(selection);
+            out.writeInt(noiseResolution);
+            out.writeUTF(java.util.Arrays.toString(formats));
+            out.writeUTF(java.util.Arrays.toString(persistent));
+            out.writeUTF(java.util.Arrays.toString(mipmapped));
+            out.writeUTF(java.util.Arrays.deepToString(clearColors));
+            out.writeInt(passes.size());
+            for (Pass p : passes) {
+                out.writeUTF(p.name);
+                out.writeUTF(java.util.Arrays.toString(p.drawBuffers));
+                out.writeFloat(p.scale);
+                out.writeFloat(p.offsetX);
+                out.writeFloat(p.offsetY);
+                for (String source : List.of(p.vertex, p.fragment, p.active)) {
+                    byte[] code = source.getBytes(StandardCharsets.UTF_8);
+                    out.writeInt(code.length);
+                    out.write(code);
+                }
+            }
+            for (var entry : new java.util.TreeMap<>(customTextures).entrySet()) {
+                out.writeUTF(entry.getKey());
+                out.writeInt(entry.getValue().length);
+                out.write(entry.getValue());
+            }
+        }
+        return java.util.HexFormat.of().formatHex(digest.digest());
+    }
+
     // ---- file access (folder or zip; the zip may hold the pack in a sub-folder)
     private interface Source extends AutoCloseable { byte[] read(String path) throws IOException; @Override void close(); }
 
@@ -118,8 +156,13 @@ final class ShaderPack {
 
     // ---- loading
     static ShaderPack load(String packName, int dimension) throws IOException {
-        Path pack = directory().resolve(packName).normalize();
-        if (!pack.startsWith(directory())) throw new IOException("invalid shader pack name");
+        return load(directory(), packName, dimension);
+    }
+
+    static ShaderPack load(Path root, String packName, int dimension) throws IOException {
+        root = root.toAbsolutePath().normalize();
+        Path pack = root.resolve(packName).normalize();
+        if (!pack.startsWith(root)) throw new IOException("invalid shader pack name");
         try (Source src = open(pack)) { return new ShaderPack(packName, src, dimension); }
     }
 
@@ -180,8 +223,16 @@ final class ShaderPack {
             String sc = props.getProperty("scale." + program);
             if (sc != null) {
                 String[] f = sc.trim().split("\\s+");
-                try { scale = Float.parseFloat(f[0]); if (f.length >= 3) { ox = Float.parseFloat(f[1]); oy = Float.parseFloat(f[2]); } }
-                catch (NumberFormatException e) { notes.add("scale." + program + " not understood"); }
+                try {
+                    if (f.length != 1 && f.length != 3) throw new NumberFormatException();
+                    scale = Float.parseFloat(f[0]);
+                    if (f.length == 3) { ox = Float.parseFloat(f[1]); oy = Float.parseFloat(f[2]); }
+                    if (!(scale > 0 && scale <= 1) || !Float.isFinite(ox) || !Float.isFinite(oy))
+                        throw new NumberFormatException();
+                } catch (NumberFormatException e) {
+                    scale = 1; ox = oy = 0;
+                    notes.add("scale." + program + " not understood");
+                }
             }
             String vsh = sources.get(program + "#v");
             passes.add(new Pass(program, transformVertex(vsh == null ? DEFAULT_VERTEX : vsh), transformFragment(fsh, draw.length), draw, isFinal, scale, ox, oy,
@@ -317,24 +368,38 @@ final class ShaderPack {
 
     /** The last DRAWBUFFERS / RENDERTARGETS directive; without one, the gl_FragData indices used (OptiFine's default). */
     private static int[] drawBuffers(String fsh) {
-        int[] found = null;
+        String value = null;
+        int last = -1;
+        boolean decimal = false;
         Matcher m = DRAWBUFFERS.matcher(fsh);
-        while (m.find()) {
-            String d = m.group(1);
-            found = new int[d.length()];
-            for (int i = 0; i < d.length(); ++i) found[i] = Character.digit(d.charAt(i), 16);
-        }
+        while (m.find()) { value = m.group(1); last = m.start(); }
         m = RENDERTARGETS.matcher(fsh);
-        while (m.find()) {
-            String[] f = m.group(1).trim().split("\\s*,\\s*");
-            found = new int[f.length];
-            for (int i = 0; i < f.length; ++i) found[i] = Integer.parseInt(f[i].trim());
-        }
-        if (found != null) return found;
-        int max = 0;
-        Matcher d = Pattern.compile("gl_FragData\\s*\\[\\s*(\\d+)\\s*\\]").matcher(fsh);
-        while (d.find()) max = Math.max(max, Integer.parseInt(d.group(1)) + 1);
-        int n = Math.max(1, max);
+        while (m.find()) if (m.start() > last) { value = m.group(1); decimal = true; }
+
+        // A malformed output invalidates this stage only. Bound the allocation even
+        // if an untrusted pack declares a gigantic gl_FragData index.
+        int n = 1;
+        try {
+            if (value != null) {
+                if (decimal) {
+                    String[] fields = value.trim().split(",", 17);
+                    if (fields.length > 16) return new int[]{16};
+                    int[] targets = new int[fields.length];
+                    for (int i = 0; i < targets.length; ++i) targets[i] = Integer.parseInt(fields[i].trim());
+                    return targets;
+                }
+                if (value.length() > 16) return new int[]{16};
+                int[] targets = new int[value.length()];
+                for (int i = 0; i < targets.length; ++i) targets[i] = Character.digit(value.charAt(i), 16);
+                return targets;
+            }
+            Matcher d = Pattern.compile("gl_FragData\\s*\\[\\s*(\\d+)\\s*\\]").matcher(fsh);
+            while (d.find()) {
+                int index = Integer.parseInt(d.group(1));
+                if (index >= 16) return new int[]{16};
+                n = Math.max(n, index + 1);
+            }
+        } catch (NumberFormatException e) { return new int[]{16}; }
         int[] r = new int[n];
         for (int i = 0; i < n; ++i) r[i] = i;
         return r;

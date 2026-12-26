@@ -70,3 +70,127 @@ for checking. Needs node with playwright-core (`NODE`, `NODE_PATH`) and Chrome (
 
 Every conversion from RGB to YUV in `cut.py` names BT.709. ffmpeg's default is BT.601; a file converted that way and
 tagged BT.709 plays with greens about 12% too dark and reds too strong (measured on flat patches).
+
+### Checking a take
+
+The director accepts `out png`, `out video`, `out both` or `out none`
+(timings and scripted actions only). A leading `#` or a trailing `#` followed
+by whitespace starts a comment. Tags such as `#minecraft:logs` and quoted
+command arguments are preserved. Use a single component for shot and
+snapshot names. The script is parsed before any of its commands run.
+
+After a `player` teleport with absolute X and Z, setup waits for the
+destination chunk and eight neighbours in the selected dimension before
+sending the next command. This covers a nearby build that crosses a seam.
+For a more distant prop, put `loaded X Z` before its `run` command.
+It waits for that specific column within the loaded area. A timeout
+after 60 seconds fails the take before the next operation. Relative
+teleports keep command order without an automatic destination check.
+Use a bare vanilla name or a namespaced ID with `dimension`.
+During a take the local spectator operating the camera is excluded from
+live geometry and snapshots. A visible third-person player is still an actor.
+
+`at 0.5 find stone 18` counts matching blocks in loaded sections inside a
+sphere of radius 18 centred at the player's block. The log lists the closest
+16 positions, including ties in scan order. A zero radius inspects just the
+player's block. Omit the radius for 96 blocks. `caverns` scouts floors at
+depth, so its radius is horizontal. It scores floors up to Y=55 with
+five through forty clear blocks below a solid roof. A roof can lie
+above the floor search range. `map [RADIUS]` and `floor [RADIUS]` write
+a square surface or underground plan into the take directory. The
+defaults are 24 and 20. These searches only inspect loaded chunks.
+The plans clip extreme radii to the client view envelope. The player
+is `@`, missing chunks are `?`, lava is `!` and water is `~`.
+Digits and letters report levels relative to the player's feet,
+with `0` on the same level, `1` one above and `a` one below. The
+second grid in `floor.txt` reports headroom, with `+` for ten or more.
+
+`set heightFog 0.008,64,4,0.65` puts a layer over the water in both live
+walks. The arguments are base extinction per block, absolute base Y, scale
+height and the Henyey–Greenstein mean cosine. Keep them in a single token.
+`set heightFog off` clears the layer for this take. The next take uses
+the game settings unless it supplies an override. Snapshots retain the
+effective values.
+
+`set fogVolumes 4,63.5,9,2.4,.9,1.6,.08|6,64,9,2,1,2,.04` sets two
+[local clouds of droplets](../../docs/extensions.md). Each group has the
+centre in world coordinates, the X/Y/Z radii and peak extinction per block.
+Keep the groups in one token. Use `set fogVolumes off` to clear this take's
+list. Extensions run afterward and can still add their own puffs.
+
+`set cloudIce 0.5` switches the volumetric layer to ice with half its
+extinction from smooth crystals. Use `set cloudIce 0` for rough ice and
+`set cloudIce off` to return to the liquid radius. Like other weather
+settings, this selection carries over to the next take in the same game.
+
+The encoder accepts one fixed framebuffer size. The final video replaces
+the previous take after all frames arrive and FFmpeg exits successfully.
+Look for `done/NAME.shot` on success, `.shot.rejected` for a parse error
+and `.shot.failed` for a recording failure. In the last case inspect
+`control/film.log` and the shot's `ffmpeg.log` before retrying. PNG frames,
+snapshots and logs can already exist if a later frame fails. A previous
+MKV by itself does not establish that the latest recording succeeded.
+
+### Reproducible spectrum settings
+
+Use `set spectrum full`, `balanced`, `fast` or `rgb` in a shot. The same setting
+works after `at SECONDS`. It applies to the next render and expires at the end of
+the shot, including on a recording failure. A graphics pack that requires a
+spectral walk still takes precedence over `rgb`. Reference rendering always
+uses the full walk when spectral transport is active.
+
+Use `set reference on` for a progressively accumulated take. `at 2 set
+reference off` switches back two seconds into the shot. The previous
+reference setting returns after the take, including on failure. The last column
+of `frames.csv`, `reference_spp`, reports the number of accumulated
+samples for each reference frame. Other frames have zero in this column.
+A static take can change `ev` and `exposure` without losing its average.
+Lighting edits, changed geometry, camera motion and resolution changes
+restart the average. Preroll can contribute samples before frame zero.
+
+The `settle S` wait starts after setup. The number of resident sections
+must stay stable for S seconds and the upload queues must drain. A single
+off-screen edit still needs to finish. Its rebuild cooldown alone no longer
+restarts the entire wait. The director logs a warning if the scene has not
+settled after 120 seconds. During this wait only, `-Dspectralgi.filmLoadScale=N`
+(default 5, range 1–8) scales secondary submissions and upload budgets.
+The limits are 48 submissions and 32 uploads per frame. Zero secondary
+builds still means disabled. Use 1 to retain normal gameplay budgets.
+Pre-roll and recording always use normal budgets.
+
+A `snapshot` is saved after rendering its target frame. At 24 fps,
+`at 0.25 snapshot wake 10` captures frame 6 and requests 10 chunks
+around the player. The first frame at or after the requested time wins.
+Negative times use preroll. A time-zero still always uses recorded frame
+0, including with zero preroll. In `film.log` each saved scene lists the
+actual script time and the frame number or preroll status.
+
+The last column of `frames.csv` reports the transport mask passed to the
+renderer for that frame (zero if no traced frame was presented). Check bit
+1024 for a spectral walk. The `flags` and `cache` fields in `summary.txt`
+describe requested settings. The final `transport` field records the last
+render, including overrides. Use `quit` to end a batch after its last shot.
+
+### Checking a finished camera take
+
+From the repository root, supply the completed script in `control/done`.
+The audit loads its stills and scene files, checks the frame times and
+compares each recorded snapshot position to the matching CSV row. A
+negative timestamp has no video row, so the audit only loads that scene.
+Use a camera rail with view bobbing off to check positions.
+
+```powershell
+$jar = "build/libs/spectralgi-0.5.0.jar"
+javac --release 21 -proc:none -cp $jar -d build/shot-tests tests/DirectedCaptureTest.java
+java -Dfps=24 -Dtransport=1037 -cp "build/shot-tests;$jar" dev.spectralgi.DirectedCaptureTest $completedScript
+```
+
+The example tests full wavelength transport with GI, dispersion and a
+denoiser enabled. Omit `-Dtransport` for mixed-mode takes. The tolerance
+defaults to 0.001 blocks, accounting for three-decimal CSV coordinates.
+The audit also compares exposure and the camera's forward direction on each
+snapshot. Set `-DcameraTolerance` in blocks and `-DangleTolerance` in degrees
+(default 0.01) for intentional view motion. Add `-Ddisplay=true` to require
+a recorded daylight grade and haze settings for `live --look captured`.
+The video check covers the file and encoder status. Use FFprobe when
+validating the decoded frame count.

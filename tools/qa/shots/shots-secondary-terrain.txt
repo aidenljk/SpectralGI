@@ -1,0 +1,6 @@
+plate|4100|tp @s 1060.52 82.2 818.48 270 6;gamerule randomTickSpeed 0;fill 1052 80 810 1080 92 838 air;fill 1063 82 817 1063 84 819 glass;fill 1068 81 817 1068 82 817 red_concrete;fill 1068 81 819 1068 82 819 blue_concrete;tick freeze|22
+wall|4100|fill 1025 86 816 1025 102 831 red_concrete replace air|4
+gone|4100|fill 1025 86 816 1025 102 831 air replace red_concrete|4
+mirror|4100|tp @s 1062.94 82.2 818.48 90 6|4
+return|4100|tp @s 1060.52 82.2 818.48 270 6|4
+reset|3400|tick unfreeze;gamerule randomTickSpeed 3;tp @s 1059.9 81.75 820.9 300 4|5

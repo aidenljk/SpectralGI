@@ -1,0 +1,9 @@
+spectralgi 1
+# A glacial lake with fine suspended particles. Coefficients are in inverse blocks.
+# An artistic example. Retain the natural absorption and the water's dispersion.
+let silt = .055 * (550/lambda)
+water = value + vec3(.013,silt,0)
+phase = .86
+index = value + vec3(.0003,0,0)
+# Reduce windward rain glare but keep gaps between clouds bright.
+key = value * (1 - .08*rain)

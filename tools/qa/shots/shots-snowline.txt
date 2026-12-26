@@ -1,0 +1,8 @@
+# Use -FreshWorld with the dedicated coast QA world. The camera looks east.
+sun|2100|tp @s 1060.5 64.3 824.0 270 6;weather clear 10000|8
+pier|11500|gamerule doTileDrops false;fill 1059 63 822 1073 63 825 minecraft:spruce_planks;fill 1061 64 822 1072 64 822 minecraft:dark_oak_fence;fill 1061 64 825 1072 64 825 minecraft:dark_oak_fence;fill 1063 62 822 1063 65 822 minecraft:spruce_log;fill 1063 62 825 1063 65 825 minecraft:spruce_log;setblock 1063 66 822 minecraft:lantern;setblock 1063 66 825 minecraft:lantern;fill 1070 62 822 1070 64 822 minecraft:dark_oak_log;fill 1070 62 825 1070 64 825 minecraft:dark_oak_log;setblock 1070 65 822 minecraft:lantern;setblock 1070 65 825 minecraft:lantern;gamerule doTileDrops true;tp @s 1060.5 64.08 824.0 270 6|8
+border|11800|fillbiome 1040 44 800 1087 87 811 minecraft:snowy_plains;fillbiome 1040 44 812 1087 87 823 minecraft:snowy_plains;fillbiome 1040 44 824 1087 87 835 minecraft:river;fillbiome 1040 44 836 1087 87 847 minecraft:river;weather rain 10000|15
+west|12800|tp @s 1060.5 64.15 820.25 256 5;weather rain 10000|6
+east|12800|tp @s 1060.5 64.15 827.75 284 5;weather rain 10000|6
+night|13500|tp @s 1060.5 64.08 824.0 270 5;weather rain 10000|7
+dry|11800|fillbiome 1040 44 824 1087 87 835 minecraft:desert;fillbiome 1040 44 836 1087 87 847 minecraft:desert;tp @s 1060.5 64.08 825.5 270 5;weather rain 10000|7

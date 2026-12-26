@@ -1,38 +1,66 @@
-// Probe: NGX via the driver's _nvngx.dll from MinGW. Verifies the MSVC vtable layout of NVSDK_NGX_Parameter.
+// Check the versioned table returned to MinGW by the packaged MSVC bridge.
+// The loader resolves nvcuda.dll. No context, NGX session or SDK objects are created.
 #include <windows.h>
-#include <cuda.h>
 #include <cstdio>
-#include <string>
-typedef int NgxResult;
-struct Param { void** vtable; };
-typedef NgxResult (*InitFn)(unsigned long long, const wchar_t*, int);
-typedef NgxResult (*InitProjFn)(const char*, int, const char*, const wchar_t*, const void*, int);
-typedef NgxResult (*CapsFn)(Param**);
-typedef NgxResult (*GetIntFn)(const Param*, const char*, int*);
-typedef NgxResult (*GetUIntFn)(const Param*, const char*, unsigned*);
-typedef void (*SetIntFn)(Param*, const char*, int);
-int main() { setvbuf(stdout,nullptr,_IONBF,0);
-    HKEY key; char path[MAX_PATH]; DWORD size=sizeof(path);
-    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore",0,KEY_READ,&key) ||
-        RegQueryValueExA(key,"FullPath",nullptr,nullptr,(BYTE*)path,&size)) { puts("no NGXCore key"); return 1; }
-    std::string dll=std::string(path)+"\\_nvngx.dll";
-    HMODULE ngx=LoadLibraryA(dll.c_str());
-    printf("load %s: %p\n",dll.c_str(),(void*)ngx);
-    cuInit(0); CUdevice dev; cuDeviceGet(&dev,0); CUcontext ctx; cuDevicePrimaryCtxRetain(&ctx,dev); cuCtxSetCurrent(ctx);
-    auto initProj=(InitProjFn)GetProcAddress(ngx,"NVSDK_NGX_CUDA_Init_ProjectID");
-    auto init=(InitFn)GetProcAddress(ngx,"NVSDK_NGX_CUDA_Init");
-    auto caps=(CapsFn)GetProcAddress(ngx,"NVSDK_NGX_CUDA_GetCapabilityParameters");
-    CreateDirectoryW(L"C:\\Users\\ROG\\Documents\\Codex\\2026-11-21\\rtx\\work\\ngx",nullptr);
-    // NVSDK_NGX_VERSION_API_MACRO
-    int version=VERSION;
-    NgxResult r=initProj("6a4b6c1e-5b43-4f0e-9a3d-2f1c7d8e9b10",0,"1.0",L"C:\\Users\\ROG\\Documents\\Codex\\2026-11-21\\rtx\\work\\ngx",nullptr,version);
-    printf("Init_ProjectID: 0x%x\n",(unsigned)r);
-    if ((r&0xFFF00000)==0xBAD00000) { r=init(0x1337,L"C:\\Users\\ROG\\Documents\\Codex\\2026-11-21\\rtx\\work\\ngx",version); printf("Init(appId): 0x%x\n",(unsigned)r); }
-    Param* p=nullptr; r=caps(&p); printf("GetCapabilityParameters: 0x%x %p\n",(unsigned)r,(void*)p);
-    if (!p) return 1;
-    for (int i=8;i<16;++i) {
-        int v=-12345; NgxResult g=((GetIntFn)p->vtable[i])(p,"SuperSamplingDenoising.Available",&v);
-        printf("vtable[%d] Get(..int*): 0x%x value %d\n",i,(unsigned)g,v);
+#include <cstring>
+#include <filesystem>
+#include "../../native/ngx_inputs.h"
+
+static_assert(sizeof(void*)==8 && sizeof(NgxbApi)==7*sizeof(void*), "Windows x64 bridge layout");
+
+static bool probe(HMODULE library) {
+    FARPROC entry=GetProcAddress(library,"ngxb_query");
+    if(!entry) {
+        std::puts("Missing ngxb_query export");
+        return false;
     }
-    return 0;
+    NgxbQuery query;
+    static_assert(sizeof(query)==sizeof(entry));
+    std::memcpy(&query,&entry,sizeof(query));
+
+    constexpr unsigned revision=NgxbApi::Revision;
+    constexpr unsigned bytes=sizeof(NgxbApi);
+    NgxbApi api{};
+    auto rejects=[&](unsigned version,unsigned size) {
+        NgxbApi before=api;
+        return query(version,size,&api)==0 && std::memcmp(&api,&before,bytes)==0;
+    };
+    auto incompatible=[&] {
+        return rejects(revision-1,bytes) && rejects(revision+1,bytes) &&
+               rejects(revision,bytes-1) && rejects(revision,bytes+1);
+    };
+    if(!incompatible()) {
+        std::puts("Incompatible query accepted or populated the caller's table");
+        return false;
+    }
+    if(query(revision,bytes,&api)!=1 || !api.open || !api.close || !api.message ||
+       !api.optimal || !api.create || !api.evaluate || !api.release) {
+        std::puts("Missing or incomplete bridge table for the current client");
+        return false;
+    }
+    if(!incompatible()) {
+        std::puts("Incompatible query overwrote an existing table");
+        return false;
+    }
+    if(query(revision,bytes,nullptr)!=0) {
+        std::puts("Null output accepted");
+        return false;
+    }
+    std::printf("PASS ngxb_query revision %u, %u bytes, 7 entries, 9 rejected queries\n",revision,bytes);
+    return true;
+}
+
+int wmain(int argc,wchar_t** argv) {
+    if(argc!=2 || !std::filesystem::path(argv[1]).is_absolute()) {
+        std::puts("Usage: ngxprobe <absolute path to a trusted ngxbridge.dll>");
+        return 2;
+    }
+    SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
+    HMODULE library=LoadLibraryExW(argv[1],nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if(!library) {
+        std::printf("Could not load bridge or dependencies (Windows error %lu)\n",GetLastError());
+        return 1;
+    }
+    bool ok=probe(library);
+    return FreeLibrary(library) && ok ? 0 : 1;
 }

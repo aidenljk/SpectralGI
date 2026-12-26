@@ -1,6 +1,7 @@
 package dev.spectralgi;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+import dev.spectralgi.api.GraphicsProgram;
 import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import net.minecraft.block.enums.CameraSubmersionType;
@@ -111,7 +112,7 @@ public final class SpectralClient {
         }
     }
 
-    private static void collect(net.minecraft.client.gui.Element e, java.util.List<net.minecraft.client.gui.widget.ButtonWidget> out) {
+    static void collect(net.minecraft.client.gui.Element e, java.util.List<net.minecraft.client.gui.widget.ButtonWidget> out) {
         if (e instanceof net.minecraft.client.gui.widget.ButtonWidget b) { out.add(b); return; }
         if (e instanceof net.minecraft.client.gui.ParentElement p) for (var c : p.children()) collect(c, out);
     }
@@ -119,6 +120,11 @@ public final class SpectralClient {
 
     // Progressive unbiased accumulation while the camera is still (no denoiser, no filters).
     static boolean reference = Settings.flag("reference", false);
+    static boolean spectralLive = Settings.flag("spectralLive", false);
+    static int spectralSampling = Settings.integer("spectralSampling", 1, 0, 2);
+    private static final boolean ASYNC_COMPILE = !Boolean.getBoolean("spectralgi.syncCompile");
+    private static long compileStart, nextNotice;
+    private static int compileFrames, continuedFrames;
     private static boolean initialized, enabled = true, failed, toggleDown, presented, logged;
     private static boolean fillingTranslucency;
     private static int width, height;
@@ -128,9 +134,11 @@ public final class SpectralClient {
     private static final Benchmark qa = Boolean.getBoolean("spectralgi.qa") ? new Benchmark() : null;
 
     public static void atlasReady(SpriteAtlasTexture atlas, SpriteLoader.StitchResult layout) {
-        materials = new Materials(layout);
+        finishRecording();
+        forgetView();
         PbrAtlas next = null, old;
         try { next = new PbrAtlas(layout); } catch (RuntimeException e) { LOG.warn("PBR atlas could not be built", e); }
+        materials = new Materials(layout, next);
         synchronized (SpectralClient.class) { old = pbr; pbr = next; }
         if (old != null) old.free();
         blockAtlas = atlas;
@@ -138,6 +146,7 @@ public final class SpectralClient {
         atlasDirty = true;
         // the animated sprites of this atlas and where they sit (spriteFrame)
         animatedSprites.clear();
+        frozenFrames.clear();
         for (var sprite : layout.regions().values()) {
             try (var animation = sprite.createAnimation()) {
                 if (animation != null) animatedSprites.put(sprite.getContents(), new int[]{sprite.getX(), sprite.getY()});
@@ -150,6 +159,9 @@ public final class SpectralClient {
     // blocks then move in the traced picture, and the traced cutout shapes are those vanilla rasterizes: the composite
     // is depth-tested against vanilla's terrain, where a kelp frond of another frame showed as dark texels.
     private static final java.util.IdentityHashMap<net.minecraft.client.texture.SpriteContents, int[]> animatedSprites = new java.util.IdentityHashMap<>();
+    // While accumulating one static scene, keep only the last upload of each sprite.
+    // The atlas used by snapshots stays in step with the one being traced.
+    private static final java.util.IdentityHashMap<net.minecraft.client.texture.SpriteContents, ByteBuffer> frozenFrames = new java.util.IdentityHashMap<>();
     private static ByteBuffer spriteStaging;
     private static final boolean animate = Settings.flag("animatedTextures", true);
 
@@ -167,18 +179,35 @@ public final class SpectralClient {
         long pixels = ((dev.spectralgi.mixin.ImageAccess)(Object)image).spectralgi$pointer();
         if (pixels == 0) return;
         long row = 4L * w;
-        if (spriteStaging == null || spriteStaging.capacity() < row * h) {
+        // Vanilla may issue a newer frame between leaving reference and the next trace.
+        boolean defer = reference || frozenFrames.containsKey(contents);
+        if (!defer && (spriteStaging == null || spriteStaging.capacity() < row * h)) {
             if (spriteStaging != null) MemoryUtil.memFree(spriteStaging);
             spriteStaging = MemoryUtil.memAlloc(Math.toIntExact(row * h));
         }
-        long staged = MemoryUtil.memAddress(spriteStaging), copy = MemoryUtil.memAddress(atlasCopy);
-        for (int r = 0; r < h; ++r) {
+        ByteBuffer frame = defer ? frozenFrames.computeIfAbsent(contents, k -> ByteBuffer.allocateDirect(Math.toIntExact(row * h))) : spriteStaging;
+        long staged = MemoryUtil.memAddress(frame);
+        for (int r = 0; r < h; ++r)
             MemoryUtil.memCopy(pixels + ((long)(skipY + r) * image.getWidth() + skipX) * 4L, staged + r * row, row);
-            MemoryUtil.memCopy(staged + r * row, copy + ((long)(y + r) * atlasCopyW + x) * 4L, row);
+        if (!defer) applyFrame(x, y, w, h, frame);
+    }
+
+    private static void resumeFrames() {
+        for (var saved : frozenFrames.entrySet()) {
+            var sprite = saved.getKey();
+            int[] at = animatedSprites.get(sprite);
+            if (at != null) applyFrame(at[0], at[1], sprite.getWidth(), sprite.getHeight(), saved.getValue());
         }
+        frozenFrames.clear();
+    }
+
+    private static void applyFrame(int x, int y, int w, int h, ByteBuffer frame) {
+        long staged = MemoryUtil.memAddress(frame), copy = MemoryUtil.memAddress(atlasCopy), row = 4L * w;
+        for (int r = 0; r < h; ++r)
+            MemoryUtil.memCopy(staged + r * row, copy + ((long)(y + r) * atlasCopyW + x) * 4L, row);
         if (!initialized || failed) return;
         try {
-            NativeBridge.atlasRegion(x, y, w, h, spriteStaging);
+            NativeBridge.atlasRegion(x, y, w, h, frame);
         } catch (RuntimeException | LinkageError e) {
             animatedSprites.clear();
             LOG.warn("Animated textures are off: the renderer did not take a sprite frame", e);
@@ -195,16 +224,53 @@ public final class SpectralClient {
 
     /** The background behind a reconstructed cutout must not contain the same rasterized leaf. */
     public static void beforeTerrain(Camera camera) {
-        farField.captureSky(tracing() && denoiser > 0 && compositeFog && !reference && Scene.coversRenderDistance()
+        farField.beginOpaque(customSky() && !reference && !Scene.coversRenderDistance() &&
+                camera.getSubmersionType() == CameraSubmersionType.NONE);
+        farField.captureSky(tracing() && !customSky() && denoiser > 0 && compositeFog && !reference && Scene.coversRenderDistance()
                 && camera.getSubmersionType() == CameraSubmersionType.NONE);
+    }
+
+    private static int transportFlags(int base, GraphicsProgram program) {
+        LiveTransport budget = Film.ENABLED && Film.sampling != null ? Film.sampling :
+                LiveTransport.selected(spectralLive || program.requiresSpectralWalk(), spectralSampling);
+        return budget.flags(base, program);
+    }
+
+    // A cold driver cache can take seconds even for the compact camera.
+    // Keep the normal terrain, entities, sky and translucency until both
+    // the primary pass and the requested transport program are available.
+    private static boolean programsReady(MinecraftClient client, int transport) {
+        if (!ASYNC_COMPILE) return true;
+        boolean ready = NativeBridge.prepareLive(transport, GraphicsBridge.program(), Film.ENABLED);
+        if (ready && compileStart == 0) return true;
+        long now = System.nanoTime();
+        if (ready) {
+            LOG.info("Live programs ready after {} raster frames and {} traced frames ({} ms)",
+                    compileFrames - continuedFrames, continuedFrames, (now - compileStart) / 1_000_000);
+            compileStart = 0;
+            return true;
+        }
+        if (compileStart == 0) {
+            compileStart = now;
+            compileFrames = continuedFrames = 0;
+            nextNotice = now + 800_000_000L;
+        }
+        ++compileFrames;
+        if (now >= nextNotice && client.player != null && client.currentScreen == null) {
+            client.player.sendMessage(Lang.text("spectralgi.compiling"), true);
+            nextNotice = now + 3_000_000_000L;
+        }
+        return false;
     }
 
     public static void render(RenderTickCounter tick, Camera camera, Matrix4f view, Matrix4f projection,
                               Runnable rasterWaterAndGlass) {
+        farField.endOpaque();
+        boolean wasReady = presented;
         presented = false;
         LiveEntities.begin();
         lastView.set(view); lastProjection.set(projection);
-        if (RenderQueue.postHook == null) RenderQueue.postHook = ShaderPost::offlineImage;
+        if (RenderQueue.postHook == null) RenderQueue.postHook = OfflineShader::select;
         MinecraftClient client = MinecraftClient.getInstance();
         if (client.world == null || blockAtlas == null) return;
         boolean f8 = GLFW.glfwGetKey(client.getWindow().getHandle(), GLFW.GLFW_KEY_F8) == GLFW.GLFW_PRESS;
@@ -216,10 +282,10 @@ public final class SpectralClient {
         }
         toggleDown = f8;
         boolean f9 = GLFW.glfwGetKey(client.getWindow().getHandle(), GLFW.GLFW_KEY_F9) == GLFW.GLFW_PRESS;
-        if (f9 && !photoDown && client.currentScreen == null && lastLens != null) PhotoMode.capture(client);
+        if (f9 && !photoDown && client.currentScreen == null && wasReady && lastPresented != null) PhotoMode.capture(client);
         photoDown = f9;
         boolean f10 = GLFW.glfwGetKey(client.getWindow().getHandle(), GLFW.GLFW_KEY_F10) == GLFW.GLFW_PRESS;
-        if (f10 && !recordDown && client.currentScreen == null && lastLens != null) CinemaScreen.toggleRecording(client);
+        if (f10 && !recordDown && client.currentScreen == null && (wasReady || Cinema.recording()) && lastPresented != null) CinemaScreen.toggleRecording(client);
         recordDown = f10;
         // While the render queue works in game, the GPU belongs to it: vanilla draws the world meanwhile.
         if (RenderQueue.running()) return;
@@ -229,9 +295,9 @@ public final class SpectralClient {
         // QA only: show the settings screen once so captures can verify it.
         if (QA_SETTINGS && client.currentScreen == null && ++qaSettingsFrames == 150) client.setScreen(new SettingsScreen(null));
         if (QA_OFFLINE) qaOffline(client);
-        if (QA_PHOTO && client.currentScreen == null && ++qaPhotoFrames == 200) PhotoMode.capture(client);
-        if (EntityQa.ENABLED && lastLens != null) EntityQa.frame(client);
-        if (QA_CINEMA) {
+        if (QA_PHOTO && wasReady && client.currentScreen == null && ++qaPhotoFrames == 200) PhotoMode.capture(client);
+        if (EntityQa.ENABLED && wasReady && lastPresented != null) EntityQa.frame(client);
+        if (QA_CINEMA && wasReady) {
             // QA: record ~1.5 s, then queue a small cinema job (rendered later, e.g. from the title screen)
             int f = ++qaCinemaFrames;
             if (f == 60 || f == 150) CinemaScreen.toggleRecording(client);
@@ -255,7 +321,8 @@ public final class SpectralClient {
             if (f == 170 && client.currentScreen instanceof RenderQueueScreen q && Boolean.getBoolean("spectralgi.qaQueueOpen"))
                 q.mouseClicked(q.width / 2.0, 32 + 13, 0);
         }
-        if (!enabled || failed) return;
+        if (!enabled || failed) { compileStart = 0; return; }
+        if (!TerrainProvider.VANILLA && (!TerrainProvider.COMPACT || !SodiumCapture.available())) return;
         try {
             if (!initialized) {
                 NativeBridge.load();
@@ -266,48 +333,88 @@ public final class SpectralClient {
                 if (Presets.preset != Presets.Preset.CUSTOM) Presets.apply(Presets.preset);
             }
             if (atlasDirty) uploadAtlas();
+            if (!reference && !frozenFrames.isEmpty()) resumeFrames();
             SunTexture.ensure(client);
             Scene.setRenderDistance(client.options.getClampedViewDistance());
             Scene.sync(camera.getBlockPos());
-            if (Scene.count() == 0) return;
-            LiveEntities.frame();                     // entities: shadows, reflections, moving held lights
+            Scene.fillSecondary(client, camera.getBlockPos());
+            Scene.syncHorizon(client.world, camera.getBlockPos());
+            // The director releases its sampling override at the end of
+            // each take. Linking the user's default walk in that gap can
+            // block the next script (even quit) on an unused program.
+            if (Film.betweenTakes()) { compileStart = 0; return; }
+            // A high flight can leave every terrain section below the capture radius.
+            // Atmosphere still owns the sky, and empty OptiX traversals are well-defined misses.
+            if (Scene.count() == 0 && !(WeatherState.sky && client.world.getDimension().hasSkyLight())) return;
             int displayW = client.getFramebuffer().viewportWidth, displayH = client.getFramebuffer().viewportHeight;
             if (displayW < 1 || displayH < 1) return;
             prepareBudget(displayW, displayH);
             // Don't move a DLSS ladder based on OptiX fallback costs. Resolution owns that budget.
-            if (dlssOn) Presets.frame(client, camera, lastGpu, budget);
+            // A raster-only draw during linking has no new GPU timing.
+            // Never count a stalled trace repeatedly while the game keeps drawing.
+            double previousGpu = wasReady ? lastGpu : 0;
+            if (dlssOn && wasReady && !reference && denoiser == 2) Presets.frame(client, camera, previousGpu, budget);
             int outW, outH;
-            if (useDlss(displayW, displayH)) {
+            if (useDlss(displayW, displayH, previousGpu)) {
                 width = dlssSizes[0]; height = dlssSizes[1]; outW = displayW; outH = displayH;
             } else {
-                width = resolution.width(Math.max(1, Math.min(maxWidth, Math.round(displayW * scale))), lastGpu);
+                int limit = Math.max(1, Math.min(maxWidth, Math.round(displayW * scale)));
+                width = resolution.width(limit, previousGpu, reference);
                 height = Math.max(1, Math.round((float)width * displayH / displayW));
                 outW = width; outH = height;
             }
             float dt = tick.getTickDelta(false);
             float[] lens = cameraFrame.read(camera, client.world, view, projection, dt);
-            lastLens = lens.clone(); lastOriginX = cameraFrame.originX(); lastOriginZ = cameraFrame.originZ();
-            lastExposure = NativeBridge.exposure();
-            if (Cinema.recording()) Cinema.recordFrame(lens, lastOriginX, lastOriginZ, lastExposure);
+            if (lens == null) return;
+            int transport = flags | (reference ? 32 : denoiser > 0 ? 8 : 0);
+            if (!reference) transport |= (neuralCache ? 128 : 0) | (restir ? 256 : 0) | (restirGi ? 512 : 0);
+            int base = transport;
+            transport = transportFlags(base, GraphicsBridge.program());
+            boolean ready = programsReady(client, transport);
+            if (!ready) {
+                // During a file change we can still trace the current view
+                // with the last installed file. Film holds the shot clock
+                // while compiling. Reference never mixes two programs.
+                var previous = reference ? null : GraphicsBridge.packs.previous();
+                if (previous == null) return;
+                transport = transportFlags(base, previous);
+                if (!NativeBridge.prepareLive(transport, previous)) return;
+                lens = GraphicsBridge.packs.continueWithPrevious(lens);
+            }
+            LiveEntities.frame();
             boolean fogged = compositeFog && camera.getSubmersionType() == CameraSubmersionType.NONE;
             float daylight = !reference && CameraFrame.lightLook && camera.getSubmersionType() == CameraSubmersionType.NONE
                     ? lens[17] : 0;
             float aerial = fogged && lens[31] == 0 ? CameraFrame.aerialStrength * daylight : 0;
             // Reconstruct the fade with the surface it belongs to, not the nearest depth in a jittered footprint.
             boolean nativeFog = denoiser > 0 && !reference;
-            if (nativeFog) {
-                float[] c = RenderSystem.getShaderFogColor();
-                NativeBridge.terrainFog(fogged ? RenderSystem.getShaderFogStart() : 0, fogged ? RenderSystem.getShaderFogEnd() : 0,
-                        RenderSystem.getShaderFogShape() == FogShape.SPHERE, c[0], c[1], c[2], c.length > 3 ? c[3] : 1, aerial);
+            var fade = fogged ? LiveDisplay.Fog.fromGame(RenderSystem.getShaderFogStart(),
+                    RenderSystem.getShaderFogEnd(), RenderSystem.getShaderFogShape() == FogShape.SPHERE,
+                    RenderSystem.getShaderFogColor(), aerial) : LiveDisplay.Fog.CLEAR;
+            var display = CameraFrame.display(daylight, fade);
+            NativeBridge.look(display.bloom(), display.night());
+            if (nativeFog) fade.apply();
+            lastGpu = presenter.prepare(width, height, outW, outH, lens, transport, bounces, photons);
+            // One-tick events may have their own meter. Save the exposure
+            // of this image with the lens used to trace it.
+            var image = new SceneSnapshot.PresentedView(lens, cameraFrame.originX(), cameraFrame.originZ(),
+                    NativeBridge.exposure(), NativeBridge.frameMedium(false), CameraFrame.liveTiers(), display);
+            daylight = image.display().daylight();
+            fade = image.display().fog();
+            fogged = fade.end() > fade.start();
+            if (Cinema.recording()) {
+                try { Cinema.recordFrame(image.lens(), image.originX(), image.originZ(), image.exposure()); }
+                catch (java.io.IOException failure) { CinemaScreen.reportFailure(client,failure); }
             }
-            lastGpu = presenter.prepare(width, height, outW, outH, lens, flags | (reference ? 32 : denoiser > 0 ? 8 : 0) | (neuralCache && !reference ? 128 : 0) | (restir && !reference ? 256 : 0) | (restirGi && !reference ? 512 : 0), bounces, photons);
             if (lastGpu > 0 && lastGpu < 500) gpuEma = gpuEma <= 0 ? lastGpu : gpuEma * .95 + lastGpu * .05;
             // Far field: vanilla's opaque terrain beyond the traced sections, re-lit with a model fitted to the trace
             // (before vanilla's water / glass of those sections is blended over it).
+            if (PromoQa.ENABLED) PromoQa.depth(client, presenter, projection);
             if (!reference) farField.apply(client, camera, view, projection, lens, presenter.tracedTexture(), presenter.tracedDepth(),
-                                           aerial, nativeFog && fogged, daylight);
-            // Draw the vanilla water / glass of the sections outside the traced ring (resident ones are traced; the
-            // remaining translucent sections still draw at their normal stage).
+                    presenter.skyPlate(), presenter.cloudVolume(), presenter.glowPlate(),
+                    fade.aerial(), nativeFog && fogged, daylight, image.exposure());
+            // Vanilla draws just resident sections beneath the composite. Sodium owns one
+            // batched translucent pass, so draw it all here and skip the later duplicate.
             boolean depthMask = glGetBoolean(GL_DEPTH_WRITEMASK);
             fillingTranslucency = true;
             try {
@@ -320,11 +427,13 @@ public final class SpectralClient {
             // Vanilla's terrain fog over the traced pixels (not under water / lava: the trace has the real medium there).
             Presenter.Fog fog = null;
             if (fogged && !nativeFog)
-                fog = new Presenter.Fog(RenderSystem.getShaderFogColor(), RenderSystem.getShaderFogStart(),
-                        RenderSystem.getShaderFogEnd(), RenderSystem.getShaderFogShape() == FogShape.SPHERE,
-                        new Matrix4f(projection).mul(view).invert(), aerial);
+                fog = new Presenter.Fog(fade, new Matrix4f(projection).mul(view).invert(), lens);
             presenter.composite(projection.m22(), projection.m32(), fog, daylight);
+            if (ready) GraphicsBridge.packs.presented();
+            else ++continuedFrames;
+            lastPresented = image;
             presented = true;
+            if (Film.ENABLED) Film.transport = transport;
             if (dlssOn && !NativeBridge.dlssActive()) {
                 // DLSS failed inside the renderer: stay on the OptiX path (no retry every frame).
                 dlssOn = false;
@@ -334,26 +443,42 @@ public final class SpectralClient {
             }
             if (!logged) {
                 LOG.info("First traced terrain frame | {}x{} -> {}x{} | {} | flags {} bounces {} photon grid {} denoiser: {}",
-                        width, height, displayW, displayH, presenter.mode(), flags, bounces, photons, dlssStatus);
+                        width, height, displayW, displayH, presenter.mode(), transport, bounces, photons, dlssStatus);
                 logged = true;
             }
         } catch (LinkageError | RuntimeException e) {
+            compileStart = 0;
             failed = true;
             LOG.error("Spectral GI failed. Vanilla rendering remains available.", e);
             if (client.player != null) client.player.sendMessage(Lang.text("spectralgi.error", String.valueOf(e.getMessage())), false);
         }
     }
 
-    /** DLSS Ray Reconstruction renders at its own size and outputs at display size (CUDA-GL interop only). */
-    // Snapshot state (render thread): last camera block, origin, exposure, and copies of the atlases.
-    static volatile float[] lastLens;
-    static volatile double lastOriginX, lastOriginZ;
-    static volatile float lastExposure;
+    // Publish the camera, medium, exposure and controls together, after a successful composite.
+    static volatile SceneSnapshot.PresentedView lastPresented;
+
+    /** The next frame cannot capture or suppress terrain from an obsolete world or atlas. */
+    static void forgetView() {
+        presented = false;
+        lastPresented = null;
+        lastGpu = gpuEma = 0;
+        budgetW = 0;
+        compileStart = 0;
+    }
+
+    static float[] lastLens() {
+        var view = lastPresented;
+        return view == null ? null : view.lens();
+    }
+    static float lastExposure() {
+        var view = lastPresented;
+        return view == null ? 0 : view.exposure();
+    }
+
     static ByteBuffer atlasCopy, specCopy, normalCopy;
     static int atlasCopyW, atlasCopyH;
     private static boolean photoDown, recordDown;
 
-    /** Title screen button: the render queue (the screen classes are package private). */
     /** Tracing on / off (F8 does the same; the promo capture uses it for the vanilla "RTX OFF" frames). */
     static void setEnabled(boolean on) { enabled = on; }
     public static void openRenderQueue(Screen parent) { MinecraftClient.getInstance().setScreen(new RenderQueueScreen(parent)); }
@@ -365,8 +490,33 @@ public final class SpectralClient {
         return tracing() ? CameraFrame.skyTiltRadians(client.world) : 0;
     }
 
+    /** The primary rays supplied their own sky for this frame. */
+    public static boolean customSky() {
+        var lens = lastLens();
+        return tracing() && lens != null && lens.length > 32 && ((int)lens[32] & 1) != 0;
+    }
+
+    /** Replace only an event that our local surface solver accepted. */
+    public static boolean waterEntry(net.minecraft.entity.Entity body) {
+        var lens=lastLens();
+        return tracing() && !reference && dev.spectralgi.api.Environment.entrySpray(lens) &&
+                cameraFrame.waterEntry(body);
+    }
+
+    public static boolean customPrecipitation() {
+        var lens = lastLens();
+        return tracing() && lens != null && lens.length > 35 && ((int)lens[32] & 16) != 0;
+    }
+
     /** Whether the world is currently being path traced (last frame was presented). */
     public static boolean tracing() { return enabled && initialized && !failed && presented; }
+
+    /** Build off-screen sections during setup and OptiX linking. Suppression of vanilla
+     * draws still requires a complete frame, including for Sodium. */
+    static boolean capturingTerrain() {
+        return enabled && initialized && !failed && !RenderQueue.running() &&
+                (presented || compileStart != 0 || Film.betweenTakes());
+    }
 
     /** Status shown in the settings screen: the active reconstruction and, in Auto, the chosen mode. */
     static String statusLine() {
@@ -397,14 +547,14 @@ public final class SpectralClient {
         if (auto) autoBudget.reset(now, true);
     }
 
-    private static boolean useDlss(int displayW, int displayH) {
+    private static boolean useDlss(int displayW, int displayH, double previousGpu) {
         boolean wanted = denoiser == 2 && !reference && presenter.interop();
         if (!wanted) {
             if (dlssOn) { NativeBridge.dlss(0, 0, 0); dlssOn = false; dlssStatus = DLSS_OFF; }
             dlssQ = -1;
             return false;
         }
-        int mode = dlssQuality >= 0 ? dlssQuality : autoMode();
+        int mode = dlssQuality >= 0 ? dlssQuality : autoMode(previousGpu);
         if (displayW != dlssW || displayH != dlssH || mode != dlssQ) {
             dlssW = displayW; dlssH = displayH; dlssQ = mode;
             dlssSizes = NativeBridge.dlss(displayW, displayH, mode);
@@ -416,11 +566,11 @@ public final class SpectralClient {
     }
 
     /** DLSS Auto has no bounce steps. Every change costs a history reset. */
-    private static int autoMode() {
+    private static int autoMode(double previousGpu) {
         if (!dlssOn) return AUTO_MODES[autoLevel];
         long now = System.nanoTime();
         double ratio = autoLevel > 0 ? UPSCALE[autoLevel] / UPSCALE[autoLevel - 1] : 1;
-        int next = autoBudget.choose(0, autoLevel, lastGpu, budget, ratio * ratio, true, true, now);
+        int next = autoBudget.choose(0, autoLevel, previousGpu, budget, ratio * ratio, true, true, now);
         if (next != autoLevel) {
             autoLevel = next;
             autoBudget.reset(now, true);
@@ -459,6 +609,7 @@ public final class SpectralClient {
                 atlasCopy = ByteBuffer.allocateDirect(rgba.capacity()).order(java.nio.ByteOrder.nativeOrder());
                 atlasCopy.put(rgba.duplicate().clear()).flip();
                 atlasCopyW = atlasWidth; atlasCopyH = atlasHeight;
+                specCopy = normalCopy = null; // resource reload without material maps
             }
             PbrAtlas p;
             synchronized (SpectralClient.class) { p = pbr; pbr = null; }
@@ -490,11 +641,11 @@ public final class SpectralClient {
 
     public static void frameEnd() {
         // every frame, title screen included (its render queue renders photos there too)
-        if (RenderQueue.postHook == null) RenderQueue.postHook = ShaderPost::offlineImage;
+        if (RenderQueue.postHook == null) RenderQueue.postHook = OfflineShader::select;
         // promo capture at the END of the frame: mid-frame (in render) the framebuffer had only the opaque terrain -
         // no water, no glass, no traced composite
-        if (PromoQa.ENABLED) PromoQa.frame(MinecraftClient.getInstance());
-        if (Film.ENABLED) Film.frame(MinecraftClient.getInstance());
+        if (PromoQa.ENABLED) PromoQa.frame(MinecraftClient.getInstance(), presenter, compileStart != 0);
+        if (Film.ENABLED) Film.frame(MinecraftClient.getInstance(), compileStart != 0, presented, failed);
         if (qa != null) qa.frame(presented, failed, lastGpu, width, height, flags, bounces, photons, presenter.mode());
     }
 
@@ -505,18 +656,47 @@ public final class SpectralClient {
     static int renderWidth() { return width; }
     static int renderHeight() { return height; }
 
-    /** WorldMixin: this frame's traced picture already contains the entity, the game must not draw it on top. */
-    public static boolean entityTraced(net.minecraft.entity.Entity entity) { return LiveEntities.traced(entity); }
+    /** Superseded by traced geometry, or the off-camera film operator. */
+    public static boolean entityTraced(net.minecraft.entity.Entity entity) {
+        if (Film.observer(entity)) return true;
+        if (entity instanceof net.minecraft.entity.LightningEntity) {
+            var view = lastPresented;
+            if (view == null) return false;
+            float[] c = view.lens();
+            return tracing() && c.length>61 && c[61]>0 &&
+                    entity.squaredDistanceTo(view.originX()+c[57],c[58],view.originZ()+c[59])<.01;
+        }
+        return tracing() && LiveEntities.traced(entity);
+    }
+
+    /** Only a completed primary model in the presented frame replaces the world draw. */
+    public static boolean blockEntityTraced(net.minecraft.block.entity.BlockEntity block) {
+        return tracing() && LiveEntities.replaces(block);
+    }
 
     /** Film director (Film): this frame's camera {x, y, z, yaw, pitch} or null, and its field of view or 0. */
     public static double[] filmCamera(float tickDelta) { return Film.camera(tickDelta); }
     public static float filmFov() { return Film.fov(); }
 
+    /** A take owns a single terrain world and block atlas. End it
+     * before replacing either so later meshes never use obsolete UVs. */
+    public static void finishRecording() {
+        if (Cinema.recording()) CinemaScreen.toggleRecording(MinecraftClient.getInstance());
+    }
+
     public static void close() {
+        if (Film.ENABLED) Film.stop();
+        ShaderPost.reload();
+        if (Cinema.recording()) {
+            try { Cinema.stopRecording(); }
+            catch (java.io.IOException | RuntimeException e) { LOG.warn("Finishing recording on exit", e); }
+        }
         if (initialized) {
             try { farField.close(); presenter.close(); } finally { NativeBridge.close(); }
         }
         Scene.dispose();
         initialized = false;
+        forgetView();
+        GraphicsBridge.packs.reset();
     }
 }

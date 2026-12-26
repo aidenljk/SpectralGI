@@ -23,6 +23,7 @@ final class RenderQueueScreen extends Screen {
     RenderQueueScreen(Screen parent) {
         super(Lang.text("spectralgi.queue.title"));
         this.parent = parent;
+        GraphicsBridge.loadIntegrators();
     }
 
     private int rowWidth() { return Math.min(width - 24, 560); }

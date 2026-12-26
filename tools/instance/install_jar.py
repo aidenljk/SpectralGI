@@ -1,5 +1,6 @@
 """Install a SpectralGI build, including older builds used for in-game comparisons."""
 import argparse
+import filecmp
 import json
 from pathlib import Path
 import re
@@ -30,11 +31,21 @@ def install(jar, game):
             raise ValueError(f"Not a versioned SpectralGI mod: {jar}")
         target = mods / f"spectralgi-{version}.jar"
         previous = []
-        for old in mods.glob("spectralgi-*.jar"):
+        unchanged = False
+        # Also handle the unversioned jar used in local development. Only move a file
+        # after checking its Fabric id. Two builds can have the very same version.
+        for old in sorted(mods.glob("*.jar")):
+            name = old.name.lower()
+            if name != "spectralgi.jar" and not name.startswith("spectralgi-"):
+                continue
             old_version = mod_version(old)
-            if old == target and not old_version:
-                raise ValueError(f"Refusing to overwrite a different mod: {target}")
-            if old_version and (old != target or old_version != version):
+            if old == target:
+                if not old_version:
+                    raise ValueError(f"Refusing to overwrite a different mod: {target}")
+                if old_version == version and filecmp.cmp(old, staged, shallow=False):
+                    unchanged = True
+                    continue
+            if old_version:
                 previous.append(old)
 
         moved = []
@@ -45,7 +56,8 @@ def install(jar, game):
                 backup = Path(tempfile.mkdtemp(dir=root, prefix="mods-"))
                 for old in previous:
                     moved.append((old.rename(backup / old.name), old))
-            staged.replace(target)
+            if not unchanged:
+                staged.replace(target)
         except OSError:
             for saved, original in reversed(moved):
                 saved.rename(original)

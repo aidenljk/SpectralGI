@@ -1,17 +1,16 @@
 package dev.spectralgi;
 
+import dev.spectralgi.FilmScript.Action;
+import dev.spectralgi.FilmScript.Key;
+import dev.spectralgi.FilmScript.Spec;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.channels.Channels;
-import java.nio.channels.WritableByteChannel;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
@@ -45,21 +44,27 @@ import static org.lwjgl.opengl.GL33C.*;
  * the film still plays at game speed and no frame is dropped or repeated. summary.txt reports the GPU time per
  * frame, so a shot can be checked against the frame time its settings would need at play speed.
  *
- * A script is a list of lines (# starts a comment); times are seconds, frame 0 is at 0 and the pre-roll before it is
+ * A script is a list of lines. A leading # or trailing # followed by a space starts a comment.
+ * Times are seconds, frame 0 is at 0 and the pre-roll before it is
  * negative:
- *   name ID | frames N | fps N | out video|png|both | every N | preroll S | settle S | smooth POS LOOK YAW
+ *   name ID | frames N | fps N | out video|png|both|none | every N | preroll S | settle S | smooth POS LOOK YAW
  *   speed X              game time per film time (0.5: slow motion at half speed; script times stay film seconds)
  *   set KEY VALUE        bounces, dlss, denoiser (0 none: the traced frame as it is, 1 OptiX, 2 DLSS Ray Reconstruction),
- *                        flags, cache, restir, restirgi, ev, exposure (auto | lock | a multiplier),
+ *                        spectrum (rgb | full | balanced | fast), reference (on | off), flags, cache, restir, restirgi, ev,
+ *                        exposure (auto | lock | a multiplier),
  *                        ambient (fill light where nothing else reaches, e.g. .02 in the End; ev, haze, ambient,
  *                        aerial and fov return to their defaults at the start of every shot),
- *                        haze, suntilt, aerial, farbounces, entities, traced (none | player | all), fov (degrees,
+ *                        snowCoating (off or mm,radius), bubbles (off or falls,wake),
+ *                        bubbleVolumes (underwater, same syntax as fogVolumes),
+ *                        heightFog (off or density,baseY,falloff,g), fogVolumes (off or worldX,y,worldZ,rx,ry,rz,density),
+ *                        suntilt, moonDiameter (0.1..4 degrees), aerial, cloudIce (off or 0..1), farbounces, entities, blockmodels, modellimit (0..4096), traced (none | boats | player | all), fov (degrees,
  *                        0 = the game's), distance
  *   time TICKS           time of day (the day cycle stops)
  *   weather clear|rain|thunder   (clear unless the script says otherwise; the weather cycle stops)
  *   run COMMAND          server command, as the player with operator rights
  *   dimension overworld|the_nether|the_end   where the player and ground lines below it go (overworld at first)
- *   player X Y Z [YAW PITCH]
+ *   player X Y Z [YAW PITCH]  absolute X and Z wait for the destination and its eight neighbours
+ *   loaded X Z            wait for the column before issuing more commands
  *   ground X Z [YAW PITCH]   the player onto the surface at X Z (waits for the terrain to load there)
  *   wait S               the set-up pauses (real seconds) before its next line
  *   at T VERB ...        walk X Z [X Z ...] | speed walk|sprint|sneak | stop | turn YAW [S] | pitch DEG [S] |
@@ -67,6 +72,7 @@ import static org.lwjgl.opengl.GL33C.*;
  *                        tick COMMAND | tick off (a server command run every game tick from then on) |
  *                        fly SELECTOR X0 Y0 Z0 X1 Y1 Z1 SECONDS [YAW PITCH] (moves an entity along a line) |
  *                        find BLOCK [RADIUS] (logs where the loaded chunks around the player have that block) |
+ *                        models (logs primary entities and block models in the last live frame) |
  *                        entities [RADIUS] (logs the entities the client has around the player) |
  *                        snapshot NAME [CHUNKS] (out/SHOT/NAME.sgscene: this frame's view for the offline
  *                        renderer, the scene within CHUNKS of the camera, default 12) |
@@ -86,31 +92,44 @@ final class Film {
     private static final String FFMPEG = System.getProperty("spectralgi.filmFfmpeg", "ffmpeg");
     private static final boolean SHOW_WINDOW = Boolean.getBoolean("spectralgi.filmWindow");
     private static final int CLOCK_FPS = Settings.integer("filmFps", 24, 1, 240);
-
-    private record Spec(char kind, double a, double b, double c) {}
-    private record Key(double t, Spec pos, Spec look, double fov, boolean ease) {}
-    private record Action(double t, String verb, String rest) {}
-
-    private static final class Shot {
-        String name; Path file;
-        int frames = 1, every = 1;
-        boolean video, png, outSet;
-        double preroll = 2, settle = 2, posTau = .25, lookTau = .12, yawTau = .6, speed = 1;
-        final List<String[]> setup = new ArrayList<>();   // {kind, text}: set / run in script order
-        final List<Action> actions = new ArrayList<>();
-        final List<Key> keys = new ArrayList<>();
-    }
+    private static final int LOAD_SCALE = Settings.integer("filmLoadScale", 5, 1, 8);
+    private static final FilmScript.Settle terrain = new FilmScript.Settle();
 
     private enum Phase { IDLE, SETUP, SETTLE, ROLL, RECORD }
     private static Phase phase = Phase.IDLE;
-    private static Shot shot;
+    private static FilmScript shot;
     private static Path root;
-    private static boolean started, hidden;
+    private static boolean started, hidden, stopping;
+    private static final net.minecraft.util.TimeSupplier.Nanoseconds FILM_CLOCK = Film::nanos;
+    private static net.minecraft.util.TimeSupplier.Nanoseconds priorClock;
+    static LiveTransport sampling;
+    private static Boolean previousReference;
+    static dev.spectralgi.api.HeightFog layer;
+    static String volumes, bubbleVolumes;
+    static dev.spectralgi.api.BubbleField bubbles;
+    static dev.spectralgi.api.SnowCoating coating;
+    static int transport;
     private static volatile long clockBase, clockFrames;   // read by the server thread too
     private static volatile long clockNanos;               // game time since the take-over
     private static double speed = 1;
-    private static long lastPoll, phaseStart, stableSince, lastReal;
-    private static int lastCount = -1, frameIndex, nextAction, lastAge = -1;
+    private static long lastPoll, lastReal;
+    private static int frameIndex, nextAction, nextSnapshot, lastAge = -1;
+
+    /** A hidden director has no image consumer until the camera and
+     * settings of the next shot are known. A visible preview stays live. */
+    static boolean betweenTakes() {
+        return ENABLED && !SHOW_WINDOW && (phase == Phase.IDLE || phase == Phase.SETUP);
+    }
+
+    /** Spend more CPU time uploading and rebuilding terrain before preroll only. */
+    static int loadScale() {
+        return ENABLED && (phase == Phase.SETTLE || waitingSince != 0) && !stopping ? LOAD_SCALE : 1;
+    }
+
+    /** The invisible operator can be far in front of a detached film camera. */
+    static boolean observer(net.minecraft.entity.Entity entity) {
+        return ENABLED && shot != null && entity == MinecraftClient.getInstance().player && entity.isSpectator();
+    }
     private static double scriptTime;
     private static float fov;
 
@@ -132,8 +151,7 @@ final class Film {
     private static int buried;   // recorded frames with the camera inside a solid block
 
     // capture
-    private static Process encoder;
-    private static WritableByteChannel pipe;
+    private static FilmEncoder encoder;
     private static ByteBuffer pixels;
     private static StringBuilder csv;
     private static final ArrayList<Double> gpuTimes = new ArrayList<>(), wallTimes = new ArrayList<>();
@@ -148,19 +166,43 @@ final class Film {
         } catch (IOException ignored) {}
     }
 
-    /** End of every frame (title screen included). */
-    static void frame(MinecraftClient client) {
+    /** The client keeps rendering the disconnect screen during shutdown. Never close it. */
+    static void stop() {
+        if (stopping) return;
+        stopping = true;
+        if (priorClock != null && Util.nanoTimeSupplier == FILM_CLOCK) Util.nanoTimeSupplier = priorClock;
+        if (shot != null || encoder != null) abort();
+    }
+
+    /** End of every frame, including loading and disconnect screens. */
+    static void frame(MinecraftClient client, boolean compiling, boolean presented, boolean rendererFailed) {
+        if (stopping) return;
+        if (!client.isRunning()) { if (started) stop(); return; }
         if (!hidden && !SHOW_WINDOW) { GLFW.glfwHideWindow(client.getWindow().getHandle()); hidden = true; }
         if (client.world == null || client.player == null) return;
+        // A fatal trace error switches gameplay to vanilla. A take must
+        // never silently archive that fallback as a successful GI shot.
+        if (rendererFailed && shot != null) {
+            log(shot.name + ": failed: renderer unavailable");
+            abort();
+            return;
+        }
+        if (compiling) {
+            // The take's clock stays still. Avoid spinning a hidden
+            // raster window at thousands of frames per second.
+            if (hidden) java.util.concurrent.locks.LockSupport.parkNanos(12_000_000L);
+            return;
+        }
+        if (!presented) transport = 0;
         try {
             if (!started) start(client);
             ++clockFrames;
             clockNanos += Math.round(1e9 / CLOCK_FPS * (phase == Phase.ROLL || phase == Phase.RECORD ? speed : 1));
-            step(client);
+            step(client, presented);
         } catch (IOException | RuntimeException e) {
             log("failed: " + e);
             SpectralClient.LOG.error("FILM", e);
-            abort(client);
+            abort();
         }
     }
 
@@ -170,7 +212,8 @@ final class Film {
         if (client.options.pauseOnLostFocus) throw new IllegalStateException("Film capture requires pauseOnLostFocus:false");
         clockBase = Util.getMeasuringTimeNano();
         clockFrames = 0; clockNanos = 0;
-        Util.nanoTimeSupplier = Film::nanos;
+        priorClock = Util.nanoTimeSupplier;
+        Util.nanoTimeSupplier = FILM_CLOCK;
         client.options.hudHidden = true;
         client.options.getShowAutosaveIndicator().setValue(false);
         // Held keys are read by the game's own input handling, which mines only with the cursor locked to a focused
@@ -181,7 +224,7 @@ final class Film {
         log("ready: " + client.getFramebuffer().textureWidth + "x" + client.getFramebuffer().textureHeight + ", clock " + CLOCK_FPS + " fps, control folder " + root);
     }
 
-    private static void step(MinecraftClient client) throws IOException {
+    private static void step(MinecraftClient client, boolean presented) throws IOException {
         long now = System.nanoTime();
         double wallMs = lastReal == 0 ? 0 : (now - lastReal) * 1e-6;
         lastReal = now;
@@ -195,10 +238,10 @@ final class Film {
             case IDLE -> {
                 if (now - lastPoll < 400_000_000L) { idle(); return; }
                 lastPoll = now;
-                if (Files.exists(root.resolve("quit"))) { Files.delete(root.resolve("quit")); log("quit"); client.scheduleStop(); return; }
+                if (Files.exists(root.resolve("quit"))) { Files.delete(root.resolve("quit")); log("quit"); stop(); client.scheduleStop(); return; }
                 Path next = nextScript();
                 if (next == null) { idle(); return; }
-                try { shot = parse(next); } catch (IOException e) {
+                try { shot = FilmScript.parse(next, CLOCK_FPS); } catch (IOException e) {
                     // a script that cannot be read must not be tried again and again
                     log("rejected: " + e.getMessage());
                     Files.move(next, root.resolve("done").resolve(next.getFileName() + ".rejected"), StandardCopyOption.REPLACE_EXISTING);
@@ -208,25 +251,26 @@ final class Film {
             }
             case SETUP -> {
                 if (!setup(client, now)) return;
-                phase = Phase.SETTLE; phaseStart = stableSince = now; lastCount = -1;
+                phase = Phase.SETTLE;
+                terrain.reset(now);
             }
             case SETTLE -> {
                 // sections uploaded and their number unchanged for a while; a far teleport generates terrain first
                 int count = Scene.count();
-                if (count != lastCount || Scene.pending() || count == 0) { lastCount = count; stableSince = now; }
-                boolean stable = (now - stableSince) * 1e-9 >= shot.settle && (now - phaseStart) * 1e-9 >= shot.settle + 1;
-                if (!stable && (now - phaseStart) * 1e-9 < 120) return;
+                boolean stable = terrain.ready(now, shot.settle, count, Scene.rebuilding(), Scene.streaming());
+                if (!stable && !terrain.timedOut(now)) return;
                 if (!stable) log("the scene did not settle in 120 s: " + count + " sections");
-                scriptTime = -shot.preroll; frameIndex = 0; nextAction = 0; speed = shot.speed;
+                scriptTime = -shot.preroll; frameIndex = 0; nextAction = nextSnapshot = 0; speed = shot.speed;
                 phase = Phase.ROLL;
                 log(shot.name + ": rolling, " + count + " sections, " + Scene.quads() + " quads");
                 advance(client);
             }
             case ROLL -> {
+                snapshots(client, false, presented);
                 scriptTime += 1.0 / CLOCK_FPS;
                 if (scriptTime > -.5 / CLOCK_FPS) {
                     scriptTime = 0;
-                    if (exposureLock && SpectralClient.lastExposure > 0) CameraFrame.manual = SpectralClient.lastExposure;
+                    if (exposureLock && SpectralClient.lastExposure() > 0) CameraFrame.manual = SpectralClient.lastExposure();
                     begin(client);
                     phase = Phase.RECORD;
                 }
@@ -234,6 +278,7 @@ final class Film {
             }
             case RECORD -> {
                 capture(client, wallMs);
+                snapshots(client, true, presented);
                 if (++frameIndex >= shot.frames) { finish(client); return; }
                 scriptTime = frameIndex / (double)CLOCK_FPS;
                 advance(client);
@@ -251,93 +296,6 @@ final class Film {
         }
     }
 
-    // ---- script
-
-    private static Shot parse(Path file) throws IOException {
-        Shot s = new Shot();
-        s.file = file;
-        s.name = file.getFileName().toString().replaceFirst("\\.shot$", "");
-        int number = 0;
-        String weather = "clear", in = "execute in minecraft:overworld ";
-        for (String raw : Files.readAllLines(file, StandardCharsets.UTF_8)) {
-            ++number;
-            int hash = raw.indexOf('#');
-            String line = (hash >= 0 ? raw.substring(0, hash) : raw).trim();
-            if (line.isEmpty()) continue;
-            String[] f = line.split("\\s+");
-            try {
-                switch (f[0]) {
-                    case "name" -> s.name = f[1];
-                    case "frames" -> s.frames = Integer.parseInt(f[1]);
-                    case "fps" -> { if (Integer.parseInt(f[1]) != CLOCK_FPS) throw new IllegalArgumentException("the clock runs at " + CLOCK_FPS + " fps (-Dspectralgi.filmFps)"); }
-                    case "every" -> s.every = Math.max(1, Integer.parseInt(f[1]));
-                    case "speed" -> s.speed = Math.clamp(Double.parseDouble(f[1]), .05, 8);
-                    case "out" -> { s.video = f[1].equals("video") || f[1].equals("both"); s.png = f[1].equals("png") || f[1].equals("both"); s.outSet = true; }
-                    case "preroll" -> s.preroll = Double.parseDouble(f[1]);
-                    case "settle" -> s.settle = Double.parseDouble(f[1]);
-                    case "smooth" -> { s.posTau = Double.parseDouble(f[1]); s.lookTau = Double.parseDouble(f[2]); s.yawTau = Double.parseDouble(f[3]); }
-                    case "set", "run" -> s.setup.add(new String[]{f[0], rest(line, 1)});
-                    case "time" -> { s.setup.add(new String[]{"run", "gamerule doDaylightCycle false"}); s.setup.add(new String[]{"run", "time set " + f[1]}); }
-                    case "weather" -> weather = f[1];
-                    case "dimension" -> in = "execute in minecraft:" + f[1] + " ";
-                    case "player" -> s.setup.add(new String[]{"run", in + "run tp @s " + rest(line, 1)});
-                    case "wait" -> s.setup.add(new String[]{"wait", f[1]});
-                    case "ground" -> {
-                        String turn = f.length > 4 ? " " + f[3] + " " + f[4] : "";
-                        s.setup.add(new String[]{"run", in + "run tp @s " + f[1] + " 320 " + f[2] + turn});
-                        s.setup.add(new String[]{"loaded", f[1] + " " + f[2]});
-                        s.setup.add(new String[]{"run", in + "positioned " + f[1] + " 0 " + f[2] + " positioned over motion_blocking_no_leaves run tp @s ~ ~ ~" + turn});
-                    }
-                    case "at" -> s.actions.add(new Action(Double.parseDouble(f[1]), f[2], f.length > 3 ? rest(line, 3) : ""));
-                    case "cam" -> s.keys.add(key(f));
-                    default -> throw new IllegalArgumentException("unknown directive");
-                }
-            } catch (RuntimeException e) {
-                throw new IOException(file.getFileName() + " line " + number + ": " + line + " (" + e + ")");
-            }
-        }
-        if (!s.outSet) { s.video = s.frames > 1; s.png = !s.video; }
-        // a save keeps its weather: every shot states its own
-        s.setup.add(0, new String[]{"run", "weather " + weather});
-        s.setup.add(0, new String[]{"run", "gamerule doWeatherCycle false"});
-        s.actions.sort(Comparator.comparingDouble(Action::t));
-        s.keys.sort(Comparator.comparingDouble(Key::t));
-        return s;
-    }
-
-    /** The line from its n-th field on (commands keep their spacing). */
-    private static String rest(String line, int n) {
-        int at = 0;
-        for (int i = 0; i < n; ++i) {
-            while (at < line.length() && !Character.isWhitespace(line.charAt(at))) ++at;
-            while (at < line.length() && Character.isWhitespace(line.charAt(at))) ++at;
-        }
-        return line.substring(at);
-    }
-
-    private static Key key(String[] f) {
-        Spec pos = null, look = null;
-        double fov = 0;
-        boolean ease = false;
-        for (int i = 2; i < f.length; ++i) {
-            switch (f[i]) {
-                case "pos" -> { pos = spec(f, i + 1); i += 4; }
-                case "look" -> { look = spec(f, i + 1); i += 4; }
-                case "fov" -> fov = Double.parseDouble(f[++i]);
-                case "ease" -> ease = true;
-                default -> throw new IllegalArgumentException("cam: " + f[i]);
-            }
-        }
-        if (pos == null) throw new IllegalArgumentException("cam needs pos");
-        return new Key(Double.parseDouble(f[1]), pos, look, fov, ease);
-    }
-
-    private static Spec spec(String[] f, int i) {
-        char kind = f[i].charAt(0);
-        if (f[i].length() != 1 || "wph".indexOf(kind) < 0) throw new IllegalArgumentException("position kind " + f[i]);
-        return new Spec(kind, Double.parseDouble(f[i + 1]), Double.parseDouble(f[i + 2]), Double.parseDouble(f[i + 3]));
-    }
-
     // ---- settings and commands
 
     private static void set(MinecraftClient client, String text) {
@@ -347,6 +305,35 @@ final class Film {
             case "bounces" -> SpectralClient.bounces = Math.clamp(Integer.parseInt(v), 2, 12);
             case "dlss" -> SpectralClient.dlssQuality = Math.clamp(Integer.parseInt(v), -1, 5);
             case "denoiser" -> SpectralClient.denoiser = Math.clamp(Integer.parseInt(v), 0, 2);
+            case "spectrum" -> sampling = LiveTransport.parse(v);
+            case "reference" -> {
+                if (previousReference == null) previousReference = SpectralClient.reference;
+                SpectralClient.reference = on(v);
+            }
+            case "bubbles" -> {
+                bubbles = dev.spectralgi.api.BubbleField.parse(v);
+                WeatherState.settingsChanged();
+            }
+            case "bubbleVolumes" -> {
+                bubbleVolumes = v;
+                WeatherState.settingsChanged();
+            }
+            case "fogVolumes" -> {
+                volumes = v;
+                WeatherState.settingsChanged();
+            }
+            case "snowCoating" -> {
+                coating = dev.spectralgi.api.SnowCoating.parse(v);
+                WeatherState.settingsChanged();
+            }
+            case "heightFog" -> {
+                layer = dev.spectralgi.api.HeightFog.parse(v);
+                WeatherState.settingsChanged();
+            }
+            case "cloudIce" -> {
+                WeatherState.cloudIce = FilmScript.cloudIce(v);
+                WeatherState.settingsChanged();
+            }
             case "flags" -> SpectralClient.flags = Integer.parseInt(v);
             case "cache" -> SpectralClient.neuralCache = on(v);
             case "restir" -> SpectralClient.restir = on(v);
@@ -359,10 +346,16 @@ final class Film {
             case "haze" -> CameraFrame.haze = Float.parseFloat(v);
             case "ambient" -> CameraFrame.ambient = Float.parseFloat(v);
             case "suntilt" -> CameraFrame.sunTilt = Float.parseFloat(v);
+            case "moondiameter" -> {
+                WeatherState.moonDiameter = SceneEdits.number("moon-diameter", v, .1f, 4);
+                WeatherState.settingsChanged();
+            }
             case "aerial" -> CameraFrame.aerialStrength = Float.parseFloat(v);
             case "farbounces" -> CameraFrame.farBounces = Integer.parseInt(v);
             case "entities" -> LiveEntities.enabled = on(v);
-            case "traced" -> LiveEntities.traced = v.equals("all") ? EntityCapture.TRACE_ALL : v.equals("player") ? EntityCapture.TRACE_PLAYER : EntityCapture.TRACE_NONE;
+            case "blockmodels" -> BlockModels.enabled = on(v);
+            case "modellimit" -> BlockModels.liveLimit = Integer.parseInt(v);
+            case "traced" -> LiveEntities.traced = FilmScript.traced(v);
             case "fov" -> fov = Float.parseFloat(v);
             case "distance" -> client.options.getViewDistance().setValue(Integer.parseInt(v));
             default -> throw new IllegalArgumentException("set " + f[0]);
@@ -405,9 +398,9 @@ final class Film {
     private static long setupResume;
 
     /** The set-up lines in script order; false while one of them waits (a pause, or terrain still loading). */
-    private static boolean setup(MinecraftClient client, long now) {
+    private static boolean setup(MinecraftClient client, long now) throws IOException {
         if (setupStep < 0) {
-            log(shot.name + ": setup (" + shot.frames + " frames, " + shot.keys.size() + " camera keys, " + shot.actions.size() + " actions)");
+            log(shot.name + ": setup (" + shot.frames + " frames, " + shot.keys.size() + " camera keys, " + shot.actions.size() + " actions, " + shot.snapshots.size() + " snapshots)");
             release();
             path.clear(); turning = pitching = false; timelapse = 0; tickCommand = null; flights.clear(); exposureLock = false; fov = 0;
             if (denoiser < 0) denoiser = SpectralClient.denoiser; else SpectralClient.denoiser = denoiser;   // a shot's own choice ends with it
@@ -420,20 +413,23 @@ final class Film {
         }
         while (setupStep < shot.setup.size()) {
             if (now < setupResume) return false;
-            String[] step = shot.setup.get(setupStep);
-            switch (step[0]) {
-                case "set" -> set(client, step[1]);
-                case "wait" -> setupResume = now + (long)(Double.parseDouble(step[1]) * 1e9);
+            var step = shot.setup.get(setupStep);
+            switch (step.verb()) {
+                case "set" -> set(client, step.text());
+                case "wait" -> setupResume = now + (long)(Double.parseDouble(step.text()) * 1e9);
                 case "loaded" -> {
-                    // the column the player goes to: its chunk must be there before a height map can be asked
-                    String[] at = step[1].split(" ");
-                    int cx = MathHelper.floor(Double.parseDouble(at[0])) >> 4, cz = MathHelper.floor(Double.parseDouble(at[1])) >> 4;
-                    if (waitingSince == 0) waitingSince = now;
-                    if (!client.world.getChunkManager().isChunkLoaded(cx, cz) && now - waitingSince < 60_000_000_000L) return false;
+                    var target = step.arrival();
+                    String dimension = client.world.getRegistryKey().getValue().toString();
+                    if (!target.ready(dimension, client.world.getChunkManager()::isChunkLoaded)) {
+                        if (waitingSince == 0) waitingSince = now;
+                        if (now - waitingSince >= 60_000_000_000L)
+                            throw new IOException("Terrain did not load at " + step.text());
+                        return false;
+                    }
+                    if (waitingSince != 0) log("  loaded " + step.text() + " in " + (now - waitingSince) / 1_000_000 + " ms");
                     waitingSince = 0;
-                    setupResume = now + 500_000_000L;
                 }
-                default -> command(client, step[1]);
+                default -> command(client, step.text());
             }
             ++setupStep;
         }
@@ -504,192 +500,27 @@ final class Film {
                 line[7] = a.t();
                 flights.add(new Object[]{f[0], line, f.length > 9 ? " " + f[8] + " " + f[9] : ""});
             }
-            case "find" -> find(client, f[0], f.length > 1 ? Integer.parseInt(f[1]) : 96);
-            case "snapshot" -> {
-                var fb = client.getFramebuffer();
-                SceneSnapshot scene = SceneSnapshot.capture(f.length > 1 ? Integer.parseInt(f[1]) : 12, fb.textureWidth, fb.textureHeight);
-                Path file = root.resolve("out").resolve(shot.name).resolve(f[0] + ".sgscene");
-                try { scene.save(file); log(shot.name + ": snapshot " + file.getFileName() + ", " + scene.sections.size() + " sections, exposure " + scene.exposure); }
-                catch (IOException e) { log("snapshot failed: " + e); }
-            }
-            case "entities" -> {
-                // scouting: what the client has around the player (the server may know more)
-                double range = f.length > 0 ? Double.parseDouble(f[0]) : 64;
-                StringBuilder list = new StringBuilder();
-                int count = 0;
-                for (var e : client.world.getEntities()) {
-                    if (e == player || e.squaredDistanceTo(player) > range * range) continue;
-                    if (++count <= 24) list.append(String.format(Locale.ROOT, " %s(%.0f,%.0f,%.0f)", net.minecraft.registry.Registries.ENTITY_TYPE.getId(e.getType()).getPath(), e.getX(), e.getY(), e.getZ()));
-                }
-                log("entities within " + range + ": " + count + list);
-            }
-            case "map" -> map(client, f.length > 0 ? Integer.parseInt(f[0]) : 24);
-            case "floor" -> floor(client, f.length > 0 ? Integer.parseInt(f[0]) : 20);
-            case "caverns" -> caverns(client, f.length > 0 ? Integer.parseInt(f[0]) : 96);
+            case "models" -> log(LiveEntities.describe());
+            case "find", "entities", "map", "floor", "caverns" ->
+                    log(FilmScout.inspect(client, root.resolve("out").resolve(shot.name), a.verb(), f));
             default -> throw new IllegalArgumentException("at " + a.t() + " " + a.verb());
         }
     }
 
-    /**
-     * Scouting: the ground around the player as text, for planning paths and camera positions. One character per
-     * column, rows north to south, columns west to east: the height of the walkable surface relative to the player's
-     * feet (0..9 up, a..j = 1..10 down, ^ / v beyond), ~ water, ! lava, T a tree trunk, @ the player.
-     */
-    private static void map(MinecraftClient client, int radius) {
-        var world = client.world;
-        var feet = client.player.getBlockPos();
-        var pos = new net.minecraft.util.math.BlockPos.Mutable();
-        StringBuilder text = new StringBuilder("origin " + feet.toShortString() + " radius " + radius + " (rows: z " + (feet.getZ() - radius) + ".." + (feet.getZ() + radius)
-                + " north to south; columns: x " + (feet.getX() - radius) + ".." + (feet.getX() + radius) + " west to east)\n");
-        for (int z = feet.getZ() - radius; z <= feet.getZ() + radius; ++z) {
-            for (int x = feet.getX() - radius; x <= feet.getX() + radius; ++x) {
-                char c = ' ';
-                for (int y = Math.min(world.getTopY() - 1, feet.getY() + 48); y >= Math.max(world.getBottomY(), feet.getY() - 24); --y) {
-                    var state = world.getBlockState(pos.set(x, y, z));
-                    if (state.isAir() || state.isIn(net.minecraft.registry.tag.BlockTags.LEAVES)) continue;
-                    if (!state.getFluidState().isEmpty()) { c = state.getFluidState().isIn(net.minecraft.registry.tag.FluidTags.LAVA) ? '!' : '~'; break; }
-                    if (state.isIn(net.minecraft.registry.tag.BlockTags.LOGS)) { c = 'T'; break; }
-                    if (state.getCollisionShape(world, pos).isEmpty()) continue;
-                    int d = y + 1 - feet.getY();
-                    c = d > 9 ? '^' : d < -10 ? 'v' : d >= 0 ? (char)('0' + d) : (char)('a' - 1 - d);
-                    break;
-                }
-                text.append(x == feet.getX() && z == feet.getZ() ? '@' : c);
-            }
-            text.append('\n');
+    /** Read the completed render before advancing actions to the next time. */
+    private static void snapshots(MinecraftClient client, boolean recording, boolean presented) throws IOException {
+        while (nextSnapshot < shot.snapshots.size()) {
+            var request = shot.snapshots.get(nextSnapshot);
+            if (!request.due(scriptTime, recording)) return;
+            if (!presented) throw new IOException("Missing traced frame for " + request.name());
+            var fb = client.getFramebuffer();
+            var scene = SceneSnapshot.capture(request.radius(), fb.textureWidth, fb.textureHeight);
+            Path file = root.resolve("out").resolve(shot.name).resolve(request.name() + ".sgscene");
+            scene.save(file);
+            log(shot.name + ": snapshot " + file.getFileName() + " at " + (recording ? "frame " + frameIndex : "preroll")
+                    + " (" + scriptTime + " s), " + scene.sections.size() + " sections, exposure " + scene.exposure);
+            ++nextSnapshot;
         }
-        try {
-            Path out = root.resolve("out").resolve(shot.name);
-            Files.createDirectories(out);
-            Files.writeString(out.resolve("map.txt"), text);
-            log(shot.name + ": map of " + (2 * radius + 1) + " x " + (2 * radius + 1) + " columns around " + feet.toShortString());
-        } catch (IOException e) { log("map failed: " + e); }
-    }
-
-    /**
-     * Scouting under ground: the floor around the player as text. One character per column, rows north to south,
-     * columns west to east: the height of the nearest standing place (two blocks of air over a solid block) within
-     * six blocks of the player's level, as in map(); # rock, ~ water, ! lava, @ the player. A second block of text
-     * gives the headroom above that floor (1..9, + for more).
-     */
-    private static void floor(MinecraftClient client, int radius) {
-        var world = client.world;
-        var feet = client.player.getBlockPos();
-        var pos = new net.minecraft.util.math.BlockPos.Mutable();
-        StringBuilder plan = new StringBuilder("origin " + feet.toShortString() + " radius " + radius + " (rows: z " + (feet.getZ() - radius) + ".." + (feet.getZ() + radius)
-                + " north to south; columns: x " + (feet.getX() - radius) + ".." + (feet.getX() + radius) + " west to east)\n");
-        StringBuilder room = new StringBuilder("headroom\n");
-        for (int z = feet.getZ() - radius; z <= feet.getZ() + radius; ++z) {
-            for (int x = feet.getX() - radius; x <= feet.getX() + radius; ++x) {
-                char c = '#', h = '#';
-                // the standing place nearest to the player's level: up first, then down
-                for (int step = 0; step <= 12 && c == '#'; ++step) {
-                    int y = feet.getY() + (step % 2 == 0 ? step / 2 : -(step + 1) / 2);
-                    var below = world.getBlockState(pos.set(x, y - 1, z));
-                    var at = world.getBlockState(pos.set(x, y, z));
-                    var above = world.getBlockState(pos.set(x, y + 1, z));
-                    if (!at.getFluidState().isEmpty()) { c = at.getFluidState().isIn(net.minecraft.registry.tag.FluidTags.LAVA) ? '!' : '~'; h = c; break; }
-                    if (below.getCollisionShape(world, pos.set(x, y - 1, z)).isEmpty() && below.getFluidState().isEmpty()) continue;
-                    if (!at.getCollisionShape(world, pos.set(x, y, z)).isEmpty() || !above.getCollisionShape(world, pos.set(x, y + 1, z)).isEmpty()) continue;
-                    int d = y - feet.getY();
-                    c = d >= 0 ? (char)('0' + d) : (char)('a' - 1 - d);
-                    int free = 2;
-                    while (free < 40 && world.getBlockState(pos.set(x, y + free, z)).getCollisionShape(world, pos).isEmpty()) ++free;
-                    h = free > 9 ? '+' : (char)('0' + free);
-                }
-                boolean self = x == feet.getX() && z == feet.getZ();
-                plan.append(self ? '@' : c);
-                room.append(self ? '@' : h);
-            }
-            plan.append('\n'); room.append('\n');
-        }
-        try {
-            Path out = root.resolve("out").resolve(shot.name);
-            Files.createDirectories(out);
-            Files.writeString(out.resolve("floor.txt"), plan.append(room));
-            log(shot.name + ": floor plan around " + feet.toShortString());
-        } catch (IOException e) { log("floor failed: " + e); }
-    }
-
-    /**
-     * Scouting under ground: the largest roofed halls in the loaded chunks within `radius` blocks. A floor cell is a
-     * solid block below y 56 with at least five blocks of air over it and a roof within forty; halls are ranked by
-     * the floor cells in a 24 x 24 block window of one eight-block layer.
-     */
-    private static void caverns(MinecraftClient client, int radius) {
-        var world = client.world;
-        var centre = client.player.getBlockPos();
-        var pos = new net.minecraft.util.math.BlockPos.Mutable();
-        java.util.HashMap<Long, int[]> cells = new java.util.HashMap<>();   // 8-block cell -> {count, x, y, z of one floor, headroom sum}
-        for (int cx = (centre.getX() - radius) >> 4; cx <= (centre.getX() + radius) >> 4; ++cx)
-            for (int cz = (centre.getZ() - radius) >> 4; cz <= (centre.getZ() + radius) >> 4; ++cz) {
-                if (!world.getChunkManager().isChunkLoaded(cx, cz)) continue;
-                var chunk = world.getChunk(cx, cz);
-                for (int x = cx << 4; x < (cx << 4) + 16; ++x) for (int z = cz << 4; z < (cz << 4) + 16; ++z) {
-                    int air = 0;
-                    boolean roofed = false;
-                    for (int y = 56; y > world.getBottomY(); --y) {
-                        var state = chunk.getBlockState(pos.set(x, y, z));
-                        if (state.isAir()) { ++air; continue; }
-                        if (roofed && air >= 5 && air <= 40 && state.isOpaqueFullCube(world, pos)) {
-                            long key = ((long)(x >> 3) & 0xFFFFFL) << 40 | ((long)((y + 64) >> 3) & 0xFFL) << 32 | ((long)(z >> 3) & 0xFFFFFL);
-                            int[] cell = cells.computeIfAbsent(key, k -> new int[5]);
-                            if (cell[0]++ == 0) { cell[1] = x; cell[2] = y + 1; cell[3] = z; }
-                            cell[4] += air;
-                        }
-                        roofed = state.isOpaqueFullCube(world, pos);
-                        air = 0;
-                    }
-                }
-            }
-        ArrayList<int[]> halls = new ArrayList<>();
-        for (var e : cells.entrySet()) {
-            long key = e.getKey();
-            int total = 0, room = 0;
-            for (int dx = -1; dx <= 1; ++dx) for (int dz = -1; dz <= 1; ++dz) {
-                long kx = ((key >> 40) + dx) & 0xFFFFFL, kz = ((key & 0xFFFFFL) + dz) & 0xFFFFFL;
-                int[] c = cells.get(kx << 40 | (key & 0xFF00000000L) | kz);
-                if (c != null) { total += c[0]; room += c[4]; }
-            }
-            int[] c = e.getValue();
-            halls.add(new int[]{total, c[1], c[2], c[3], total > 0 ? room / total : 0});
-        }
-        halls.sort((a, b) -> b[0] - a[0]);
-        StringBuilder list = new StringBuilder();
-        ArrayList<int[]> kept = new ArrayList<>();
-        for (int[] h : halls) {
-            boolean near = false;
-            for (int[] k : kept) near |= Math.abs(k[1] - h[1]) < 32 && Math.abs(k[3] - h[3]) < 32 && Math.abs(k[2] - h[2]) < 16;
-            if (near) continue;
-            kept.add(h);
-            list.append(" [").append(h[1]).append(',').append(h[2]).append(',').append(h[3]).append(" floor ").append(h[0]).append(" headroom ").append(h[4]).append(']');
-            if (kept.size() >= 10) break;
-        }
-        log("caverns within " + radius + " blocks of " + centre.toShortString() + ":" + list);
-    }
-
-    /** Scouting: where the loaded chunks within `radius` blocks of the player have a block (nearest first). */
-    private static void find(MinecraftClient client, String name, int radius) {
-        var block = net.minecraft.registry.Registries.BLOCK.get(net.minecraft.util.Identifier.of(name.contains(":") ? name : "minecraft:" + name));
-        var world = client.world;
-        var centre = client.player.getBlockPos();
-        ArrayList<int[]> hits = new ArrayList<>();
-        for (int cx = (centre.getX() - radius) >> 4; cx <= (centre.getX() + radius) >> 4; ++cx)
-            for (int cz = (centre.getZ() - radius) >> 4; cz <= (centre.getZ() + radius) >> 4; ++cz) {
-                if (!world.getChunkManager().isChunkLoaded(cx, cz)) continue;
-                var chunk = world.getChunk(cx, cz);
-                var sections = chunk.getSectionArray();
-                for (int i = 0; i < sections.length; ++i) {
-                    if (sections[i] == null || sections[i].isEmpty() || !sections[i].hasAny(state -> state.isOf(block))) continue;
-                    int base = chunk.sectionIndexToCoord(i) << 4;
-                    for (int y = 0; y < 16; ++y) for (int z = 0; z < 16; ++z) for (int x = 0; x < 16; ++x)
-                        if (sections[i].getBlockState(x, y, z).isOf(block)) hits.add(new int[]{(cx << 4) + x, base + y, (cz << 4) + z});
-                }
-            }
-        hits.sort(Comparator.comparingDouble(h -> centre.getSquaredDistance(h[0], h[1], h[2])));
-        StringBuilder list = new StringBuilder();
-        for (int i = 0; i < Math.min(16, hits.size()); ++i) list.append(' ').append(hits.get(i)[0]).append(',').append(hits.get(i)[1]).append(',').append(hits.get(i)[2]);
-        log("find " + name + ": " + hits.size() + " within " + radius + " blocks of " + centre.toShortString() + ":" + list);
     }
 
     /** After a frame: the actions due and the player's controls for the ticks before the next frame. */
@@ -824,16 +655,11 @@ final class Film {
         Files.createDirectories(out);
         var fb = client.getFramebuffer();
         int w = fb.textureWidth, h = fb.textureHeight;
-        csv = new StringBuilder("frame,time,gpu_ms,wall_ms,internal_width,internal_height,exposure,player_x,player_y,player_z,cam_x,cam_y,cam_z,cam_yaw,cam_pitch\n");
+        csv = new StringBuilder("frame,time,gpu_ms,wall_ms,internal_width,internal_height,exposure,player_x,player_y,player_z,cam_x,cam_y,cam_z,cam_yaw,cam_pitch,transport,reference_spp\n");
         gpuTimes.clear(); wallTimes.clear(); buried = 0;
         if (shot.video) {
-            // RGB without chroma subsampling: the edit grades these frames again
-            List<String> command = List.of(FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba",
-                    "-s", w + "x" + h, "-r", String.valueOf(CLOCK_FPS), "-i", "-", "-vf", "vflip", "-c:v", "libx264rgb",
-                    "-preset", "veryfast", "-crf", "5", "-g", String.valueOf(CLOCK_FPS), out.resolve(shot.name + ".mkv").toString());
-            encoder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(out.resolve("ffmpeg.log").toFile()).start();
-            pipe = Channels.newChannel(encoder.getOutputStream());
-            if (pixels == null || pixels.capacity() != w * h * 4) { if (pixels != null) MemoryUtil.memFree(pixels); pixels = MemoryUtil.memAlloc(w * h * 4); }
+            encoder = new FilmEncoder(FFMPEG, out.resolve(shot.name + ".mkv"), w, h, CLOCK_FPS, shot.frames);
+            pixels = MemoryUtil.memAlloc(encoder.frameBytes());
         }
         log(shot.name + ": recording " + shot.frames + " frames at " + w + "x" + h + ", exposure " + (CameraFrame.manual > 0 ? "locked " + CameraFrame.manual : "automatic"));
     }
@@ -841,24 +667,16 @@ final class Film {
     private static void capture(MinecraftClient client, double wallMs) throws IOException {
         var fb = client.getFramebuffer();
         if (shot.video) {
-            if (!encoder.isAlive()) throw new IOException("ffmpeg ended, see ffmpeg.log");
-            int old = glGetInteger(GL_TEXTURE_BINDING_2D), pack = glGetInteger(GL_PIXEL_PACK_BUFFER_BINDING);
-            int align = glGetInteger(GL_PACK_ALIGNMENT), row = glGetInteger(GL_PACK_ROW_LENGTH);
-            int rows = glGetInteger(GL_PACK_SKIP_ROWS), skip = glGetInteger(GL_PACK_SKIP_PIXELS);
-            try {
+            encoder.checkFrame(fb.textureWidth, fb.textureHeight);
+            int old = glGetInteger(GL_TEXTURE_BINDING_2D);
+            try (var transfer = new GlState.Pixels()) {
                 glBindTexture(GL_TEXTURE_2D, fb.getColorAttachment());
-                glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
-                glPixelStorei(GL_PACK_ALIGNMENT, 1); glPixelStorei(GL_PACK_ROW_LENGTH, 0);
-                glPixelStorei(GL_PACK_SKIP_ROWS, 0); glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
                 pixels.clear();
                 glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
             } finally {
-                glPixelStorei(GL_PACK_ALIGNMENT, align); glPixelStorei(GL_PACK_ROW_LENGTH, row);
-                glPixelStorei(GL_PACK_SKIP_ROWS, rows); glPixelStorei(GL_PACK_SKIP_PIXELS, skip);
-                glBindBuffer(GL_PIXEL_PACK_BUFFER, pack);
                 glBindTexture(GL_TEXTURE_2D, old);
             }
-            while (pixels.hasRemaining()) pipe.write(pixels);
+            encoder.write(pixels);
         }
         if (shot.png && frameIndex % shot.every == 0) {
             try (NativeImage image = ScreenshotRecorder.takeScreenshot(fb)) {
@@ -869,49 +687,75 @@ final class Film {
         gpuTimes.add(gpu); wallTimes.add(wallMs);
         ClientPlayerEntity p = client.player;
         double[] c = pose != null ? pose : new double[5];
-        csv.append(String.format(Locale.ROOT, "%d,%.4f,%.3f,%.3f,%d,%d,%.6g,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f%n", frameIndex, scriptTime, gpu, wallMs,
-                SpectralClient.renderWidth(), SpectralClient.renderHeight(), SpectralClient.lastExposure, p.getX(), p.getY(), p.getZ(), c[0], c[1], c[2], c[3], c[4]));
+        csv.append(String.format(Locale.ROOT, "%d,%.4f,%.3f,%.3f,%d,%d,%.6g,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%d,%d%n", frameIndex, scriptTime, gpu, wallMs,
+                SpectralClient.renderWidth(), SpectralClient.renderHeight(), SpectralClient.lastExposure(), p.getX(), p.getY(), p.getZ(), c[0], c[1], c[2], c[3], c[4], transport,
+                (transport & 32) == 0 ? 0 : Math.round(NativeBridge.historyLength())));
     }
 
     private static void finish(MinecraftClient client) throws IOException {
         Path out = root.resolve("out").resolve(shot.name);
         String encoded = "";
         if (encoder != null) {
-            pipe.close();
-            try { encoded = " ffmpeg_exit=" + encoder.waitFor(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-            encoder = null; pipe = null;
+            try (var video = encoder) {
+                video.finish();
+                encoded = " ffmpeg_exit=0";
+            } finally {
+                encoder = null;
+                releasePixels();
+            }
         }
         Files.writeString(out.resolve("frames.csv"), csv);
         double[] gpu = gpuTimes.stream().mapToDouble(Double::doubleValue).sorted().toArray();
         double[] wall = wallTimes.stream().skip(1).mapToDouble(Double::doubleValue).sorted().toArray();
         var fb = client.getFramebuffer();
         String summary = String.format(Locale.ROOT,
-                "shot=%s frames=%d fps=%d output=%dx%d internal=%dx%d bounces=%d flags=%d dlss=%d cache=%s%n" +
+                "shot=%s frames=%d fps=%d output=%dx%d internal=%dx%d bounces=%d flags=%d dlss=%d cache=%s transport=%d%n" +
                 "gpu_p50_ms=%.2f gpu_p95_ms=%.2f gpu_max_ms=%.2f capture_wall_p50_ms=%.2f exposure=%.5g camera_in_block=%d denoiser=%s%s%n",
                 shot.name, shot.frames, CLOCK_FPS, fb.textureWidth, fb.textureHeight, SpectralClient.renderWidth(), SpectralClient.renderHeight(),
-                SpectralClient.bounces, SpectralClient.flags, SpectralClient.dlssQuality, SpectralClient.neuralCache,
-                percentile(gpu, .5), percentile(gpu, .95), percentile(gpu, 1), percentile(wall, .5), SpectralClient.lastExposure, buried,
+                SpectralClient.bounces, SpectralClient.flags, SpectralClient.dlssQuality, SpectralClient.neuralCache, transport,
+                percentile(gpu, .5), percentile(gpu, .95), percentile(gpu, 1), percentile(wall, .5), SpectralClient.lastExposure(), buried,
                 SpectralClient.dlssStatus, encoded);
         Files.writeString(out.resolve("summary.txt"), summary);
         log(shot.name + ": done. " + summary.trim().replace("\n", " | ").replace("\r", ""));
-        close(client);
+        close(false);
     }
 
     private static double percentile(double[] sorted, double q) {
         return sorted.length == 0 ? 0 : sorted[Math.clamp((int)Math.ceil(q * sorted.length) - 1, 0, sorted.length - 1)];
     }
 
-    private static void abort(MinecraftClient client) {
-        if (encoder != null) { encoder.destroy(); encoder = null; pipe = null; }
-        try { if (shot != null) close(client); } catch (IOException e) { phase = Phase.IDLE; shot = null; }
+    private static void releasePixels() {
+        if (pixels != null) {
+            MemoryUtil.memFree(pixels);
+            pixels = null;
+        }
+    }
+
+    private static void abort() {
+        if (encoder != null) {
+            try { encoder.close(); } catch (IOException e) { log("encoder cleanup failed: " + e); }
+            encoder = null;
+        }
+        releasePixels();
+        try { if (shot != null) close(true); } catch (IOException e) { log("cannot archive failed take: " + e); }
     }
 
     /** The script leaves the inbox whether the shot worked or not: a broken one must not run again and again. */
-    private static void close(MinecraftClient client) throws IOException {
+    private static void close(boolean failed) throws IOException {
         release();
+        waitingSince = 0;
         path.clear(); timelapse = 0; tickCommand = null; flights.clear();
         Path file = shot.file;
         shot = null; phase = Phase.IDLE; pose = null;
-        Files.move(file, root.resolve("done").resolve(file.getFileName()), StandardCopyOption.REPLACE_EXISTING);
+        sampling = null;
+        if (previousReference != null) {
+            SpectralClient.reference = previousReference;
+            previousReference = null;
+        }
+        layer = null;
+        volumes = bubbleVolumes = null;
+        bubbles = null;
+        coating = null;
+        Files.move(file, root.resolve("done").resolve(file.getFileName() + (failed ? ".failed" : "")), StandardCopyOption.REPLACE_EXISTING);
     }
 }

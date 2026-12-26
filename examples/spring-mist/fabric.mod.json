@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "spring_mist_example",
+  "version": "1.0.0",
+  "name": "Spring Mist",
+  "environment": "client",
+  "entrypoints": { "spectralgi": ["example.SpringMist"] },
+  "depends": { "spectralgi": "*", "java": ">=21" }
+}

@@ -7,11 +7,24 @@ import java.nio.ByteOrder;
 final class NativeDenoise {
     private NativeDenoise() {}
 
-    static float[] temporal(int w, int h, float[] color, float[] albedo, float[] normal, float[] motion, float[] previous, boolean first) {
+    static float[] temporal(int w, int h, float[] color, float[] albedo, float[] normal,
+                            float[] motion, float[] previous, FilmSpace space) {
+        return temporal(w, h, color, albedo, normal, motion, previous, space, null);
+    }
+
+    // Return the filtered residual. Keep the same component out of both
+    // frames so a bright star cannot leave a trail in the history.
+    static float[] temporal(int w, int h, float[] color, float[] albedo, float[] normal,
+                            float[] motion, float[] previous, FilmSpace space, StarGuide.Footprint stars) {
         ByteBuffer c = RenderQueue.floats(color), a = RenderQueue.floats(albedo), n = RenderQueue.floats(normal);
         ByteBuffer m = RenderQueue.floats(motion), p = previous != null ? RenderQueue.floats(previous) : null;
         ByteBuffer o = ByteBuffer.allocateDirect(color.length * 4).order(ByteOrder.nativeOrder());
-        NativeBridge.denoiseTemporal(w, h, c, a, n, m, p, o, first || previous == null);
+        if (stars != null) stars.remove(c.asFloatBuffer());
+        space.encode(c, 3);
+        space.encode(a, 3);
+        if (p != null) space.encode(p, 3);
+        NativeBridge.denoiseTemporal(w, h, c, a, n, m, p, o, p == null);
+        space.decode(o, 3);
         float[] out = new float[color.length];
         o.asFloatBuffer().get(out);
         return out;
@@ -32,10 +45,18 @@ final class NativeDenoise {
 
     /** Temporal denoising with 2x upscaling (OptiX TEMPORAL_UPSCALE2X): returns 2w x 2h RGB in the renderer row order. */
     static float[] upscale(int w, int h, float[] color, float[] albedo, float[] normal, float[] motion, boolean first) {
+        return upscale(w, h, color, albedo, normal, motion, first, FilmSpace.OBSERVER);
+    }
+
+    static float[] upscale(int w, int h, float[] color, float[] albedo, float[] normal, float[] motion,
+                           boolean first, FilmSpace space) {
         ByteBuffer c = RenderQueue.floats(color), a = RenderQueue.floats(albedo), n = RenderQueue.floats(normal);
         ByteBuffer m = motion != null ? RenderQueue.floats(motion) : null;
         ByteBuffer o = ByteBuffer.allocateDirect(color.length * 16).order(ByteOrder.nativeOrder());
+        space.encode(c, 3);
+        space.encode(a, 3);
         NativeBridge.denoiseUpscale(w, h, c, a, n, m, o, first);
+        space.decode(o, 3);
         float[] out = new float[color.length * 4];
         o.asFloatBuffer().get(out);
         return out;

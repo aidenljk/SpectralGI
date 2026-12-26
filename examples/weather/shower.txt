@@ -1,0 +1,5 @@
+# shot_s elapsed_s wind_x wind_z cover rain thunder local wet sun_az sun_el daylight moon
+0   0   6.0 2   .55 .00 0    0    .20  36 39 1.00 0
+2   2   7.5 3   .62 .22 .1   .15  .48  36 39 .81  0
+4   4   9   6   .69 .74 .46  .75  .78  36 39 .36  0
+6   6   7   8   .77 .93 .64  .95  .94  36 39 .20  0

@@ -12,6 +12,15 @@ License of SpectralGI itself and keep their own licenses.
    The license texts and third-party program notices shipped with the binary distributions of components 2 to 4
    are packed next to the libraries in native/licenses/.
 
+Separate data notices in assets/spectralgi/ accompany the numerical tables.
+  observer.txt    CIE 1931 two-degree colour matching functions (CC BY-SA 4.0).
+  daylight.txt    Solar irradiance and ozone absorption (CC BY 4.0).
+  pigments.txt    USGS Spectral Library Version 7 (CC0 1.0).
+
+The optical constants for eight metals are derived from the refractiveindex.info database
+(CC0 1.0, M. N. Polyanskiy, Scientific Data 11, 94, https://doi.org/10.1038/s41597-023-02898-2).
+Sources and transformations are listed in tools/materials/README.md in the source tree.
+
 The device code is compiled with the NVIDIA OptiX 8.1 headers and the NVIDIA CUDA 12.9 headers; no NVIDIA OptiX or
 CUDA binary is redistributed. The renderer uses the OptiX and CUDA components of the installed NVIDIA display driver.
 

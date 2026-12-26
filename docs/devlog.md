@@ -1245,6 +1245,95 @@ the same DLSS RR feature (DLAA) as the real-time path instead of OIDN, which fla
   and sakura split over 3 / 4 GPUs (FIRST / frame count, raw frames rsynced to one host, `merge.sh` runs RR + encode).
 - `edit-promo.py`: five shots, title "When light takes shape" / "当光拥有了形状".
 
+### 2026-12-06 (night): EXR frames for a local grade; the FIRST split never worked
+
+- The edit moves to the maintainer's machine, graded from half-float OpenEXR frames downloaded as they render.
+  `RrDenoise -Dexr=<dir>` writes each RR frame as a scanline EXR (B/G/R half, ZIP with OpenEXR's byte split + delta
+  predictor, own writer; the shot exposure is baked in and stored as `spectralgiExposure`); checked with ffmpeg's
+  decoder and an independent Python reader: after the display curve within 1/255 of RrDenoise's PNG (ffmpeg's EXR
+  decoder clips at 1.0, so its pixels above 1 differ). ~13 MB per 1440p frame (PNG 7.5 MB). `-Dfollow=true` denoises
+  frames as the renderer completes them (waits for the full `152 + 68 w h` byte dump); `rrlive.sh` runs it per part.
+- While wiring that up: the split renders' later parts (FIRST=89 / 178) had rendered frames 0..58 again. Cinema's
+  resume tests the frame's last output, the PNG preview when the job writes one, and the placeholders were `.aov`
+  only; 2 GPUs x 8.5 h duplicated Korea's frames. render-shot.sh now also makes `.png` placeholders; grotto re-split
+  89..164 / 165..240 and sakura re-split so the four GPUs end together.
+- The download link from the hosts is ~9 Mbit/s per connection: `fetch-exr.py` pulls the hosts in parallel.
+
+### 2026-12-07: split parts ran past their end; the downloader hung; local grade and edit
+
+- The split parts never stopped at their last frame: render-shot.sh hands `[frames]` to PromoVideo, but Cinema renders
+  to the end of the track, so Korea's grotto 0..88 went on to 165 and Indonesia's 89..164 to 194 (~11 GPU hours of
+  duplicates; the watcher only looked for finished jobs and new files, both of which kept coming). render-shot.sh now
+  ends a part the way FIRST starts one, with placeholders for the frames after it (Cinema checks them per frame, so
+  placeholders added to a running part stop it too), counts only real frames, and deletes the placeholders in every case.
+- `fetch-exr.py` sat 13 h on one `ssh ... tar cf -` whose link had gone quiet: ssh now runs with
+  `ServerAliveInterval=15` / `ServerAliveCountMax=4`. That catches a dead link but not a live one whose transfer
+  stalls: a stream from Indonesia stopped after 18 frames and sat 3.5 h with the keepalives answered. Each tar stream
+  now has a watchdog that kills it after 120 s without a byte; the round reports the host as failed and the next
+  round resumes from the last whole frame. Korea -> here runs ~0.4 Mbit/s per connection and drops streams ("unexpected
+  end of data"), four connections together ~1.2 Mbit/s: the downloader now pulls each host over 4 interleaved
+  streams of 6-frame tars, and a dropped stream retries its remaining frames at once (it used to idle until the round
+  ended). One more hang: an ssh stayed up after its tar had ended and every frame was written, and the wait for it
+  (after the watchdog had stopped) blocked the round for 50 min; the wait now kills ssh after 30 s.
+- With $8.43 credit left the rest of sakura was re-split to end together (Korea 0..71 at 480 s, California 72..153,
+  Indonesia 154..216 and 217..240 at 400 s), and the stills are taken from the final EXR frames instead of separate
+  900 s renders.
+- Local side: ffmpeg 9.1 (gyan.dev essentials, sha256 checked). `grade-promo.py` grades the EXR frames with Grade.java
+  into ProRes 422 HQ clips (cathedral: 193 frames in 13 s on 24 cores; a clip frame is within 3/255 of the graded
+  still at the 99th percentile, the rest is 4:2:2 chroma at coloured edges). Grades so far: cathedral -0.2 EV,
+  contrast 1.15, warm, vignette (the haze read flat); grotto -1.3 EV (the snow clipped near white at exposure 2.5);
+  harbor-glide -0.3 EV, contrast 1.2, cool, vignette (the moonlit sky read grey-flat); harbor-village -0.1 EV,
+  contrast 1.12, slightly cool (already well exposed at dusk).
+  edit-promo.py runs on Windows (YaHei captions, `.mov` clips); a stand-in cut checked title, captions and end card.
+- The host-to-host link turned out to be ~1.2 Mbit/s (Korea -> Indonesia), far too slow for 250 MB AOV dumps, so the
+  full-sequence merge across hosts is dropped: `rrfinal.sh` gives the parts that rendered on one host a single RR
+  history (grotto 89..240, sakura 154..240; village is whole on Indonesia), and the other parts' live frames are final.
+  Checked at grotto's Korea/Indonesia seam (88 -> 89): frame-to-frame difference 19.3 against 17.4..18.6 around it,
+  brightness continuous, fine detail within 4%; no visible jump, so no warm-up frames.
+
+### 2026-12-08: promo delivered; sakura seams; fleet destroyed
+
+- All renders ended at ~00:35 UTC (sakura's final RR pass on Indonesia, 154..240, ~15 s a frame, mostly reading the
+  250 MB dumps). Each host was destroyed as soon as the state file showed every frame it served downloaded with the
+  right size and nothing left running on it (California 00:10, Korea 00:25, Indonesia 00:38 UTC). Spent ~$20.0 of
+  the $20 budget plus $3 reserve.
+- Sakura seams: Korea -> California (71 -> 72, live frames on both sides) is smooth (brightness keeps its slope,
+  detail +3% for one frame). California -> Indonesia (153 -> 154) is not: 154 is the first frame of the final RR pass,
+  with no history, and up to 20% brighter in places than 153 and 155 (a one-frame flash; scaling cannot fix a
+  non-uniform error). `grade-promo.py` replaces it in the clip by the mean of the graded neighbours (`REPAIR`), the
+  EXR stays as rendered; brightness then runs 87.0 / 86.6 / 86.3, and the blend reads as motion blur at 24 fps.
+- Grades: sakura +0.15 EV, contrast 1.1, saturation 0.95, a little less green (the underwater half reads strongly
+  cyan). Stills come from the final EXR frames: cathedral 96, sakura 200, harbor-glide 0, village 192, grotto 160.
+- Edit: one-pass x264 at `-b:v 40M` averaged 35.6 Mbit/s (the black title and end cards cost nothing), two passes
+  39.0. `-color_primaries` / `-color_trc` were not written by ffmpeg 9.1 here (only the matrix); the `setparams`
+  filter before `format=yuv420p` tags all four. Cuts: 47.9 s, 2560x1440, 24 fps, zh and en.
+
+### 2026-12-08: promo recut as a real promo (soundtrack, transitions, particle logo)
+
+- The first cut (five clips with cross-fades, burned-in captions, silent) was rejected: a promo needs music, designed
+  transitions and an ending. The new edit keeps the graded clips and replaces the rest, all local and CPU only.
+- `Music.java`: an original soundtrack synthesised in Java (no samples, nothing to license): 120 BPM in D minor so
+  one beat is 12 frames at 24 fps and every cut lands on a beat. Supersaw pads, pluck arpeggio, FM bells, supersaw
+  lead, synthesised kick / clap / hats / crash, risers, impacts, Freeverb and a ping-pong delay, kick sidechain, a
+  master low-pass while the sakura camera is under water that opens at the surface (source frame 128 = 18.0 s), and a
+  look-ahead limiter. The minor key resolves to D major when the logo locks. Without listening, the mix was balanced
+  by measurement: per-bus RMS per section (`-Dstats=true`; the kick sat 10 dB over the pads, now -3 dB, the lead
+  +2.3 dB) and loudness (ebur128): -13 LUFS integrated, peak below -1 dBFS.
+- `Promo.java`: the picture, composited in linear light (decode via an sRGB LUT, light layers added as
+  1-(1-base)exp(-L)). Intro: a line of spectral light draws, the theme line reveals glyph by glyph, the line opens
+  like a slit onto the cathedral (8 s, the first impact). Transitions, after the user asked for a modern, minimal,
+  elegant and smooth style (a first version with a rainbow prism band, a white zoom flash with radial blur and
+  chromatic aberration was too loud): a soft diagonal wipe with a hairline of light and a little parallax (cathedral
+  -> sakura, 1 s), a defocus dissolve (sakura softens and pushes in, the harbour settles into focus, 1 s), a
+  light-first dissolve weighted by the incoming frame's luminance (the village windows arrive first), and a slow fade
+  to black after which the line returns and opens onto the grotto (the drop, 36 s). Lower-third captions: index, spectral rule, caption wiped in,
+  English feature tag. Ending: the last grotto frames dissolve from the edges inwards into ~110k light particles
+  (coloured by the frame) that spiral into the SpectralGI wordmark (Century Gothic, "GI" in a spectral gradient),
+  the letters landing left to right in spectral colours, then lock in white at 50 s with a flash, a dispersive
+  shockwave ring, a glint and the tagline.
+- Bug worth remembering: a particle's spiral turned by a fractional number of extra turns, so it ended on the right
+  radius at the wrong angle and the letters never formed; the extra rotation must be whole turns.
+
 ### 2026-12-12: forest light, frame pacing and underwater estimates
 
 - Forests: use leaf transmission in metering, face-anchored cutouts and a surface-distance fade. Keep the
@@ -1338,3 +1427,2528 @@ the same DLSS RR feature (DLAA) as the real-time path instead of OIDN, which fla
   `data/baseline/spectralgi-0.2.0-release-e083d66d.jar` (a default build overwrites `build/libs`). The earlier
   walkthrough and launch film can no longer be rebuilt: their reef, noon, flight and pan inputs were among the
   captures.
+
+### 2026-12-18 and 19 — Spectral preview, sampling and scene extensions
+
+- Split camera work from the wavelength walk. A camera sample still uses four continuous
+  wavelengths. Complete dispersive splits can run in a scalar kernel, keeping the reflection
+  and queue overflow in the packet walk. Checked the rotation in the wavelength alias table,
+  common random stream and signed film against the inline path. [Live transport](live-spectrum.md)
+  describes the memory budget, asynchronous compilation and compensated sampling schedules.
+- Kept the full photo estimators and separately tested their light sampling. Fixes include
+  the cell at a water wall, grazing equiangular proposals and the density of a lamp reached
+  from a local distribution. The [comparisons](transport-validation.md) include runs where
+  fewer samples per second or a brighter rare path outweighed the variance gain. Manifold
+  sampling remains opt-in.
+- The [graphics program](extensions.md) and the [batched Java tracer](ray-queries.md) use
+  the same scene and spectral conventions. Shader changes, a new camera and a changed medium
+  must invalidate the corresponding histories. Short-circuit absent stages in the fixed walk.
+  Changing the proposal of a whole wavelength rule still leaves its four hero choices uniform.
+- Added measured spectral inputs and local scattering models. [Materials](materials.md)
+  distinguishes the optical constants and laboratory data from the mapping to vanilla
+  Minecraft blocks. In particular the two glacier measurements are proxies for the two ice
+  blocks. Closed snow and ice shells can exchange light across the thickness. Open charts,
+  unknown surfaces and mismatched back faces cannot.
+- [Daylight](daylight.md) now includes continuous atmospheric transfer, moving cloud volumes
+  and their own sunlight attenuation, night sky and lunar phases. Live and high-quality shadow
+  marches use different budgets. Replacing a hard cutoff with continuous attenuation near
+  the end of the optical-depth interval improved agreement with the longer march. Weather
+  tracks keep wave, cloud and precipitation clocks distinct.
+- Preserved the vanilla mesh capture and the optional Sodium paths. A distance tile supplies
+  background geometry when fine terrain is unavailable. Re-check column heights and section
+  overlap after changing that boundary. See the [archive fixtures](testing.md#archived-terrain-atmosphere-and-water).
+
+### 2026-12-19 and 20 — Recording, the shutter and moving water
+
+- The asynchronous recorder starts at the first traced frame. The queue streams recordings
+  and verifies the input and completed output files before resuming. The movie index uses a
+  file lock, lengths and CRC32C. A cancellation can interrupt a pass and leaves the current
+  frame unpublished. Photo and movie denoisers are independent. Selecting PNG alone avoids
+  writing an EXR for every test frame.
+- [Shutter exposures](camera.md#exposure-over-time) integrate the camera, the recorded
+  scene and moving weather in signed linear light. A moving emitter at three times and
+  16 spp per time agreed with independent films to a relative L1 error below 2.3e-8 on
+  CPU and GPU. A fixed camera beside a passing boat and a following camera were also
+  compared to equal-budget instantaneous exposures. A nonzero film shift still applies
+  to the entire shutter, including camera and light splats.
+- [Moving hulls](water.md#moving-hulls) use a short, replayable pressure history on a wet
+  grid at the camera. Wake aeration, ballistic spray and vanilla dry interiors are distinct
+  effects. A dry mask is a local exclusion. Using it for the whole camera-medium survey
+  lost the water above some submerged rays. Query the unmasked boundary first, then test
+  the point against the dry volume. A second bug used the preceding frame's geometry to
+  decide the medium. Probe the prepared frame and expose that same effective medium to
+  reconstruction, weather and the Java tracer.
+- Rechecked a 151-frame diving camera. The former blackout at frames 111 through 118 was
+  gone. In an offline seek, frame 118 matched the sequential PNG byte for byte. A moving
+  camera is essential here. A correct static shot on either side of the interface did not
+  cover the failure.
+- Limited the Clenshaw sweep to its possible support and kept the edge coefficients in
+  contiguous arrays. The new Gaussian has a guarded rounding fallback. Dense grid checks,
+  30 paired live images and their exposure and medium records agreed. [Water](water.md)
+  includes the individual solver and frame timings.
+
+## 2026-12-20
+
+- Group surviving lanes by phase and medium before solar sampling, only
+  on the fixed scalar transmission walk. [Live spectrum](live-spectrum.md#grouping-surviving-scalar-wavelengths)
+  reports paired timings, including an interior result that changed sign
+  in a second test. Two experimental reorder placements (after free flight
+  and on the packet walk) failed to launch reliably with CUDA error 700.
+  Neither is included. The failures alone do not identify a driver bug.
+- Added `-FreshWorld` to [scripted shots](../tools/qa/shots.ps1). Reusing a
+  save carried a floating material test platform into an unrelated lake
+  take. A ray through the water hit its underside above the boat. Shooting
+  in a locked, independent copy of the original lake returned sky on the
+  same ray and left the source world byte-identical. Replayed 151 diving
+  and 190 turning frames. The old capture is still useful for paired tests.
+
+- Added a weather-driven [glass surface](materials.md#rain-on-windows) to vertical
+  glass and stained glass. A finite-angle chord map keeps both planes
+  reversible in the collapsed droplet model. An earlier grazing transform
+  trapped enough energy in repeated reflections to miss the glass-side
+  furnace target by about 2.6%. The new two-sided tests measured 0.9988
+  to 1.0008 across the cases in [rain_glass.cpp](../tests/native/rain_glass.cpp).
+  The optional `glass_water` stage can replace the cap slope and coverage.
+- Applied the projected-area adjoint to RGB water photons. The light
+  walk now takes the same correction as the spectral walk, using the
+  normal already computed for the interface. The [wave frame check](../tests/native/wave_frame.cpp)
+  exercises 500,000 incident directions, 32,768 RGB solves on both faces
+  and four furnace tilts. Maximum absolute furnace error was 0.000402.
+- Separated shader pack offline playback from live history. Restore
+  texture and sampler bindings, pixel pack and unpack state, and indexed
+  blend and colour masks. A second attachment with a different blend
+  equation exposed an OpenGL 3.3 ARB fallback error. Both that path and
+  the 4.6 core path passed [the hidden GLFW test](testing.md#shader-pack-playback).
+  Captured wetness, time and thunder now reach the pack.
+- Pin the selected pack for an offline job. Hold the frame until the
+  game thread has finished drawing, encode the post PNG on the worker,
+  then publish the AOV, receipt and status. Include effective sources,
+  textures, linked passes and look controls in the resume identity
+  whenever the job actually uses a pack. The extra SGI2 bit is appended
+  after the existing planes. Unstyled jobs keep their original signature.
+
+### 2026-12-20 — Window visibility, particle focus and sub-frame clocks
+
+- The original visibility ray stopped at a clear pane. The
+  [projected window](materials.md#a-window-between-the-eye-and-a-falling-particle)
+  now checks a single parallel slab on the path to a drop or flake. For
+  80,000 numerical tests, the maximum Snell, endpoint, solid-angle and
+  velocity errors were 4.63e-6, 4.45e-6, 1.07e-5 and 4.51e-4.
+- Reuse the pupil map for transport and [airborne weather](camera.md#rain-and-snow-through-the-lens).
+  With a flag across the pupil, integrated opacity was 0.50178 of the
+  unmasked view for rain and 0.50164 for snow. The standalone ray query
+  matched both native detector images. With no window, projecting from
+  local coordinates avoided the 0.30% drift at an origin shift of 1024.
+  Sharing the same raster loop across lighting branches also removed
+  subpixel coverage changes when a lamp toggles.
+- Tested both sides of a wet window in independent Fabric and Sodium
+  0.8.15 worlds. The latter loaded 1,681 generated atlas materials and
+  linked the depth-independent test pack. Captured five views at
+  1600 × 900, with 1067 × 600 spectral transport and DLSS reconstruction.
+  In [PaneRainTest](../tests/PaneRainTest.java) the wet to dry ratio of
+  mean green radiance for a finite lamp was 0.78851 for GPU path tracing,
+  0.78950 for Embree, 0.78745 for live spectral, 0.78493 for live RGB and
+  0.78742 for bidirectional tracing. This depends on the lamp's extent.
+- The cinema clock also advanced rain during an open shutter. Applying a
+  full streak at every midpoint integrated that motion twice. Share the
+  stratum duration with the spray generator. Carry the time residual to
+  the lattice and wave phases. [The nine-stratum test](testing.md#rain-glass-and-the-camera-shutter)
+  reduced relative L1 opacity error from 0.3772 to 0.0450, near midnight.
+- Keep the scene-frame offset in the transmission runner separate from
+  the elapsed-time counter. The three capacity checks still passed with
+  the corrected timer and completed in 6.17 s with a warm driver cache.
+
+### 2026-12-20 — Camera sequences and the cost of a wet pane
+
+- Use a scrambled digital net for independent PATH and BRANCHED camera samples.
+  The detector inputs and early decisions have fixed dimensions. Split descendants
+  must never reuse the interface variate that created them. Replay the pupil
+  and filter by sample index for motion. The photon and adaptive estimators
+  retain their existing sampling laws. See [ray queries](ray-queries.md#reproducible-samples).
+- The earlier prototype and the compact recurrence match in all 11 × 65,536
+  columns evaluated as points. The native and Java tests digest all axes
+  across the first rollover. Prism Path revision 6 carries roulette seeds with
+  the queue. IntegratorParity checks identical guides and signed colours at
+  passes 65,535 and 65,536 when processing reversed subtiles.
+- Passing a surface member by reference into the droplet routine raised
+  OptiX live state from 224 to 352 bytes in transmission and 768 to 864 in
+  packet transport on the RTX 5060 Laptop GPU. A local normal restores those
+  sizes. Changing only the wet marker left both large. In two orders at
+  1067 × 600 reconstructed to 1600 × 900 the mean full frame times changed
+  by −4.95 / −3.45% on the turn, −6.08 / +0.21% on the dive and −5.44 /
+  −8.68% in the storm. Same medium on all frames. The storm exposure
+  matched exactly. The turn and dive differed by at most 0.00222% and
+  0.0627% respectively. The strict history test detects both changes.
+  The three separate signed transport replays at 272 × 153 for eight frames
+  had maximum component differences 2.24e−7, 0 and 3.73e−9.
+
+### 2026-12-20 — Rain and snow at the pier
+
+- Added an optional [3D biome field](daylight.md#rain-and-snow-in-one-frame).
+  The uniform path still accepts the old camera records. A mixed scene
+  adds 348 floats ahead of the program, including its own tag and version.
+  Only the 160 ordinary camera values go into the launch parameters.
+  Validation rejects bad versions, tags, spacing, reserved phase values
+  and nonzero padding. The test with a full-length shader now checks
+  both record sizes and removing a map after attaching a program.
+- The Sodium 0.8.15 run at 1600 × 900, spectral transport and DLSS Quality
+  captured the same 3305 rain / 791 snow samples with the eye on either
+  side of the pier. Replacing the river biome on the right with desert
+  changed 793 samples to dry and retained all 791 snow samples.
+  The capture tool sets clear weather before each shot. The corrected
+  shot list reapplies rain after each move.
+- In the isolated window test the local map and uniform rain agreed
+  to all eight printed decimals on the CPU and GPU separately. Both
+  controls include the same cloud cover and camera-local atmosphere.
+  In a separate ray query, the camera was dry and the window was wet.
+  The shader saw 1306 wet sites in 8192 uniformly spaced probes.
+- Checked the example Java integrator against native unidirectional
+  transport on the lamp (131 × 67, six runs of 24 samples) and
+  mixed-weather pier (64 × 36, six runs of 32 samples). The ratios
+  of mean luminance were 0.997624 and 1.001183, each within one
+  estimated standard error of parity. These compare the light
+  transport before displaying the separate precipitation layer.
+
+### 2026-12-20 · Live frame lifecycle and linear readback
+
+- Split live dispatch, resource preparation and reconstruction into
+  `live_frame.cpp`. The pure frame policy has a host test for motion,
+  changed lightning positions and flag combinations. The refactor
+  passed the 19 checks in its GPU run with the same device programs.
+- Added opt-in reconstructed RGB readback for game QA and headless
+  preview. It uses bounded staging and the current render surfaces.
+  A blue signal of 0.1 with gain 3.5 read back as 0.10000 through
+  Ray Reconstruction and 0.10004 through OptiX. Checked signed color,
+  byte buffer slices, invalidation after resize, timing, lightning,
+  post effects and sampling on the packaged implementation (6/6
+  including class compilation).
+- Reproduced a night brightness loss on a snowy pier in the Sodium
+  test world. A 16-chunk capture contained all 2033 sections. At
+  1280 × 720, raising the light range from 48 to 224 blocks increased
+  the replay table from 70 to 4563 faces and reduced mean unexposed
+  deck luminance from 0.00191 to 0.00093 under auto exposure. Fixed
+  exposure at 128 reduced it further. Track this as a live sampling
+  and reconstruction issue. A small scene alone misses it.
+
+### 2026-12-20 · Replaying a light table
+
+- Snapshot v5 stores the live distance tiers, coverage transition and
+  light search radius. Both camera-only and full reads check every field.
+  Keeping the old defaults still writes version 3 or 4. The independent
+  photo renderer ignores these settings.
+- The Java validation run passed 34 checks including legacy scenes,
+  a base camera in a v5 scene, a graphics extension and invalid fields.
+  With 176 blocks, an 80-block near tier, a 16-block band and three
+  far bounces, a headless preview restored the same 4506 emitting
+  faces as the in-game capture. A CLI override allows comparisons
+  against earlier scenes.
+
+### 2026-12-20 · Changing geometry without rebuilding local lighting
+
+- Keep the light table across non-emissive replacements. Rebuild when
+  a section gains, loses or changes emission or a sorted section edit
+  renumbers any emitter in the acceleration structure. The latter
+  invalidates the reverse MIS keys even when every lamp stays still.
+  `LightGridUpdateTest` checks insertion on either side of an emitter,
+  replacements, deletion, a change in radius and movement of the viewer.
+  The selected GPU group passed 6/6 including class compilation.
+- Compared a fixed replay of 2033 sections and 4506 emitting faces
+  while replacing a non-emitting secondary-ray entity every frame
+  at a constant section key. Balanced spectral transport, no DLSS,
+  640 × 360. Discarded 48 frames per run and timed the next 240, from
+  section upload to return from the draw. Separate sample readback
+  follows each timed interval. ABBA median wall times 73.36, 13.10,
+  12.73, 74.91 ms. All four runs produced identical checksums of two
+  raw channels sampled at every seventeenth pixel on each frame.
+  This measures redundant table construction in the original build
+  on this PC. There is no equivalent gain on unchanged static geometry.
+
+### 2026-12-20 · Host cost of a full rebuild
+
+- Moved collection, atlas measurements and reverse indexing to
+  `native/emitter_table.cpp` in both build scripts. The average of
+  36 texels per face now uses a 256-value lookup evaluated with the
+  same host sRGB transfer. The shader and spectral measurements on
+  light hits are unchanged. Select entity lights by their actual
+  position, since an entity batch can span several section boxes.
+- Isolated the cost of texel conversion with table reuse disabled
+  in a comparison build. Using the same replay as above, median wall
+  times over 144 moving frames in BAAB order were 15.65, 74.73,
+  73.93 and 14.73 ms. B uses the lookup. All sampled pixel signatures
+  matched. A render stream event pair may include time waiting for
+  host work before a launch. Do not count that as GPU shader time.
+- With both optimizations and a separate compilation unit, a 240-frame
+  repeat took 12.79 ms at the median and 13.12 ms at the 95th percentile.
+  Eleven checks passed including the extended light edit test, which
+  now also places a nearby lamp in a distant entity batch. A host test
+  checked the sampling mass of 1,000,002 light faces and reverse densities.
+
+### 2026-12-20 — Small lights above caves
+
+- A median split can put a lantern and a large patch of lava in one
+  leaf range of the sixteen-slot cut. Split the widest axis at its
+  geometric centre, falling back to the median below a 1/16 fraction.
+  Refine by sphere distance and root power, then assign local mass with
+  a softened inverse cube. This changes proposals only. Keep global
+  draws, representable CDF intervals and the matching reverse density.
+  In `tests/native/light_tree.cpp` four deck fixtures amid 4480 buried
+  faces received 0.972 of the local mass on average (minimum 0.957)
+  versus 0.589 (minimum 0.293). The dark-table case is also covered.
+- In two batches of eight offline 256 × 144 estimates at 32 spp, divide
+  per-pixel variance by squared luminance from the other batch, floored
+  at 5% of its frame mean. New/old ratios for night pier, lantern,
+  interior, wet pier, forest, sky, dive, wake and ice were 0.745, 0.898,
+  0.534, 0.711, 0.945, 1.042, 0.996, 1.030 and 0.806 respectively.
+  The corresponding raw Y ratios were 0.991, 0.996, 0.864, 0.994, 0.975,
+  0.993, 1.009, 1.000 and 0.957. No frame mean shift exceeded one
+  estimated standard error. A concurrent build rules out timing claims.
+- Interactive spectral walks keep absolute power in the grid, use it
+  to allocate more draws to nearby lamps in the dark, and keep the
+  relative key and sky shares. Explicit `lights` programs still set
+  the family mixture. Reference walks skip this allocation. At high
+  gain the RR input guard allows two more stops on ordinary surfaces.
+  The signed linear estimator and the offline image bypass that guard.
+- At 640 × 360 to 960 × 540 on the 4506-face pier replay, gain 128,
+  the candidate reduced one-stop changes during a turn from 59.4 to
+  41.2 per million pixels and bright ones from 34.5 to 19.5. Still
+  mean absolute change rose from 0.00225 to 0.00349 stops, with
+  1.6 versus 1.9 jumps per million. The input to this diagnostic is
+  log2(0.02 + gain × positive Y). It includes disocclusions and real
+  shading changes. Two- and four-candidate resampling raised the
+  still jump count above 100 per million and were left out.
+
+### 2026-12-20 — The low channel in the courtyard
+
+- Verified the spectral light grid in a fresh Sodium 0.8.15 instance.
+  Both game captures had 2033 sections and 4506 emitting faces. The
+  quad count differed by one. In the central 14% of the deck, between
+  53% and 85% of the frame height, mean reconstructed linear Y at night
+  changed from 0.000505 to 0.002118. Automatic gain changed from 128
+  to 60.74. Daylight Y in the same region was 0.02329 and 0.02335.
+  Replaying one frozen night capture at gain 128 for 192 frames without
+  the precipitation overlay yielded 0.000548 and 0.002005 with RR, and
+  0.002103 with the new walk and OptiX. The shaded post remains dimmer
+  with RR (0.000104 vs 0.000148). The close-up still needs work.
+- Added a [three-step terrain response](daylight.md#drainage-on-wet-blocks).
+  Storage is computed once per wet terrain map, separately from the
+  storm clock. A double-precision NumPy edge solver and the packaged
+  CUDA gather agreed exactly on 1,382,406 quantized values, including
+  the halo around partial tiles. Isolated CUDA event timings on the RTX
+  5060 Laptop, median of nine batches of 96 launches, forward and reverse
+  order: 384² 0.0211/0.0231 ms, 192² 0.0107/0.0114 ms, 640²
+  0.0535/0.0536 ms, 1024² 0.1275/0.1275 ms. Excludes surface upload,
+  initial linking, host preparation, and shading.
+- The [courtyard](testing.md#terraced-rain-courtyard) isolates an exposed
+  channel, a pool rim and covered andesite. Replayed frozen scenes at
+  1152 × 648, DLSS Quality, 176 frames and the captured gain. Absolute
+  dry-control luminance differences were zero. After the shower, wetness
+  0.768, linear Y in a patch of the raised left edge fell to 0.791 of
+  the uniform-film result. The low channel retained its reflections.
+- Three [pack stages](extensions.md#weather-stages) let a pack control
+  the film after the dry material, particle radiance before pane tint
+  and the shutter footprint. The stage mask is now 64 bits across Java,
+  JNI, host validation and OptiX specialization. The top bit marks the
+  need for an immutable post image. Archives keep the same opcodes,
+  stage numbers, version and word limit.
+
+### 2026-12-20 · Linked post effects
+
+Moved composite dependency selection and uniform state out of ShaderPost.
+Walk the linked stages backwards, accounting for declared outputs of failed
+stages and the scene texture independently from the presentation target.
+Depth-free tails can still run. Generate the requested mip levels on capture,
+clear and buffer flips. Reject incompatible sampler types and bounded invalid
+output indices before allocating frame targets. Retain the captured moon
+phase and use residual wetness while tracing. The first frame uses its own
+view as history. Reuse uniform backing arrays across frames.
+
+Both hidden NVIDIA GL profiles passed the pixel, state and pinned output
+tests. Forward simulation agreed on 16,384 randomized depth and clearing
+choices. The linked selection signature now includes the output attachment.
+Existing styled cinema receipts require a new take because the interpretation
+of an unchanged shader pack can change. Unstyled receipts are unaffected.
+
+### 2026-12-20 · Replay exposure
+
+Headless preview and sequence can now hold a captured or explicit gain, or
+return to metering. LiveTimingTest checks the CSV for both a dive recording
+and a still. The courtyard test used the same captured terrain and 3,809
+active light faces, 768 × 432 reconstructed to 1152 × 648. All 178 draws
+(including warmup) in each run used gain 10.25. With drizzle.sgi the mean
+reconstructed linear luminance ratio was 0.588 on the left exposed edge,
+0.983 in the channel and 1.005 under the eave. This comparison includes
+the pack's streak changes and one temporally reconstructed frame per case.
+It is a visual integration check, not an isolated film reflectance test.
+
+### 2026-12-20 · Adaptive estimates, dispatch and restart
+
+Use centred colour and tile moments and a weighted recurrence for photon estimates.
+Account for each reconnected sample after both splat images have been folded.
+A 16,384-sample test at 8192 ± 0.5 gave variance 0.250000417 against 0.25 in
+double precision. The previous raw-moment subtraction gave zero.
+
+The scheduler keeps the PT prefix lists, counts and reconnection map until a
+decision changes. It rebuilds by stable counting in at most eight sample bins.
+A standalone CPU microbenchmark on mixed synthetic 3840 × 2160 maps measured
+1.074 → 0.230 ms to rebuild, and 1.157 → 0.002 ms when the map was unchanged.
+This excludes the iteration's per-tile statistics, uploads, rays and film work.
+The forced-sampling report now reflects the launch count. Changed film dimensions,
+changed merging policy and restored checkpoints start fresh measurements even when
+the tile grid matches. Allocation and launch timing now live in separate units.
+
+The lifecycle test passed in 264.68 s including cold OptiX loading on the RTX 5060
+Laptop. The final pass reconnected 98.06% of samples with three samples per pixel.
+This build keeps pseudorandom samples within adaptive iterations. An experimental
+four-sample camera scramble reduced median absolute Y variance but had unstable
+independent-scale error in water and did not improve every photon test.
+
+### 2026-12-20 — First Adaptive frame
+
+- Separated OptiX module construction and pipeline publication in
+  `native/optix_programs.cpp` from context, texture and program-image
+  ownership in `renderer.cpp`. Live compilation and offline linking
+  share the context guard. At most one additional offline link runs
+  beside the render thread. Only the owner uploads SBT records. Failed
+  overlap joins the worker and retries missing programs serially.
+- The two longest links can run together on a cold Adaptive request.
+  If the largest pair exceeds the budget, try VCM and Adaptive Tiles
+  alone. Require eight logical processors and both physical and commit
+  headroom in the automatic Windows policy. The input-size check is
+  a heuristic for transient driver working storage. An explicit
+  `SPECTRALGI_COMPILER_JOBS=1` keeps serial links. Use `2` only on a
+  dedicated host with adequate capacity.
+- Measured the two-job path on a 24-thread system with 32 GiB RAM,
+  an RTX 5060 Laptop GPU, driver 621.47 and OptiX 8.1. Loaded a synthetic
+  128 × 72 lake with dispersion, then rendered 23 Adaptive iterations.
+  Used a new local OptiX cache per cold process and the same device
+  programs and seed. Serial / two / two / serial begin times were
+  273.100 / 149.353 / 138.617 / 232.497 s. Mean waiting time fell 43%.
+  Peak process working set was 5.45 / 7.25 / 7.32 / 5.45 GiB. Maximum
+  sampled private sizes were 6.15 and 8.15 GiB. On a populated cache
+  the same order took 138 / 108 / 105 / 133 ms. All eight runs summed
+  to 82992.4408765 linear RGB units. This measures program preparation,
+  independent of steady-state rendering. The automated reuse test fixes
+  the estimator mix to remove timing decisions from its assertions.
+
+### 2026-12-20 — Water segments and the solar image
+
+- An isolated photon diagnostic attributed 91% of raw luminance variance
+  in a view over open water to volume merging at random collisions.
+  Estimate the same paths by integrating caustic photons along eligible
+  water segments before drawing another free flight. Weight the six
+  systematic slice queries by their reciprocal inclusion probability.
+  Use the current spectral packet for secondary segments. A reconnected
+  path still uses point merging because its throughput depends on the
+  shared scattering vertex. Preserve the separate direct-camera and
+  surface-connection ownership rules.
+- A moving-boat shot had a separate outlier. One air-side primary
+  reflection hit the sun for a luminance of 169510 before averaging.
+  Split this camera choice in Adaptive, apply Fresnel per lane and keep
+  the reflected contribution on the original film independently of
+  any transmitted wavelength splats. At every reverse root the density
+  uses the actual transmission probability. Physical transmission still
+  uses one minus the Fresnel reflectance.
+- In the flat pool (`CameraGlintTest`, 32 × 32, six image iterations)
+  the old merged camera ratio ranged from 0.00000003 to 0.50017551
+  at an expected 0.02042566. The new range was 0.02042569–0.02042572.
+  Without merging the mean was 0.02042568. With water dispersion the
+  two means were 0.02050341 and 0.02050998, including reconnection.
+  Adaptive startup, resize and resume, recording replay and both cinema
+  integrator configurations passed on the packaged mod.
+- Moved shot parsing and video publication out of `Film.java`. The
+  decoder test read four RGB frames with the expected row order. All
+  26 checked-in shots parsed. A short input, changed dimensions, extra
+  frames or an unavailable binary fail the encoder test cases without
+  replacing a previous completed take.
+
+### Directed live capture and spectral replay
+
+- A batch used to keep trying to close Minecraft's disconnect screen
+  after processing `quit`. Stop capture before scheduling the shutdown.
+  Return the game clock to its owner and drain an in-progress encoder
+  on external shutdown. On a fresh Sodium 0.8.15 coast world, all 96
+  frames of a 24 fps take reached FFmpeg and the integrated server
+  saved all dimensions with no further film exceptions.
+- A shot can select its spectrum for the duration of one take. Preview,
+  sequence and the game now share the live path flags. The per-frame
+  transport column excludes RGB-only cache, reservoir and photon bits
+  when a program requires the spectral walk. Headless preview accepts
+  the game's bounce budget and dispersion setting.
+- At 192 × 112 and 20 merged PT iterations with two samples each,
+  16 paired seeds, secondary water beams changed luminance variance
+  by factors 0.824 (high ocean), 0.818 (submerged) and 1.000 (aquarium).
+  The camera glint split with dispersion changed it by 0.062 and 0.506
+  on two boat views. In the first view the paired whole-frame luminance
+  difference was +18.8% with a 14.1% standard error. Absolute energy
+  in that view needs many more samples.
+
+### 2026-12-20 — Checkpoints of a moving camera
+
+- Capture a numbered snapshot after rendering the requested frame and
+  before moving the camera. Negative pre-roll times keep the warm view.
+  The independent directed capture test caught an error of 0.01075 blocks
+  at frame 6 of a moving boat shot. In a new 96-frame take the corresponding
+  error was 0.000146, with 0.000003 at frame 0 and 0.000587 at frame 95.
+  The CSV prints coordinates to three decimals. All four snapshots passed.
+- With an empty driver cache the director waited for the requested
+  monochromatic transmission program before recording. Parking the hidden
+  thread during loading cut raster loops from over 40,000 per wait to
+  2,731 and 4,847. The 96 frames at 1600 × 900, DLSS Quality, full
+  wavelength transport and five bounces all reported 1037. GPU times
+  were 70.16 / 75.35 ms at p50 / p95. FFprobe decoded all 96 at 24 fps.
+  This is a directed capture. It does not run in real time at that rate.
+  Cold module loading took 39.2 and 69.0 s before the shot. Unscripted
+  play may still start with the inline transmission path.
+
+### Live display and terrain preparation
+
+- Store the effective camera medium, exposure, distance tiers and display
+  settings together on successful presentation. A 256-pixel probe inside
+  a hull, below it, then back inside reported 256, 0 and 256 pixels with
+  the test terrain fog. The water path handles its own extinction. The
+  daylight readback matched the shader to one 8-bit step on 2,048 pixels
+  on each OpenGL test path.
+- Replay of a static air view used full wavelength transport, five bounces,
+  gain 1.6247643 and 1067 × 600 to 1600 × 900. With a fresh DLSS history,
+  20 warmup and 48 measured frames, mean displayed luma was 72.34 under
+  the default look, 78.87 with recorded fog only, 81.21 with daylight only
+  and 87.52 with both. The game frame measured 86.70. Mean absolute RGB
+  errors in byte values were 16.67, 10.21, 10.79 and 5.21 respectively.
+  Raster layers and reconstruction history can still differ.
+- In a second take the local pack reloaded between shots. Two pairs of
+  lamps used the same texture and separate 2450 K and 8500 K spectra.
+  49 frames with 4,520 active light faces and exposure 70 measured 53.86 /
+  57.08 ms GPU p50 / p95. Headless replay of frame 24 restored the
+  illuminant stage. The offline photo used 320 adaptive iterations with
+  OIDN at 1280 × 720. Its internal relative MSE estimate was 0.01684.
+- In two fresh copies of the same coast save, the largest off-screen
+  submission batch with Sodium 0.8.15 took 34.4 s for 1,623 sections at
+  normal budgets and 8.0 s for 1,662 during accelerated settling. Setup
+  to pre-roll took 74 and 16 seconds. Both reached 1,770 resident sections,
+  1,683 in the snapshot. The quad counts differed by 139 of about 1.4 M
+  and the water moved during loading. This was a startup check, one run
+  per setting. GPU median during the take was 62.39 and 62.91 ms.
+
+### 2026-12-20 — Spectral readout on airborne particles
+
+- Pass the unoffset site, normal and direction of each selected lamp to
+  the same illuminant hook as an ordinary path. The key and environment
+  keep their own atmosphere and detector. The geometric proposal and
+  visibility tests remain in RGB. Live spectral frames use one lamp
+  visibility sample per particle, stills eight. The earlier check for an
+  offline parameter pointer misclassified live wavelength frames.
+- Develop signed detector primaries before the precipitation stage and
+  the RGB window tint. The neutral floor goes through the detector too.
+  A direct request for a weather layer works before any transport pass.
+  The shutter remains an independently developed near-field approximation.
+- For a flat X-only detector and an area light, changing the wavelength
+  proposal to 0.5 plus a 4000 K blackbody gave rain and snow signal
+  ratios of 0.96295 and 0.94570 with independently drawn camera packets.
+  Ordered strata over a separate readout CDF gave 1.00001 and 1.00000 in
+  the same frames. This is a fixture result. Exact sub-nm spectra still
+  require testing with the intended source. No extra allocation or
+  change to transport ticket probabilities. The live test checked 29,898
+  nonzero pixels, the blind detector and signed-green readout before post.
+
+### 2026-12-20 — Timber and the camera operator
+
+- A directional fibre term now follows the UVs of planks and stripped
+  timber. Store the fraction and an octahedral direction in the existing
+  layer word. Use a 126-unit octahedral half-range so both 1/2 and 1/3
+  slopes survive quantisation exactly. The sampled cone and the evaluated
+  density both fold at the ends of the projected disk. The native test
+  measured a peak white furnace return of 0.99409, maximum absolute
+  reciprocity error of 0.000010 and maximum sampling error of 0.00723.
+  With one rotated texture, the GPU ray API measured 0.08679 and 0.02041.
+  See [the material model](materials.md) and [a pack](../examples/packs/timber.sgi).
+- A locked-exposure replay of a timber pier compared the same material
+  with and without the fibre term. In 8-bit display codes, mean channel
+  differences on planks, a transverse beam and a post were +22.34, −5.60
+  and −8.93. The sky crop was unchanged. These were different directions
+  on one test pier at exposure 0.62607, not general brightness targets.
+- On a fresh coast save the first teleport waited 39.948 seconds for
+  the destination and neighbourhood, including module startup. A script
+  that previously placed no props built the full pier on its first try.
+  In-game full spectral DLSS Quality, 1067 × 600 to 1600 × 900 on the
+  5060 Laptop, took 39.68/48.15 ms GPU median/p95 over 49 daytime frames
+  at depth five, 38.14/44.95 over 81 wet twilight frames at depth six.
+  These figures describe the two shots, not a paired speed comparison.
+- The local spectator's floating head was present with all entities
+  traced. The same camera now shows the unobstructed mountain, while
+  switching to creative shows both player and held item. Floating blocks
+  further up the sky were three old QA targets verified in the world.
+
+### 2026-12-20 — Finite ice crystals and film queues
+
+- The cloud phase can now come from the projected areas, reflection
+  and internal paths of randomly oriented ice prisms. It shares the
+  finite illumination cone, wavelength and observer paths with liquid
+  droplets. See [daylight](daylight.md) and the [offline generator](../tools/spectrum/README.md).
+  These are alternatives for one layer. Oriented arcs, polarisation,
+  a separate high cirrus deck and mixed phases are outside this model.
+- The compressed table regenerated byte for byte. Maximum relative
+  errors were 0.414% at fit wavelengths, 0.603% at 94 intermediate
+  wavelengths, 0.778% at 188 further test points and 0.864% on a
+  second sequence. These measure representation and sampling errors
+  against the model itself. The solar and lunar checks each passed all
+  42 angular comparisons. The CPU/GPU finite-segment check gave 0.0318
+  for ice and 0.0316 for liquid.
+- With a fixed sunward snapshot, DLSS Quality 1067 × 600 to 1600 × 900,
+  full wavelength walk and exposure 0.87325, sample the sky above 13°
+  elevation in a ±0.1° band at 21.85° from the sun. Mean red minus blue
+  in 8-bit display codes was −15.7 for 10 µm drops, −19.9 for rough
+  ice, +13.8 for 25% smooth and +76.4 for 100% smooth. At 22.4° it
+  was negative for all four. Also checked the 22° and 46° rings on a
+  32 spp GPU path still at 35% and lunar shots in the game.
+- With the window hidden, the director had been loading the defaults in
+  the gap between two spectral shots. That added 38.427 s on a cold
+  OptiX cache. Keep synchronising terrain, skip live draws while waiting
+  and during setup. The first shot compiled in 39.660 s and the second
+  entered setup in the same second the first finished. A third shot
+  using default RGB did load the other modules (36.904 s). The three
+  takes recorded 73, 61, 37 frames with transport words 1037, 1037, 911.
+- On a fresh QA world the block scout now respects the radius in all
+  directions. The stone query examined 27 positions instead of 197461.
+  Verified nearest oak, moss and air, radii zero and one, and the full
+  24405-position sphere.
+
+### 2026-12-20 — Bringing the height profile to live transport
+
+- A game camera or a snapshot can carry a height profile. The existing
+  analytic inverse and optical depth are shared by both live walks, the
+  offline integrators and visibility queries. RGB free flight races haze
+  against the layer. Deterministic glass and water starts, reused GI and
+  shadow rays also include the layer survival. The RGB pool spray overlay
+  is still approximate. The spectral walk races all the participating media.
+- The optional wire extension uses versions 3 and 4, for a layer alone or
+  a layer following the local precipitation field. Existing streams keep
+  their offsets. A positive render-job override replaces the recorded
+  profile. An explicit CLI removal edits the snapshot first. The profile
+  is also available to the film director and the weather track.
+- Beam check at density 0.24, base 1 and falloff 3, vertical through the
+  full profile. RGB 0.382429, packet 0.381935, unscattered prediction
+  0.382921. Visibility for captured, overridden and disabled volumes was
+  0.3860863, 0.741213 and 1. The same timber shot at 400×226, 12 spp gave
+  byte-identical EXR for capture vs override and clear vs explicit removal.
+- A linear mix of sky after transport erased the foreground at the edge
+  of a capture. A black wall 550 blocks away, beyond the last 500-block
+  column, measured 0.912 in green regardless of the height fog. In a
+  volume choose the camera endpoint before free flight. The geometry
+  remains visible to other rays. At density 0.018 and a two-block falloff,
+  moving that wall to the rear gave 1.6803 vs 1.7003 in RGB, 1.7021 vs
+  1.7015 in the packet walk. With no fog both paths stayed at 0.9121.
+  Covered by AerialTest. A distant partial fade is stochastic with fog.
+- The source compiler keeps existing postfix streams. When eight live
+  values no longer suffice it finds the shortest program for each subtree
+  with one to eight available stack positions. Commutative operations can
+  exchange arguments. A nontrivial vector permutation restores the original
+  channels with one counted swizzle. The stage limit, packed program, native
+  verifier and evaluation stacks do not change.
+
+### 2026-12-20 — Interior vertices at a shared edge
+
+- A 0.00015 lower ray bound let light leave a closed, unlit room when
+  a collision was closer to the wall. Reducing the bound to 1e-8 fixed
+  most of the leaks at the origin. At (1024,1024,1024), however, 8 RGB,
+  9 packet and 11 offline pixels out of 3456 still lit up at 256 samples.
+  Rounded phase vertices and edge hits could lie exactly on the other
+  face. Lower the travel by one float step and round each tangent
+  coordinate toward the incoming point. Apply this on all three axes for
+  a collision, including equiangular samples. Surface spawning still uses
+  the outgoing hemisphere. No assumption about block or texture pitch.
+- With a sun outside and a black sky, all three channels measured zero
+  at every pixel of the closed room at offsets 0, 1024 and -1024 in
+  LiveFogTest. Live 128 frames, GPU photo 256 spp, Embree 96 spp. With
+  a lamp, mean green 0.151741 RGB, 0.151801 packet, 0.152146 GPU photo,
+  0.151571 Embree. The host unit test covers 240000 near-contact points.
+  Nearest rounding put 147092 on the wall. All survived directed rounding.
+
+### Local droplet volumes and recorded fog
+
+A camera may contain up to 128 smooth ellipsoids. A new optional record
+follows the other weather data and precedes the graphics program. Older
+scenes without volumes keep their previous layout. The C++ reader uses
+the same variant and count rules for captures and ray sessions. The
+volumes share analytic chord integration, first-collision sampling and
+the stackless acceleration structure with waterfall spray. There is no
+dependency on a waterfall, surface waves or precipitation. The fast RGB
+implementation initially used a single lighting estimate at the optical
+centroid. Full spectral transport samples paths within the field.
+
+The public list is immutable. World-space CLI edits subtract the recording
+origin in double precision. During playback the shutter tracks equal-size
+lists by index, accounts for the changing scene origin and holds a jumping
+element. The command-line tools, film control and example are documented in
+[extensions](extensions.md). The Spring Mist mod only imports the public API
+and Java classes.
+
+* `FogVolumeTest` checks weather record versions, counts, corruption and
+  archive edits. `HeightFogTest` compares transmittance, event distribution
+  and overlapping droplets with and without a height layer. On the RTX
+  laptop the two-cloud transmittance was 0.330718 and 0.240151 with the
+  added layer. Maximum sampled CDF error was 0.002288.
+* The diameter test in `LiveFogTest` expects 0.408199 from Beer’s law.
+  Measured direct light divided by the clear beam was 0.408264 in fast
+  RGB, 0.408810 in live spectral, 0.408601 in GPU photo and 0.409421 on
+  CPU. This compares attenuation in a narrow cone, not the entire image.
+* Three separate 121-frame live spectral takes used Sodium 0.8.15 at
+  1440×810 (960×540 input, five bounces, DLSS RR). The sunlit interior
+  combined a scripted volume with nine from Spring Mist. Two night takes
+  kept the nine. Reloads recovered those counts, distinct moving centres
+  and a fixed scripted position at origin (1024,1024). Baking without
+  them produced an empty list. A second bake restored two world points.
+
+### Droplet transport and nearby lamps
+
+A lamp just outside a dark camera frame used to contribute zero to
+RGB mist. A single lighting estimate also put overlapping banks at the
+same distance. The RGB walk now competes the actual droplets, the
+height layer and the homogeneous channel. The first collision selects
+the phase function. This applies to indirect and reflected paths as
+well. Shadow rays carry the product of the three transmittances.
+
+At a smooth camera interface the direct starts already carry the
+unscattered beam. When the scattering optical depth before it is
+achromatic, draw a companion with probability `q` and account for
+`a/q`, where `a = 1 - exp(-tau)`. Draw its first optical budget as
+`-log(1-u*a)`. A layer miss consumes its optical depth, then the
+first overlapping kernels consume theirs in turn. After the first
+success, race the remaining kernels normally up to that event. This
+samples the nearest marked collision conditional on at least one.
+The channel-dependent case keeps a full free flight.
+
+* The [probe](../tests/native/probe.cpp) checks four extinction scales
+  with 524,288 draws each. Largest absolute error in cumulative probability
+  including the identity of the winning field was 0.00129.
+* At 640×360 with DLSS Quality and flags 911 a view from a wooden
+  landing used seven overlapping banks. Comparing the conditional
+  companion against the ordinary RGB free flight in the same 202×62
+  rectangle, eight-frame RGB variance ratios were 0.754 in dense mist
+  and 0.583 at 19% density (384 frames per pass). The respective mean
+  brightness ratios were 1.007 and 1.022. These are local display
+  comparisons in a static view.
+
+The offline camera now reuses the walk's actual first intersection
+for equiangular distance sampling. Its segment covers the occupied
+intervals, including droplets. Phase sampling, ordinary lamp sampling
+and the extra distance sample use matching marked densities. A daylight
+pilot in the droplets can skip the extra sample. The directional source
+disk for light paths includes mist outside the geometry bounds.
+
+A 224×126 PT comparison with eight 225 ms batches per variant and scene
+used A/B then B/A with the new camera kernels. In the lantern plume
+GPU time times relative RGB variance had ratios 0.865 and 0.864.
+Iterations there cost 10–12% more. A second lamp view gave 0.983 and
+0.980. In daylight with the same plume the ratios were 0.992 and 1.021.
+A single setting cannot promise the same savings in every room.
+
+### Reflections seen through local mist
+
+The RGB reference walk can aim at water from the first two air
+collisions. It uses the projected elevation survey, an elliptical
+distribution of slopes and the actual traced Fresnel event. A second
+proposal looks back through the sun's refracted image from a scattering
+event or a rough floor under water. Both use full proposal correction.
+The former phase or BSDF density remains in the complementary MIS
+weight. A sample in the predicted cone may hit a dry shoreline.
+
+* The [mirror scene](../tests/MistMirrorTest.java) measures the
+  first-order reflected contribution beneath an opaque roof. The
+  two measured to predicted ratios were 1.018 and 0.994 in airTransport2.
+  The open beam alone could not light the camera through the roof.
+* See the [lake comparison](live-spectrum.md) for the two proposals.
+  Tests in conventional play found more noise in some views, so the
+  RGB change is restricted to reference accumulation with direct
+  light sampling enabled. No highlight cap was added.
+
+### Fine snow and surface optics
+
+A moving precipitation field masks both wetting and [surface snow](daylight.md#surface-snow).
+Keep two analytically integrated quantities, water equivalent and
+excess ice area. A skipped frame cannot rejuvenate old grains. Drift,
+slope and shelter reuse the survey of surface columns. A differential
+of the patch function provides surface relief in world coordinates.
+The packed lobe tag distinguishes a [finite scattering layer](materials.md#powder-on-a-substrate)
+from the wood tangent, sheen and through fraction without widening the
+BSDF. A new [pack example](../examples/packs/footpath.sgi) clears a path.
+
+* In the host sweep maximum absolute error was 1.26e-6 against the
+  independent finite-layer calculation and 4.77e-7 when combining two
+  half layers. Removing the RGB proxy recovered the backing within
+  9.17e-5 including the thickest cases.
+* On a uniform neutral court the green film mean was 0.235344 bare,
+  0.664055 at 1.1 mm and 80 µm, and 0.389907 at 1.1 mm and 440 µm.
+  CPU with 80 µm gave 0.663499. A raised roof gave 0.091191 with and
+  without snow. A dry field, all-rain field and a zero-mass pack all
+  recovered the bare mean. This measures transport on a flat test
+  receiver. It does not validate the regional mass clock against a storm.
+* Camera versions 9–16 carry the two extra parameters. A full climate
+  table, height layer, 128 local banks, ice and the maximum pack fit in
+  9474 floats. The v8 payload still occupies 9472. Reading a recorded
+  layer requires a renderer aware of the new weather mask.
+
+### A live edit while the driver is linking a program
+
+On the Sodium 0.8.15 boathouse test a local pack initially supplied only
+clouds. Adding a snow stage took 69.6 s to link with the old scheduling.
+The director waited through 4890 raster frames. The new
+[pack state](../src/main/java/dev/spectralgi/LivePack.java) remembers
+the last file that reached the composite. While linking a change, apply
+it to the new provider results and lens if the stage layout still
+matches. A new file is accepted only after presentation. There is no
+fallback within a reference accumulation.
+
+The same save with a warm cloud program spent 115 ms at startup.
+Switching to a cold combination of cloud, grain and snow took 65.9 s.
+During the switch 1991 frames completed with tracing and none reverted
+to raster. The film clock waited. Its subsequent 85 frames had a 35.93
+ms GPU median at 960×540 internally, 1440×810 DLSS Quality, flags 1037
+and five bounces. The frame-24 snapshot held all three stages.
+The cold masks differ, so these are checks of continuity, not of compile
+speed. Keeping the old program running also occupies the GPU.
+
+A separate error in generated vanilla maps assigned the transmission of
+a thin plant to a grass block with opaque soil. This prevented the
+surface coating on 46,551 horizontal grass faces in one capture.
+After separating the two types the next capture contained 46,550
+horizontal grass faces, all in the porosity interval. Tall grass and
+fern sheets still transmit. Previously recorded maps retain their values.
+
+### Optical coating in a ray query and on a canopy
+
+A neutral card with a bare response of 0.191202 and a layer of 8 mm
+at 2000 µm returned 0.493029 at every tested wavelength in geometry
+queries. The query description was missing the layer field. The fixed
+path returned 0.492952, 0.490506, 0.485537 and 0.462923 at 470, 620, 700
+and 810 nm. An independent free-slab composition in
+[SnowQueryTest](../tests/SnowQueryTest.java) checks the API and the
+angular scattering values for plain and measured foliage.
+
+A transmitting leaf now intercepts powder on exposed upper faces.
+The shader uses the bare measured transmission ratio and all returns
+between the layer and backing. Over the 190 nonzero LabPBR transmission
+codes, peak flux error against the double-precision composition at the
+decoded thickness was 2.55e-7. Encoding changed the nonabsorbing black
+backing's return by at most 3.47e-5 in that sweep. The [host test](../tests/native/leaf.cpp)
+also compares all five RGB profiles to the nonabsorbing limit.
+
+A high eave now shares the edge of the neighbouring deposit with
+sheltered points. In the synthetic cross-section the paired samples
+sum to the open-column value under four winds. A one-block step
+receives nothing from its neighbour. The shape of this fringe and the
+inclination dependence on foliage are appearance controls.
+
+### Sparse reflections and bright primary pixels
+
+The [transport measurements](transport-validation.md#local-mist-above-sunlit-waves)
+separate a seven-bank reflection from a directly visible disc.
+In air the reflected footprint uses a signed distance to the water and
+a reflection boundary condition. A wind-oriented distribution covers
+other crests. The two proposals retain the original phase or BSDF
+support and use the density of their mixture. Reference RGB also keeps
+all channels after a smooth reflection selected via a provisional
+wavelength. A larger angular grid, removing the limit of two air
+scatters in the RGB guide and running the local solver in reconstructed
+play gave little or inconsistent benefit.
+
+The independent GPU camera tile splits out the contribution with a
+clear line of sight from the pupil to a small solar or lunar disc.
+Use the same filter, shift, lens, spectral mapping and transmittance as
+the walk. Replace only a primary miss's direct term. A hit on glass,
+even a straight film, stays with the existing path. A separately
+scrambled sample sequence spends 2, 4, 8 or 32 tests per sample near
+the projection, depending on angular size. The normal sample count
+still tracks complete camera paths. Outside the selected pixels, in a
+medium, for a large disc or with an active firefly clamp, the original
+estimator remains in charge.
+
+### Local submerged air and primary reflections
+
+- Added an optional [submerged scattering field](water.md#submerged-air)
+  for falls, wakes and authored sources. Air droplets and underwater
+  bubbles have separate extinction structures. The active medium
+  selects the appropriate one. Include the density in finite segment
+  transport, light connections, camera splitting, spectral replay and
+  photon merging. The [analytic tests](transport-validation.md#scattering-below-waterfalls-and-boats)
+  cover the selected phase, collision and transmission. Keep the full
+  distribution under ray-query replay, including the narrow diffraction
+  peak near zero.
+- Versions 17–32 of the variable weather record add bubble sources in
+  front of the air volumes. Versions 1–16 retain their lengths and
+  ordering. The common layout helper handles a trailing graphics program.
+  Camera interpolation treats a missing automatic source as zero. The
+  21-column [track](camera.md#weather-tracks) can direct both strengths.
+- A five-block waterfall in a disposable Sodium 0.8.15 world revealed
+  a row of bright spots when viewed underwater in afternoon light.
+  Approximate the core by two nodes per metre and conserve its
+  integrated extinction as the column stretches. Separate nearby
+  ellipsoids now reproduce the rising and spreading component.
+- Restrict the expensive projected reflection proposal to scattering in
+  the air. At opaque receivers the simpler wind ellipse gave similar
+  variance. Neither approximation replaces the water geometry.
+
+### Compact volume inversion and material overrides
+
+- The mist and submerged air samplers now fold the chord about its
+  midpoint. The optical depth near a tip vanishes cubically. Fit the
+  inverse in cube-root coordinates at six Chebyshev nodes and correct
+  once with the exact integral over the clipped interval. Subtract
+  optical depths before dividing by the peak on the far side. The
+  earlier 19 bisections could lose a tip to cancellation. In the
+  production host build 40,000 random and short chords at five depths
+  had maximum position error 2.60e-7 radii against independent Gaussian
+  quadrature. A full chord remained strictly ordered over 2^20 steps.
+- Added [sprite-level diffusion profiles](materials.md#custom-diffusion-profiles).
+  The material word carries the three scales, weight and mask flag.
+  The full word is the chart key. The same radial proposal and wavelength
+  correction apply to the new profiles. A zero weight avoids building
+  the chart. Material overrides do not change the record size or the
+  representation of built-in and LabPBR diffusion.
+- [FrameBlocks](extensions.md#query-loaded-blocks) shares a palette
+  search with the film director. A callback can read a block or the
+  nearest examples of a block type. Keep the result and invalidate
+  the view on return, including after a provider fails. The default
+  method forwards to providers compiled with the earlier API.
+- Moved location scouting out of Film. The surface and floor maps
+  visit only loaded columns and bound their output area. An underground
+  hall can have its ceiling above the search limit for floors. Its key
+  now holds the full coordinates of the eight-block cell. A regression
+  covers two layers 2,048 blocks apart and negative coordinates.
+
+### Shared wavelengths and photo control
+
+- A white lamp seen through a frosted sheet exposed a frame-wide colour
+  error. With 128 iterations, seed 211 and default spectral splitting,
+  VCM returned 0.182380 green versus 0.172357 in path tracing. Sampling
+  only the old sequence with a flat incident spectrum reproduced a
+  5.97% excess in green. Photon passes now use the [ordered integer
+  intervals](validation.md#checks-and-limits). Non-merging Adaptive
+  still uses an independent counter stream. Both devices share the host
+  order while retaining different shifts and separate resume indices.
+- Repeated the 48 × 32 fixture at 64, 128, 256 and 512 passes with
+  seeds 211, 1, 23, 42, 53, 123, 777, 1207, 5021 and 7777. Each
+  comparison used PT with the same seed and sample count. At 128 passes
+  the between-seed VCM coefficient of variation for green fell from
+  11.64% to 1.55%. The relative RMS differences to finite PT for RGB
+  went from (10.85%, 12.36%, 10.93%) to (1.65%, 1.67%, 1.97%).
+  At 512 passes the three differences were below 0.83%. The recorded
+  PT averages were unchanged. The original failing ratio is now 1.01395.
+- A private queue stop flag no longer pauses an unrelated caller.
+  The old checkpoint test still tried to set it via reflection and
+  kept rendering. Added a per-call pause signal. Checkpoints use the
+  first positive result and never re-poll a consumed edge. Both
+  [tests](testing.md#pausing-one-still) now use this interface.
+
+### Independent reconstruction sessions
+
+- The live and offline JNI owners have different locks. Previously the
+  bridge held one global NGX feature and parameter map. A cinema frame
+  replaced the live feature and closing cinema disabled reconstruction
+  in the game. Reproduced with two 960 × 540 outputs in one JVM.
+- The bridge now exposes a versioned C table. Each renderer owns its
+  feature, stream, messages and capability parameters. Both retain the
+  same SDK initialization on a shared CUDA primary context. Serialize
+  SDK entry and release the runtime after the final owner closes. A
+  different CUDA context receives an explicit availability error.
+  See the concurrency requirement in the [NGX API header](https://github.com/NVIDIA/DLSS/blob/main/include/nvsdk_ngx.h).
+- After the fix, a live camera stayed at (0.500, 0.200, 0.070) linear
+  RGB across cinema closure. With concurrent calls, the cinema test
+  returned (0.060, 0.180, 0.538) and retained those values after live
+  closure. Resize and disable release the old feature and input arrays.
+- Extracted the CUDA resource owners into `gpu_resources.h`. A failed
+  event record now prevents reuse of a pinned transfer slot until its
+  stream drains. The host build checks for the new bridge entry point.
+
+### Block queries and real diffusion charts
+
+- Ran 13 scripted takes in a separate Fabric 1.21.1 world with Sodium
+  0.8.15. Loaded a version 1 spring-mist jar and version 2 mineral and
+  bubble-column providers together. The block probe distinguished a
+  lit lantern (15), loaded air, an unknown ID, out-of-range height and
+  an unloaded chunk. Both an expired handle and a read from a second
+  thread failed as required.
+- Changed two sand blocks below four blocks of still water to soul sand
+  and magma. The probe agreed with Film on eight bubble-column blocks,
+  four in each direction. Four saved cameras (before, after, after from
+  the side, restored sand) retained 0, 16, 16 and 0 submerged volumes.
+  All four retained nine independent fog volumes. This checks the
+  provider's five-tick refresh and the recording path. In an enclosed
+  11 × 11 room with six air blocks, the radius-five cave survey found
+  81 accessible floor cells and six blocks of clearance.
+- Captured 12 honeycomb, 12 quartz and 12 calcite tiles under a
+  straight noon shadow with the [mineral example](../examples/mineral-light).
+  Checked the raw film of eight independent 32-sample PT runs at
+  576 × 324. At x=283..286 just inside the shadow, the mean linear
+  red in honeycomb went from 0.1435 to 1.0896. Quartz blue went from
+  0.2665 to 1.1191. The raw film starts at the bottom, so the
+  corresponding y ranges are 231..283 and 135..187. The lit controls
+  at x=290..293 went from 3.1392 to 2.1812 and from 4.9619 to 2.6583.
+  These are directional measurements. The source lies near the
+  specular direction. A shadow-edge test alone cannot establish
+  hemispherical energy conservation.
+- Replaced separately allocated edge records with a flat table of
+  owner references. A hash match rechecks the original integer grid
+  coordinates, including after an ambiguous seam has been blocked.
+  If only the instance IDs or common origin changed, verify the
+  ordered geometry and reuse its adjacency and opposite faces.
+- A 128 × 128 sheet with 8,332 snow, 8,192 packed ice and 56 blue ice
+  blocks yielded 33,412 chart faces and 66,534 links. The median CPU
+  builder time across four alternating orders fell from 9.25 to 2.52 ms
+  on a Core Ultra 9 290HX Plus. Changed IDs took 0.29 ms and a common
+  origin shift 0.33 ms. Compared the full tables with the prior builder.
+  Timing excludes mesh extraction, upload, tracing and presentation.
+
+### Wavelength matching in non-merging Adaptive
+
+- In the 48 × 32 rough dielectric coupon, two frames at 128 iterations
+  could differ strongly in average colour even when individual surfaces
+  looked smooth. With a single packet across all bidirectional paths,
+  switching one tile from path tracing to bidirectional changed the
+  degree of spectral correlation of its pixels.
+- The connection table already pairs a camera path with a light path
+  by index. Both now reconstruct a packet from the seed, iteration and
+  that same index. Light tracing splats RGB and can carry independent
+  packets. Merging still needs all photons and receivers in a pass to
+  agree. The host probe checks both cases and conditions on the
+  previous packet to exercise the scheduler's selection rule.
+- Compared ten identical seeds in each build. At 128 launches with
+  bidirectional forced, the coefficients of variation of frame-average
+  linear RGB changed from 19.56%, 19.92%, 10.36% to 1.33%, 0.93%, 0.88%.
+  With the automatic tile scheduler the corresponding figures changed
+  from 5.77%, 3.74%, 5.19% to 0.68%, 0.60%, 0.72%. The latter comparison
+  includes the scheduler's 20 initial measurement launches and later
+  checkerboard probes. The scheduler can choose different estimators
+  based on timing. These figures measure whole-frame colour stability
+  across seeds, separate from the variance of an individual pixel.
+
+### Photon packets with all lanes intact
+
+- Two short non-dispersive GPU tests exposed errors after sorting the
+  shared packets by hero colour. In VCM, green on the finite cloud plate
+  was 0.48371 against 0.51097 at eight passes. Red behind five blocks of
+  water was 0.84107 against the live packet reference 0.82173 at 96 passes.
+- Compared a second fixed permutation in the standard full-packet case.
+  The camera table alone improved the broad lamps but increased summed
+  variance on 1 nm lines at 512 passes. Adding responses to a grid of
+  1.25 nm lamps and the measured solar irradiance improved both sets.
+  Only the host needs the extra 8 KiB table. Directions, per-lane weights,
+  photon budgets and merge radii are unchanged. Custom proposals and
+  jobs with dispersion continue to use the hero order.
+- Compared 192 shifts in the GPU tests at the original pass counts.
+  The cloud plate's frame-average RGB coefficients of variation fell
+  from 2.70%, 2.80%, 3.98% to 1.72%, 1.75%, 2.07%. The corresponding
+  red coefficients for plains and swamp water changed from 2.75% and
+  2.36% to 0.86% and 0.74%. The original seeds gave 0.50756 green
+  and 0.82367 red. See [validation](validation.md) for the trade-off
+  on flat spectra and the exhaustive host checks.
+
+### Surface reflection over a spatial diffusion profile
+
+- In the mineral scene the lookup for a spatial jump replaced an entire
+  local event, including the interface reflection. Re-enabling the lobe
+  without changing the diffuse transport budget broke a white furnace
+  at grazing angles. The interface is sampled locally. Diffuse transport
+  across the chart includes directional entry and exit transmission
+  and a symmetric normalisation (see [materials](materials.md)). The
+  adjoint uses the same two boundaries. The live indirect estimate no
+  longer inserts a second diffuse exit on a spatial event.
+- In 3,920 equal-index surface evaluations, maximum absolute error was
+  0.0000196. For a polished dielectric, 16,384 queries gave a conditional
+  local reflection of 1.58416343 after the branch probability correction,
+  matching a separate local BSDF query. The spatial component contributed
+  zero for the black pigment. The finite emitter test in
+  `RoughDiffuseTest -Dall=true` preserved 0.99297 to 1.00704 of the
+  polished reflection across eleven live, CPU and offline GPU modes.
+- Repeated the eight-seed mineral chart above. In the quartz shadow
+  (x 283..286) the blue mean with spatial diffusion was 1.1158 ± 0.0101,
+  originally 1.1191 ± 0.0107. The lit x 290..293 patch changed from
+  2.6583 ± 0.0059 to 3.8493 ± 0.0113. Farther from the edge x 328..345
+  changed from 3.1899 to 3.9029 (local 3.9676). The honeycomb shadow
+  red was 1.0685 (local 0.1435) and calcite blue 0.7158 (local 0.2855).
+  Errors here are standard errors across runs. A clipped display PNG
+  masks much of the change in the lit area.
+
+### Long photos outside Minecraft
+
+- A 3840 × 2160 host buffer took a median 222.98 ms to measure and
+  27.86 ms to preview. Fixed-budget headless photos log a first progress
+  record and read metrics every 30 seconds, at an error-based stop and
+  at publication. The in-game preview still updates every two seconds.
+- Large checkpoints use ordered gzip members, with at most eight workers.
+  On 96 MiB of repeated film data two serial writes took 3.72 and 3.76 s,
+  versus 0.544 and 0.556 s with eight threads. The stream grew by 8,438
+  bytes. Checked both directions of compatibility on five planes of a
+  26.55 MB film, plus interrupted, short and failed output streams.
+  Keep the last complete checkpoint until the layers and report have
+  been published. The device-switch test injects a late failure and
+  verifies the old bytes.
+- Tested the serial runner on Windows by interrupting the parent while
+  the renderer was active. The orphaned JVM held a second lock and
+  accepted a pause request. Restarted at 20 of 256 samples and then
+  ran a 48-sample second image. Compared to two fresh GPU path traces
+  of the same pier and cabin at 768 × 432. Both final PNGs, seven EXRs
+  per take and all five planes of the checkpoint were byte-identical.
+  That comparison covers fixed-seed GPU path tracing. Adaptive timings
+  and auxiliary CPU samples can differ on a restart.
+- Export perspective camera keys in world coordinates from a capture.
+  A single-shot camera track and an optional weather track share an
+  explicit time in seconds. The runner fingerprints both. Reserve space
+  for a full new take above the free-space floor and record actual
+  output layer sizes for interrupted or externally truncated results.
+
+### Weather film, fibre response and full-resolution crops
+
+- All 242 checks passed on the frozen build after repairing photon packet
+  order and Adaptive wavelength selection. This included the preceding
+  rough glass, cloud segment and water tint failures, all estimator modes,
+  Ray Reconstruction and the captured timber scene on the RTX 5060 Laptop.
+- Found a mismatch of up to 0.998084 in a single lane of the CPU fibre
+  response. Share the scalar factor across packet, scalar and connection
+  evaluation. The probe now agrees on 12,096 lane comparisons.
+- In a scan of 19,200 directions the normal-incidence Schlick fit used
+  under a rain layer missed grazing transmission by up to 0.35777 in
+  RGB and 0.36085 in spectral transport. With the two dielectric
+  polarizations evaluated at the actual incidence and water index, the
+  corresponding errors were below 0.000008 and 0.000010. The reflection
+  sampler still uses a bounded proposal. Reweight against the full BSDF.
+- Allow a film on a double-sided leaf cutout with a positive projected
+  catchment area. Retain the dry reflection and transmission spectra,
+  including opaque wavelengths. The five-species CPU scan with four
+  film settings reached 0.717161 integrated energy and 0.0000012 maximum
+  reciprocity error. These are bounds on this chart only.
+- Added `Headless detail` for a small rectangle of a large camera film.
+  Use absolute film coordinates, seed and pass indices. Compared two
+  offset rectangles, including a right edge, with matching fixed-seed
+  full frames at 1, 9 and 23 samples. GPU path tracing matched in linear
+  floating point with a pinhole and with a finite lens. Test before
+  compositing precipitation or filtering across a crop boundary.
+
+### Live furniture and cameras
+
+- The GPU wet-leaf comparison originally divided by zero at opaque
+  wavelengths. Check that dry and wet throughput are zero there, then
+  compare the supported bands with the two-interface transmission.
+  Maximum ratio error 1.49e-7, largest attenuation 0.06494. The conductor
+  chart also matched the texture and compact model encodings for all
+  eight metals. GPU images compared exactly.
+- Collect complete supported block-model draws and suppress only their
+  traced primary replacements. Sign, banner and unsupported model layers
+  remain with the game. Labels and overlays are outside this test.
+  The first bell test found that the bell uses the terrain texture atlas
+  even though its material selection belongs to the model. Retain the
+  original UVs and assign the selected model finish first.
+- Record furniture in a local frame at the block. A 145-frame travelling
+  shot previously perturbed 97 coordinates at the middle checkpoint and
+  85 at the last by up to 9.54e-7 blocks. Both counts became zero. Geometry
+  updates logged across all sections fell from 139 to 36 on the pair of
+  Sodium runs. Background terrain loading also contributes. GPU median
+  24.20 to 24.00 ms and p95 25.97 to 26.80 ms on this pair give no
+  compelling frame-rate result.
+- Ran all eight cabinet takes on stock Fabric and Sodium 0.8.15 with
+  1440 × 810 output, 960 × 540 internal and Balanced spectrum. Both
+  passed ModelCaptureTest. The last position differed between clients
+  by one float (1.19e-7 blocks), no UV, colour or material differences.
+  At the live cap sequence 128, 16, 0, 128 every count matched the
+  suppressed world draws. The photo captured 3,600 box quads. A separate
+  take with a boat verified the `traced boats` selector.
+
+### Independent camera stack
+
+- All six path slots remain available. A child can drop the three
+  secondary wavelengths and rescale the hero density at most once.
+  Store the camera packet once and replay that operation on pop.
+  Pack the selected lane and roulette state with the flags. Keep
+  the full history in manifold, Adaptive, monolithic and CPU walks.
+  The host layout test measured 564 bytes against 988 for the complete
+  entries. The fixed GPU raygen reported 1952 bytes of live state,
+  down from 2400. Attempts to peel the first path out of the loop did
+  not give a reliable improvement.
+- One RTX 5060 Laptop. Repeated ABBA, 1152 × 648, 28 whole passes
+  per scene per run, independent PT with water dispersion. Each
+  measurement is the average wall time in ms for a single pass after
+  a warm-up pass. The columns average each pair of runs. Excludes
+  module preparation, readback, grading and file output.
+
+  | Saved scene | Original | Packed |
+  | --- | ---: | ---: |
+  | Pier with lamps | 118.43 | 114.18 |
+  | Cabin in rain | 121.65 | 120.59 |
+  | Cherry grove | 91.46 | 83.24 |
+  | Submerged reef | 119.15 | 106.92 |
+  | Sheltered room | 102.65 | 95.33 |
+  | Timber | 83.58 | 81.58 |
+
+  Sum of means dropped 5.5%. A further four views through a polygonal
+  aperture with a programmable sensor at 800 × 450 dropped 5.0% on the
+  same aggregate. The smaller individual changes are inside timing
+  noise. Film, second moments, albedo, normals and motion had identical
+  per-plane SHA-256 across builds for all ten pairs plus seven branch
+  stress cases with forced camera splits or hero termination. The
+  stress cases were correctness tests only.
+
+### Graphics pack composition and unattended photos
+
+- In a local pack the separator `---` starts another complete program
+  with its own bindings. `GraphicsProgram.andThen` and the source
+  compiler share the substitution and instruction limits. Storage,
+  spectral requirements and post-image reads follow the resulting
+  instructions. Overlays between providers retain replacement semantics.
+  `Headless pack` checks sources and optionally writes the combined file.
+  Temper, timber and blue hour together used 156/2016 words. The post
+  stage used 53 instructions and all eight temporaries. Reloading that
+  file gave the same fingerprint. CPU pixel tests covered linked
+  neighbouring taps, stack pressure and curves.
+- Stills and the cinema summary report the active program stages and
+  a SHA-256 for the compiled program. The game log reports the local
+  file at refresh. A provider can make the final set larger.
+- Four independent 3840 × 2160, eight-sample path tracing pilots with
+  water dispersion, OIDN, full EXRs and no saved film took 11.6, 11.9,
+  12.5 and 8.7 seconds of tracing. This short run checked the output
+  path and memory. It does not estimate convergence. Re-developing the
+  first three from linear float images at the original exposure and
+  grade reproduced all three PNG files exactly.
+- A shell collecting launcher output could keep the parent pipes open
+  for the entire photo. The new `--background` process owns its streams.
+  After the launching process exited, paused a lake photo at 38/192
+  samples, resumed at 38 and reached 192. The following 16-sample room
+  completed too. Use the pause file and checkpoint before a reboot.
+
+### Older Sodium replay and local media timing
+
+- Replayed the furniture fixture on Sodium 0.6.13 for Minecraft 1.21.1,
+  with the same test settings as the Fabric and 0.8.15 runs above.
+  ModelCaptureTest passed. The visible count sequence was 128, 16, 0,
+  128 and each count matched the skipped game draws. Render layers supplied by other mods need separate tests.
+- Compared inline mist (A), out-of-line traversal (B), and one shared
+  air and submerged traversal site (C) on the RTX 5060 Laptop.
+  Balanced spectral, 5 bounces, 300 frames each, 960 × 540 tracing
+  into 1440 × 810, DLSS Quality. GPU medians in ms in launch order.
+
+  | View | A | B | C | C | B | A |
+  | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | Spray | 49.344 | 48.671 | 48.315 | 48.462 | 48.371 | 49.375 |
+  | Falls | 56.690 | 57.427 | 55.909 | 56.872 | 56.933 | 57.942 |
+  | Timber | 24.599 | 24.843 | 24.883 | 25.342 | 24.826 | 25.374 |
+
+  C improved both water medians in both pairs. Changes to p99 in spray
+  were −2.6% and +10.0%, in falls −13.1% and +9.2%. Neither change
+  offered a reliable benefit across all measurements. Kept A.
+
+### Rejected reduction to three wavelengths in Fast
+
+- Tried removing one transmitted lane after a complete camera split.
+  For a matrix of four XYZ responses, the vector of signed 3 × 3
+  minors lies in its null space. A random choice of the two nonnegative
+  weight vectors at the endpoints can preserve a flat spectrum while
+  retaining unit expected weight per lane. Rare endpoints needed a
+  lower bound on selection probability and the corresponding weighting.
+  The trial still traced all four wavelengths on overflow and used the
+  original roulette probabilities.
+- RTX 5060 Laptop, DLSS Quality, 960 × 540 to 1440 × 810, 210 frames,
+  5 bounces, synchronous preload. GPU frame medians in ms, in launch
+  order. Each run discarded the initial warmup.
+
+  | Camera and mode | Four | Trial | Trial | Four |
+  | --- | ---: | ---: | ---: | ---: |
+  | Falls, Fast | 50.261 | 47.112 | 49.496 | 50.280 |
+  | Jet, Fast | 44.171 | 43.230 | 43.898 | 44.839 |
+  | Timber, Fast | 23.029 | 23.106 | 24.285 | 23.466 |
+  | Falls, Balanced | 56.282 | 56.676 | 57.674 | 57.175 |
+
+  The jet improved 2.1% in both pairs. One pair on the falls had a
+  4.4% higher p90. Even the unchanged Balanced branch spent longer
+  in both medians. This small and inconsistent gain did not justify
+  noise from discarding wavelengths, or a separate program to avoid
+  the dynamic branch. Kept all four paths.
+
+### Solar image beyond the camera's height map
+
+- Isolated key radiance by path class at full-resolution sensor
+  coordinates. In a harbour at low sun several air collisions saw the
+  reflected disk beyond a survey boundary. Looking at five alternate
+  in-bounds columns still missed many of the peaks.
+- Independent PT now tries the candidate elevation for mist outside
+  the survey. The on-map dry test and the ordinary phase sampler
+  remain. In the neighbouring harbour patch, four independent seeds
+  gave 37 then zero large values against a low median. In the central
+  patch, 49 became 22. No improvement farther down the water.
+  [Setup and metrics](transport-validation.md#mist-beyond-the-surveyed-water).
+  Version 8 is the new offline water proposal. The live default remains
+  2 and merging retains its own partition. Updated the checkpoint tag.
+
+### Selecting a sampler for still images
+
+- Used raw full-resolution crops, with 320 complete camera samples
+  per pixel, one seed from each saved take and a second seed 9831.
+  Compared independent PT, two light samples per vertex and branched
+  PT. All used the same sensor coordinates per view. These measurements
+  precede the extra primary reflection samples.
+- The score is half the squared difference of the two linear EXRs,
+  averaged across pixels and channels after dividing by the squared
+  reference channel plus a squared floor. The common reference is the
+  mean of all six images. The floor is 2% of mean reference luminance.
+  Multiply by mean tracing time, then divide by the result for PT.
+  The last two columns are estimates, lower is better.
+
+  | Region | Sensor rectangle | Two lights | Branched |
+  | --- | --- | ---: | ---: |
+  | Lamp behind a drop | 2550,1178,312,208 | 1.47 | 1.34 |
+  | Wet pane | 2170,1480,264,152 | 1.58 | 1.09 |
+  | Pier planks | 1590,1440,316,192 | .99 | 1.51 |
+  | Pier posts | 2480,625,256,176 | .93 | 1.58 |
+  | Flowers | 2640,180,280,208 | 1.45 | 1.06 |
+  | Lantern edge | 1490,945,290,196 | 1.26 | 1.07 |
+  | Harbour reflection | 2050,1610,308,164 | 1.31 | 1.02 |
+  | Lighthouse wall | 1460,1035,300,168 | 1.63 | 1.37 |
+
+  Retained a single light sample as the general setting. The pier
+  is a candidate for `--light-samples 2`. A few crops and two seeds
+  cannot establish a general result for dark interiors.
+
+### Directing a night shot
+
+- A `channels` line on a weather track selects the groups after the
+  two clocks and the horizontal velocity. A director can now fade a
+  celestial light without supplying replacement values for the whole
+  recorded atmosphere. All positional layouts still work. A 23-value
+  row includes stars and built-in aurora. `WeatherTrackTest` covers
+  reordered groups, seeks, range errors, unkeyed local layers, and the
+  new `--night` and `--stellar-sky` controls. A [night example](../examples/weather/polar-night.txt)
+  animates a plateau in simulation time.
+
+### Direct water images and scripted airglow
+
+- Guide 9 separates a single smooth primary reflection of a small
+  sun or moon in the independent GPU camera. The eye segment and
+  reflected segment must both clear the same visibility tests as the
+  normal walk. Use a shared path flag for this precise partition and
+  clear it at the next hit. [Water](water.md#a-direct-reflection-in-the-camera)
+  describes the budget. [Transport validation](transport-validation.md#water-as-a-camera-mirror)
+  reports four seeds at the sensor, the plane reflectance, plume
+  extinction and a control with a window only on the return leg.
+- `FilmWalkTest`, independent PT with dispersion, 24 passes at 1152 × 648,
+  mean wall ms per pass after the setup pass on the RTX 5060 Laptop.
+  Each column is one sweep with the same binary. Numbers in order.
+
+  | Scene | 8 | 9 | 9 | 8 |
+  | --- | ---: | ---: | ---: | ---: |
+  | Low sun at the tower | 82.38 | 81.49 | 80.46 | 80.40 |
+  | Wet pier | 120.15 | 118.84 | 113.96 | 115.83 |
+  | Cabin | 119.82 | 119.39 | 118.70 | 118.46 |
+  | Flowers | 113.54 | 111.46 | 114.75 | 111.98 |
+  | Lake | 88.23 | 85.03 | 86.00 | 86.26 |
+  | Timber | 81.37 | 79.67 | 81.00 | 80.52 |
+
+  All SHA-256 sums agree except the radiance and second moment
+  planes at the tower and lake. Across the six cameras the measured
+  change was −0.69%. A prototype with a constant eight samples
+  compared to the earlier binary gave +0.89%. There is no clear
+  full-frame speed win. The two regions on the reflection itself
+  cost 9.8% and 6.5% more. The central RMS of per-pixel luminance
+  standard deviations fell by a factor of 12.9.
+- Added [polar arc](../examples/packs/polar-arc.sgi), a programmable
+  spectral curtain with a wavelength proposal and post grade.
+  Tested the arc against a catalogue star field above a lake at
+  832 × 468, 96 spp. A track controls the sky, wind and weather
+  while retaining the other recorded values.
+
+### Inspecting a running still
+
+- Moved the camera preview to `FilmPreview`. The old integer box
+  dropped the top or right edge of images with incomplete boxes.
+  Compute exact overlap and account for the sample count of each
+  input pixel before display. `FilmImageTest` puts all red and blue
+  energy in the last column and row of a 961 × 543 sensor with
+  variable weights, checks the 478 × 270 integral and compares
+  every top-down ABGR pixel with the published PNG.
+- The gallery requests one replaceable camera preview during long
+  PNG and full jobs. The file uses a progress readback, including
+  the camera's display transform, before denoising and precipitation.
+  None of the progress files are required for publication or resume.
+  Three tests address the gallery, EXR-only jobs and headless defaults.
+- Tested a separate background queue of 3840 × 2160 PNG proofs
+  with OIDN and the perceptual display. The star field with four
+  programmable stages ran 40 spp in 52.0 s, the sunny bay 36 spp in
+  36.0 s and the wet pier with two light draws per vertex 24 spp
+  in 52.3 s. Tracing times exclude the final output. Progress images
+  appeared at 24, 31 and 14 spp respectively. All three reports
+  passed the runner's size and sample checks. The highest observed
+  total GPU memory use in a six-second poll was 4741 MiB. Short
+  peaks may fall between polls. The earlier full-output memory
+  test still sets the working allowance.
+
+### Error estimates and idle pixels
+
+- With 4096 pixels at constant radiance, dropping a single pixel from
+  the second moment passed every automatic stopping test. So did
+  overflowing that moment. The old relative MSE was zero because
+  only measurable pixels entered its denominator, and neither
+  percentile saw a single missing observation.
+- Moved measurement to [FilmStatistics](../src/main/java/dev/spectralgi/FilmStatistics.java).
+  An error-based stop now requires a measurable full image. A
+  time or sample cap remains independent. An error-only job with
+  a corrupt accumulator reports the failure instead of running
+  indefinitely. An idle pixel can receive new samples. A zero
+  luminance scale leaves the relative error undefined.
+- Added coverage to the receipt and tests for unequal film weights
+  and moment counts, invalid sums, a single unfinished pixel, black
+  films and every threshold mode. For 120 random finite films with
+  independent counts, the original and current four-number results
+  gave identical SHA-256 digests.
+
+### Separating sky models at zero starlight
+
+- The catalogue used the sign of starlight as part of the sky cache
+  key. The signs of zero compare equal. The calibrated airglow and
+  cloud floor remain different from the original field even at zero
+  star and moon gain. Keep both night features in their own key and
+  reset live reconstruction on discrete model or lunar phase changes.
+  Small gain changes still use temporal reconstruction.
+- In [StellarTest](../tests/StellarTest.java), cold linear green in a
+  narrow field towards Arcturus was 0.000134188 with the new background
+  and 0.001104126 with the legacy one. Switching modes in the original
+  renderer interchanged those readings. After the fix the two
+  readings match the respective cold bakes to nine decimal places.
+  The exposure, lunar flux and DLSS dome tests also passed.
+
+### Wavelength proposals in a mixed night scene
+
+- Measured [polar arc](../examples/packs/polar-arc.sgi) with a catalogue,
+  water dispersion, trees and a low moon at 3840 × 2160. Only the
+  wavelength proposal changed. For each pixel take half the squared
+  RGB difference of two independent seeds, combine channels with
+  luminance weights and divide by Y² + (0.02 × mean Y)². For a
+  common scale Y is the luminance averaged over every render of the
+  same strip. The scale depends on the measured samples. This is a
+  paired variance diagnostic, not a reference error or a bias bound.
+- First strip at (1420, 120), 208 × 1944, 160 spp, seeds 4237 and
+  13743 in reverse proposal order. Mean GPU ms include tracing
+  only. Independent PT, RTX 5060 Laptop. Region boundaries are at
+  rows 850 and 1380 within the strip.
+
+  | Constant added to peaks | Sky | Woods | Reflection | All | ms |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | 0 | .00629 | .14853 | .47959 | .18239 | 14556 |
+  | .020 | .00250 | .08393 | .27915 | .10497 | 14474 |
+  | .055 | .00247 | .06494 | .21829 | .08212 | 14416 |
+  | .160 | .00406 | .06009 | .19386 | .07440 | 14441 |
+  | .420 | .00620 | .06353 | .19298 | .07602 | 14574 |
+  | No proposal stage | .00722 | .16332 | .52706 | .20059 | 14648 |
+
+- Kept .16 for the mix of sources. Checked at (2848, 64), 208 × 2008,
+  256 spp, new seeds 68663 and 14159. Variance fell from .07909 to
+  .03059, mean GPU time changed from 20446 to 20741 ms. The camera's
+  own second moments using the same common scale gave .08337 and
+  .03473. The two mean luminances differed by 0.006%. A close-up
+  of the curtain alone may favour another distribution.
+
+### Live branch and light trials
+
+- Screened four changes with `RtTime`, Balanced, five bounces,
+  transmission programs ready, 960 × 540 tracing, DLSS Quality at
+  1440 × 810. Median GPU ms for the final 120 of 180 calls.
+  The two baselines bracket the tests. Compilation of a separate
+  Java build overlapped the fourth row. These single sweeps are
+  for rejection, not reliable comparisons of small speed changes.
+
+  | Trial | Spillway | Daytime jet | Timber |
+  | --- | ---: | ---: | ---: |
+  | Baseline | 57.725 | 49.145 | 25.454 |
+  | Recreate packet from ticket and reuse a spare origin | 57.772 | 49.754 | 25.950 |
+  | Short visibility probe before treating films | 57.410 | 50.164 | 25.350 |
+  | Evaluate spectral light before visibility | 61.748 | 52.013 | 28.274 |
+  | Both lighting changes | 60.248 | 50.536 | 27.238 |
+  | Baseline | 57.264 | 49.343 | 25.625 |
+
+- The packet trial reduced live trace state from 1056 to 1024 bytes.
+  The reduction did not translate into a repeatable improvement on
+  these scenes. None of the four variants ships.
+
+### Recoverable stills and error coverage
+
+- Detail crops now report moment coverage and omit relative errors
+  when unavailable. At one sample, the 43 × 28 crop reported
+  `error_pixels=0/1204`. The 9- and 23-sample crops matched the
+  corresponding full-frame pixels bit for bit in both GPU path
+  modes. A 9 + 14 continuation also matched uninterrupted output.
+- A retained checkpoint now has its own byte count. The stills
+  runner rejects a truncated file and retries a briefly busy state-file
+  rename without exposing incomplete JSON. A persistent failure
+  leaves the last complete state in place. Tested both reader cases,
+  truncated checkpoints and legacy reports.
+
+### A live warmup without a capture
+
+- [Headless warmup](testing.md#warming-the-live-programs) loads a sky
+  and exercises the requested live transport. The poll also covers
+  the optional transmission link when dispersion is on. Consume the
+  finished results by tracing the 32 × 32 probe. Read back its raw
+  channels and require finite output. A malformed option or pack
+  fails before GPU setup. The long spectral preview poll shares the
+  elapsed-time notice.
+- Default spectral with dispersion, two independent JVMs, a fresh
+  private `OPTIX_CACHE_PATH`, RTX 5060 Laptop, driver 621.47. Whole
+  process time was 63.075 s then 2.036 s. The launch and readback
+  inside the command took 62.796 s then 1.819 s including native
+  setup. Another mask may need separate compilation. The live
+  timing regression exercised RGB warmup without dispersion and
+  a subsequent camera recording on the same JVM.
+
+### Reference lifetime, exposure and the live resolution budget
+
+- Move ownership of the frozen environment to one weakly held world and
+  tick sequence in `ReferenceEnvironment`. Changing worlds or rewinding the
+  simulation releases sky, atmosphere, local events and program together.
+  Invalidate the camera colour sample and floating origin on that frame.
+  Discard a published view when the world or atlas goes away. Rebase the
+  saved events from their original origin on every move. Keep the current
+  pose, immersion and coverage. Re-evaluate an extension that changed the
+  exposure when a display edit could alter its result.
+- Reference history stores scene-linear radiance. Compensation and gain can
+  change the compensated roulette probabilities but their display values
+  do not invalidate a sample. A lighting or weather edit still refreshes
+  the sky. `LiveCompileTest` reproduced a count of 1 instead of 2 on the
+  old host. The corrected host reports reference count independent of
+  metering. The test checks it against every pixel in linear RGBA on RGB
+  and spectral frames, through exposure edits and pack switches.
+- Skip stale GPU timings during raster fallback. Freeze reference resolution
+  at the configured ray limit. In the first live check, the controller
+  stepped from 960 × 540 to 1024 × 576 on frame 37 of the static RGB take.
+  That turned 101 accumulated samples into 1, even with a stationary
+  camera. Reference now bypasses that controller and the DLSS preset.
+- The [director check](testing.md#reference-accumulation-in-a-running-client)
+  uses shot-scoped reference overrides and exports `reference_spp`.
+  On the RTX 5060 Laptop with Sodium 0.8.15, the fixed 1280 × 720 test
+  retained 1024 × 576. The spectral take went from 101 to 196 and RGB
+  from 373 to 468 including preroll. Both reset exactly on frame 96
+  (ambient light) and ended at 43. All 49 subsequent frames were live
+  DLSS RR at 853 × 480 internally. Initial counts depend on scene loading.
+  The old test output fails the new checker. The Java suite now covers
+  reference ownership, the frame budget and interactive resolution.
+
+### Suspended decks in the horizon mesh
+
+- A live upward view across a test lake showed two large rectangular
+  patches obscuring the polar arc. The same saved camera with custom sky
+  on and off had no wall. Enabling `captureHorizon` put five blocked
+  sightlines on Z=752, under a one-block snow and ice platform at Y=208.
+  The old height field represented every non-leaf column as solid.
+- The one-block mesh now probes at most 16 cells of connected roof and
+  looks for two consecutive air cells. A separated upper surface reuses
+  the canopy mesh, with a visible underside and ground or water below.
+  Empty sections can be skipped during the search for the lower layer.
+  Free fluid surfaces keep their original water approximation. The
+  single-height distant mesh prefers known land or water when clearance
+  reaches one full section. The optional region reader requires positive
+  evidence of air and leaves missing palette data alone.
+- This remains a two-surface approximation. It cannot encode stacked
+  bridges, deep caverns or the underside of every thick overhang. A high
+  structure can disappear at the single-surface transition. These rules
+  do not alter exact block meshes or previously recorded scenes.
+- With the same camera, platform and Sodium 0.8.15, the horizon faces on
+  the platform edge intersecting Y=90..188 fell from 12,448 square blocks
+  to zero in the radius-8 snapshot and from 9,312 to zero at radius 12.
+  The true edge areas stayed at 128 and 96 respectively. The formerly
+  missing last row of underside had those same areas after the fix.
+  The region test decoded 1,689 chunks from a separate QA save. Tests
+  cover contact, negative heights, the vertical clip, known lower water,
+  a short gap, missing sections and four coarse levels.
+
+### Checking the two-lamp GI fixture
+
+- The light quads in `GiCheck` faced the wall at X=8 from X=7.9.
+  The short floor block also had inward sides. Four trials isolating
+  those windings retained the original accumulation and crop rules.
+  Each trial used a fresh reference for its geometry. With
+  4,000 reference frames and 600 test frames including 32 warmup frames,
+  the pooled DI+GI green error across 16 tiles was 8.6415% originally,
+  0.3086% with lamps turned, 8.6415% with only block sides turned and
+  0.2789% with both fixed. The statistic divides the sum of absolute
+  tile errors by the sum of reference greens. A longer 12,000 / 4,032
+  pair gave 1.9516% and 0.11324%. These are changes to the test scene.
+  They do not establish an estimator improvement.
+- The released test validates inputs, signed lamp orientation, finite
+  reference energy and coverage. Shared integer edges now include all
+  36,000 pixels of the 240 by 150 crop. Double accumulators and reuse of
+  the read buffer replace the old per-frame allocation. In the revised
+  lamp scene the green ratios to the reference were 1.0014 for DI and
+  1.0002 for DI+GI. The opening, open ground and leaf controls also ran.
+  The two-degree pan reports wall time only. A static reference would
+  follow the wrong camera.
+
+### CPU film inspection outside Minecraft
+
+- [Film Desk](../tools/film/desk/README.md) consumes the public film,
+  camera and graphics interfaces. An existing composite already contains
+  weather. It is developed once. An explicit post program is replaceable
+  without changing the traced result. The viewer compares the full PNG
+  with the saved reference, reports signed linear samples, and can mark
+  endpoint codes without baking the overlay into the result.
+- The CPU worker coalesces grade changes. Bad reads preserve the last
+  proof. Saving requires an idle worker and a fresh PNG name. A text
+  chunk records the display recipe without local paths. A legacy queue's
+  adjacent program is accepted only on exact reference reproduction.
+- Two independent builds of the standalone 31-class viewer matched.
+  Both languages passed the offscreen Swing test, including a 980 by 668
+  layout. Four 3840 by 2160 pilot takes reproduced 33,177,600 RGB pixels
+  exactly, including two weather composites. The wet walkway also passed
+  the UI, layer, program replacement, export and overwrite tests at that
+  resolution. These checks exercise display reproducibility, independent
+  of the convergence of the source render.
+
+### Separating reference history from world updates
+
+- On a stationary coast set, an uncontrolled rehearsal had three extra
+  reference restarts in six takes. Sodium 0.8.15 restarted on frame 14
+  (spectral) and 50 (RGB), the base client on frame 122 (RGB). There
+  were no extra restarts on 0.6.13. The three affected takes also each
+  logged a secondary terrain submission during recording. Submissions
+  can be filtered as identical, and one-second timestamps cannot establish
+  which block changed.
+- The [cabinet reference check](testing.md#reference-accumulation-in-a-running-client)
+  freezes world ticks after setup and releases them before the live
+  take. No change to the renderer or to the sample acceptance rule.
+  On the same three client configurations, 834 recorded reference frames
+  at 1024 by 576 retained history through the gain and EV changes,
+  restarting only at the ambient change on frame 96 of each take. The
+  147 subsequent live frames returned to DLSS RR at 853 by 480.
+- Repeated with deliberate server edits on 0.8.15. A no-op on frame
+  12 preserved history. Placing a sea lantern on 36 and removing it on
+  60 restarted the buffer on 38 and 62 on each take. The RGB test edits
+  a cell behind the camera. Both also restarted on 96. Use `--edits` on
+  both the preparation and validation commands to reproduce the test.
+  Require one restart before the next metering operation for each real
+  edit, without fixing the server-to-upload delay at two frames.
+  Eight CPU tests exercise the director and reject false passes.
+
+### Checking the packaged bridge
+
+- Replaced the old standalone driver experiment with a MinGW caller of
+  `ngxb_query`. The experiment used an account-specific directory and
+  invoked unknown virtual methods. The new [bridge check](testing.md)
+  extracts exactly one bridge from a trusted jar and uses the shared
+  C entry table. It restricts dependency lookup to the system directory.
+  No SDK parameter objects cross the compiler boundary.
+- The packaged revision 2 returned seven functions in 56 bytes. Nine
+  invalid queries failed without changing the empty or populated table.
+  Fault injection caught a missing export, old revision, lax size check,
+  missing evaluator, table reset on failure and null output acceptance.
+  A valid sentinel table passed without calling its functions. Jars with
+  zero or two copies of the bridge failed before loading a library.
+  Real reconstruction and session ownership remain separate GPU tests.
+
+### 2026-12-20 — Direct spectral comparisons on the desktop
+
+- Added a [material lab](../tools/materials/lab/README.md) for trying a pack with
+  the stock compiler, archive checks, lamp source and projected spectral BSDF.
+  It loads a CPU library built separately from the mod. The two images use the
+  same fixture and exposure. Picked points always have 471 wavelengths, inclusive
+  of 360 and 830 nm. No game, graphics driver, or startup of a renderer session.
+- In the [optical tests](../tools/materials/lab/OpticsTest.java) the normalized
+  normal-incidence peaks on eight metals with zero, 117 and 509 nm films agreed
+  with an independent amplitude calculation within 1.44e-6 absolute across
+  2,280 points. The direction swap measured a maximum difference over sum of
+  5.95e-6 or less at 15,072 nodes. Reintegrating 720 channels from the returned
+  lamp and scattering data matched the signed image within 3.19e-8 scaled absolute
+  error. Tested 15 initial stage edits and ten malformed requests.
+- A 571 nm synthetic feature with width parameter 0.5 nm fell between preview
+  bands. Promote both sides of a comparison to 1 nm for any eligible intrinsic
+  reflectance, thin film, conductor or spectral attenuation edit. The grid still
+  cannot bound error for arbitrary sub-nanometre variation.
+- For other materials choose knots by the fifth root of the combined lamp
+  spectrum times absolute RGB detector sensitivity, including a sampling floor.
+  Accumulate the full 1 nm lamp and observer against a local interpolation basis.
+  Fixed grouping at interval centres on 218 small material fixtures gave pooled
+  RMS errors relative to signal RMS of 0.251% and 0.0233% at 24 and 64 knots.
+  The new rule gave 0.0101% and 0.00155% on the same fixtures. A variant that
+  emphasized the visible middle failed a 375 nm source on a petunia sample.
+  Across 96 line-lamp checks (12 centres, eight samples) the worst single
+  24-knot relative RMS was 0.0175% or less. These comparisons test preview
+  integration against the same geometry at 471 nodes. They do not bound the
+  error of a transport estimator or the quality of an in-game material.
+- The [offscreen UI test](../tools/materials/lab/LabTest.java) checks English
+  and Chinese layouts, a draggable comparison, invalid edits and recovery,
+  rapid setup changes and exact replay of six exported files. The saved lamp
+  CSV can be reused as an input spectrum. Program and fixture settings remain
+  separate, and the lab never writes a game configuration.
+- The editor initially reopened only program text. Loading a saved comparison
+  now restores the complete recipe at startup, on open, on drop and on reload.
+  Tests perturb the light, surface and exposure before reloading and reject a
+  stale program, a mixed selection and a comparison appended as a program.
+  The last valid measurement remains available on these failures.
+- The manual water slider exposed a combination that the game wetting model
+  deliberately skips. On brushed metal the substrate was attenuated but the
+  outer reflection was missing. At 550 nm, normal incidence on fully coated
+  brushed copper (0.47 perceptual roughness) changed from 1.00129 to 8.97122
+  per steradian after restoring the isotropic water lobe for the fixed lights.
+  This is a directional peak. It is not integrated reflectance. The shipped
+  renderer's natural-rain metal exclusion is unchanged.
+- The wet-surface index stage already changed the response. Report it as active
+  only when there is water and switch spectral index edits to the 471-node
+  evaluation. The independent interface check spans three metals, two coverage
+  values, four angles and four combinations of brush and index controls.
+  Maximum absolute difference divided by max(1, expected) was 6.88e-7 over
+  45,216 values. The stage suite now exercises 16 individual edits.
+
+## 2026-12-26 — Light transport and camera stability
+
+These are development comparisons on a GeForce RTX 5060 Laptop GPU. The
+camera, integrator and measurement domain matter. In particular a change
+in the variance of the raw sample is not a prediction of a change in the
+variance of the displayed image. Some of the experiments below use severe
+fixtures to separate two possible sources of an error.
+
+### A measured camera edge for every wavelength
+
+The camera edge has an additive term and a transmission. For a successful
+water reconnection the tracer saved the incident hero throughput, entered
+the interface with a neutral packet and rebuilt the throughput at the next
+vertex. It rebuilt free flight, Fresnel and the refraction Jacobian. The
+deterministic camera transmission was lost. Failed closures, ordinary paths
+and reverse connections retained it. This gave different answers depending
+on the very estimator meant to change the variance.
+
+After deferred visibility checks, multiply each surviving lane by its own
+transmission along the solved direction and distance. The original sample
+already recorded the foreground radiance. Repeating that radiance here
+would add it twice. The multiplier is independent of the free-flight
+density, so the MIS denominator stays unchanged. The gas-only evaluation
+uses the same height samples and coefficients as the full measurement.
+
+[ReconForegroundTest](../tests/ReconForegroundTest.java) looks across
+400 blocks at a submerged source. Switching the source off and subtracting
+the second film removes the additive plate and sky. The entries are
+fractions of the unobstructed signal, with 12 passes of an 80 × 48 crop.
+
+| Camera edge | Earlier reconnect | Corrected | Control |
+| --- | ---: | ---: | ---: |
+| Partial landscape fade | 0.999854 | 0.507555 | 0.507556 |
+| Beyond the edge | 0.999694 | 0 | 0 |
+| Cloud between camera and water | 0.999709 | 0.047309 | 0.047309 |
+
+The control disables wavelength reconnection. The analytic centre fade is
+0.5075755 and an independent source at the water entrance measures the
+cloud transmission as 0.0473086. [The CPU test](../tests/native/recon_front.cpp)
+exercises 384 combinations of surface and volume endpoints, heroes, sky
+quality and foreground. Maximum absolute transmission error was 5.96e−8.
+
+The same reconstruction exposed a second problem at a grazing normal
+map. Each wavelength sees a different outgoing direction. One lane may
+fall back to the geometric normal while another still sees the shading
+normal. A proposal using just the hero can have zero density over a
+positive part of another lane's BSDF. Use an equal mixture of rebuilt
+directions for both continuation and the competing direct-light weight.
+A pair of otherwise unused component-sample bits chooses the lane, keeping
+the random stream length. A medium still uses the full-support phase
+proposal. In [the grazing fixture](../tests/native/recon_frame.cpp) the
+number of uncovered directions fell from 2,716 to zero out of 46,080. The
+missing directional integral was 2.52% on this constructed floor. The
+largest absolute difference between observed event frequency and
+quadrature over 1.2 million draws was 0.000954.
+
+### Looking through a pane at water
+
+The live RGB camera recognises a parallel slab returning the ray to air.
+A following smooth, exposed water boundary can then split deterministically
+like the directly visible surface. The extra closest-hit result stays
+available to the walk. A wall or an ineligible boundary keeps the ordinary
+path. The Fresnel factors, index change and transmission between the two
+surfaces all matter. Preserve the glass as the first compositing depth,
+and compress only the underwater part of the virtual ray for reconstruction.
+
+[WindowPoolTest](../tests/WindowPoolTest.java) uses a luminous ceiling and
+a shallow bright floor. In the clear case, before denoising, the pooled
+per-pixel temporal standard deviation divided by mean luminance changed
+from 2.327 to 0.0485. Mean luminance moved from 1.44220 to 1.44272
+over 128 frames.
+
+A separate on/off comparison of the water direction guide in a recorded
+window crop reduced raw RGB variance by 99.37% over 256 frames at
+448 × 252. After Ray Reconstruction at 1280 × 720, variance fell by 5.10%
+over 96 frames and the median frame time went from 19.60 to 19.71 ms.
+The first guide had a difficult second pane view where raw variance
+*increased* by 29.83% despite a 61.66% fall at the 95th percentile.
+Path records traced most of the remaining peak energy to repeated
+underwater scattering. Extending the proposal to those events reduced
+the pane's raw variance by a further 72.87% in a 384-frame comparison.
+These are different experiments. The changes cannot be added together.
+
+In moving water, a broad swell can be resolved even when the first
+surface spans many centimetres. Motion matching now checks local angular
+curvature in addition to the footprint, and rejects diverging or occluded
+matches. At frozen time, camera translation can still change optical
+parallax. For the moving-camera and moving-wave replay, the window
+display error against independently settled views fell from 3.761 to
+3.617 RMS code values. Across six runs the noise component rose from
+1.590 to 1.617. Total RMS changed by less than 0.1% for the lake, ramp
+and sea views. These are 960 × 540 output frames with 640 × 360 inputs.
+
+### Ending a walk beside an area light
+
+At the live scattering cap a medium collision can be arbitrarily close
+to an emitting surface. Sampling that surface alone introduces an
+inverse-square tail. When the cell contains lamps, keep one phase draw
+and combine it with the lamp proposal in solid angle. Stop after
+collecting emission along that segment. This also recovers directions
+that reach lights through specular interfaces.
+
+| Dense haze, pane, six scatters | Lamp only at cap | With terminal phase sampling |
+| --- | ---: | ---: |
+| Mean raw luminance | 1.89086 | 1.89115 |
+| Temporal coefficient of variation | 6.406 | 1.903 |
+| Largest sample | 23,713 | 153 |
+| Median GPU time, ms | 1.068 | 1.110 |
+
+The run used 880 frames of 112 × 64 samples at haze 0.095. Shortening
+the budget to one scatter raised the mean by 15%, which required a
+separate check. At 500 frames the new mean was 1.39261 and a phase-only
+walk measured 1.39040. With additional height fog the two means were
+1.35916 and 1.35848. No sample clipping enters these measurements.
+
+
+### Lamp proposals and ray-query geometry
+
+An area light has two ways to report its colour. A connection samples a
+point on the lamp. A continuation can hit the same point directly.
+The difference becomes visible on emissive meshes with vertex colour
+gradients. The old connection used only vertex zero. A single black
+corner could give an otherwise bright quad zero proposal weight.
+
+* The light table keeps per-channel maxima as a conservative proxy on
+  graded faces. A tag in the existing identity vector tells the emitter
+  evaluator to interpolate colour from the original triangle. The medium
+  in the four alpha bytes stays intact. Flat tints keep their compact path.
+* Light selection carries triangle coordinates through candidate ranking.
+  Only the winner needs to read the interpolated tint. A constant atlas
+  coordinate, a colour gradient and a non-rectangular quad can coexist.
+  Explicit uniform lights still use the first vertex colour throughout.
+* A ray query reports the sum of the areas of both triangles for a lamp.
+  The previous value was the area of the corner parallelogram and could
+  be zero after the uniform-emitter fast path. A restricted texel
+  proposal has its own area and a matching reverse density.
+
+A JVM probe under a single lamp asked for 2,048 direct samples in each
+case. At wavelengths from 450 through 610 nm it traced the direction
+back from the diffuse receiver and compared the two spectral radiances
+before filtering. The gradient used one shared texel. The table reports
+mean values over emitter samples. Relative absolute error is the sum
+of absolute differences divided by the sum of hit radiances.
+
+| Face | Emitter draws before / after | Hit | Direct before | Direct after | Relative absolute error after |
+|---|---:|---:|---:|---:|---:|
+| Flat white | 1,013 / 1,013 | 50.00000 | 50.00000 | 50.00000 | < 1e-7 |
+| White first corner | 1,013 / 1,013 | 24.36956 | 50.00000 | 24.36957 | 7.65e-6 |
+| Black first corner | 0 / 1,013 | 7.93645 | no samples | 7.93644 | 1.46e-5 |
+
+The reverse ray uses hit coordinates quantized to 16 bits. The regression
+in [RayQueryTest](../tests/RayQueryTest.java) checks both gradients,
+the area of a skew lamp from each triangle and the uniform fast path.
+
+
+### A tilted dielectric over a scattering chart
+
+A normal map changes the reflected term at the same point. Previously
+the nonlocal lobe could still consume all the transmission of the flat
+surface. In water the mapped interface can even be in total internal
+reflection while the flat interface is nearly transparent. Bound the
+spatial lobe at **both ends** by the energy available after the mapped
+reflection. Retain the symmetric normalization for unlike finishes and
+the chart's geometric projected measure. This can lose some energy for
+steep relief. It preserves the directional support of the sampler.
+
+The GPU [boundary budget test](../tests/BoundaryBudgetTest.java) sends
+65,536 white-furnace queries per row through a rough dielectric with
+subsurface transport enabled. Below are means of the actual returned
+path weights, with estimated standard errors after the change. The
+masked case must not cross a chart boundary. The other setups have to
+exercise both local reflection and spatial scattering.
+
+| Configuration | Prior mean | Mean | Standard error |
+|---|---:|---:|---:|
+| Air | 1.09246 | 0.93570 | 0.00151 |
+| Water | 1.89459 | 1.01044 | 0.00679 |
+| Grazing | 0.87381 | 0.81484 | 0.00282 |
+| Finish change | 1.89522 | 1.01047 | 0.00679 |
+| Masked chart | 1.89459 | 1.01044 | 0.00679 |
+
+A separate CPU screen integrated the response at 2,048 points in each
+of 11,040 air and 10,350 submerged configurations. The counts above
+1.009 fell from 2,803 and 212 to zero. A flat air control gave 0.92335
+before and after. The maximum relative discrepancy on 450,000 paired
+reciprocal evaluations was 1.59e-7. These are finite tests. Very close
+to a polyhedron corner, a reverse chart walk can still select a different
+face due to floating point precision. Five such ambiguous walks were
+seen in four batches of 534,403 displacements each, all within 5.35e-9
+blocks of a corner.
+
+Scalar CPU queries interpolate just the transmission in the same order
+as the complete interface table lookup. After
+checking table points and two million random inputs for bitwise equality,
+the median lookup time for the tilted chart was 0.76 times the original
+in a single-thread microbenchmark. This measures lookup cost alone.
+
+
+### Foreground extinction on a reconnected camera path
+
+A reconnected wavelength projects onto a new sensor position. Transport
+between the eye and the water belongs to that position, including the
+atmosphere and finite cloud segment. The primary camera path has already
+deposited the in-scattered foreground. Add that source once. Multiply
+the shifted subsurface result by the foreground transmission at its
+destination. The correction does not add camera light in a second lane.
+
+The [foreground regression](../tests/ReconForegroundTest.java) normalizes
+to a clear view. With the foreground opaque the residual relative signal
+dropped from 0.99969 to zero. With partial transmission it went from
+0.99985 to 0.50755 (analytic 0.50758). In the cloud setup the corresponding
+numbers were 0.99971, 0.0473087 and 0.0473086. In a separate dispersion
+comparison using 16 paired seeds at 144 passes, the mean luminance
+difference from path tracing was −0.0174% with a standard error of
+0.0503%. A paired mean test cannot establish support for rare paths.
+
+A mapped normal can face the outgoing ray at one wavelength and require
+a geometric fallback at another. Give every active frame a chance to
+generate the continuation and use the same mixture for the denominator
+and the direct-light competition. The grazing screen previously lost
+2,716 of 46,080 tested directions. With the mixture, all have support.
+The CPU probe also exercises 204,288 masked values. A disabled lane
+contributes neither weight nor a draw.
+
+### Source sampling in extension integrators
+
+A 24-bit Sobol value is a discrete index divided by 2^24. Mapping it
+directly through the wavelength alias table always evaluates an edge of
+the selected subinterval. The new [sampler overload](../src/main/java/dev/spectralgi/api/WavelengthSampler.java)
+takes a point and uses the interval centre in double precision. Its
+continuous-input overload is unchanged. Prism Path revision 7 starts
+a new accumulation when upgrading the sample sequence.
+
+As a diagnostic, integrate the fractional part of wavelength over each
+1 nm bin. It should average 0.5. Evaluating all 4,194,304 indices at
+four rotations gave a largest absolute discrepancy in the stock table
+of 0.013889 before and 5.23e-8 after. For the narrow line example the
+respective values were 0.015625 and 6.92e-8. A constant spectrum stayed
+within 1.2e-7. These bounds apply to the diagnostic functions. Midpoint
+quadrature can still miss structure inside a wavelength interval.
+
+The ray query API now distinguishes a diffusion profile's spatial mask
+from a cutout sheet's transmission proposal. Across 5,376 combinations
+of material, reflectance and LabPBR blue code, 950 opaque records had
+reported a nonzero proposal in the old Java view. None do now. The
+256-byte native result layout is unchanged.
+
+
+### A disc behind a ridge or a sheet
+
+The detector estimate for a reflected solar disc could survive an
+opaque terrain cutoff. The primary branch already walked the camera
+segment. The replacement image must transmit through the same air,
+cloud and landscape. A thin filter also divides the segment into
+two distances, each with its own attenuation. The source on the
+camera side of the filter stays outside its tint.
+
+`PoolBoundaryTest` subtracts a black control at the same range from
+each water exposure. The six GPU films use 48 × 40 pixels, 24 fixed
+passes of strict path tracing, a fixed seed and no radiance clamp.
+The partial-to-open response fell from 0.999700 to 0.505146 and the
+closed-to-open response from 0.999401 to zero. Both builds measured
+311,916 units of integrated absolute luminance in the open case.
+`AerialTest` also checks a filter followed by open sky. Ray queries
+return the foreground source in a spare sky result slot so a custom
+integrator can add it once while retaining the directional light PDF.
+The Java result remains 256 bytes.
+
+### A torch that passes both depth tests
+
+For a complete stock torch or soul torch, the terrain decoder retains
+the handle and replaces the five bright faces with 17 quads. The first
+two rings surround the original tip in its local frame. Upper rings
+rise in world space. A purely vertical contour had exposed a corner
+of the old mesh in the game's depth buffer. In two close-ups at
+1600 × 900, 49 raster pixels remained inside the opaque traced area.
+Both tests reached zero with the revised contour and depth testing on.
+Changing the particle renderer had no effect and that trial was removed.
+
+The colour break on each quad is the median of the two triangle areas
+in texture space. We fit the existing integer emission scale after
+measuring world area. In 864 combinations of atlas size, position,
+orientation and emission, the largest relative discrepancy in integrated
+emission for any one source texel was 0.0133% or less. This conserves
+total output by colour. Its angular distribution changes. A frontal
+dolly measured 15–19% more projected light than a flat tip. With
+reconstruction, the coefficient of variation of tracked brightness was
+0.81%, 0.84%, 0.88% and 0.89% at 60, 100, 150 and 188 blocks. These
+values include the subpixel lamp filter. The flame shape alone did
+not reduce variation.
+
+Modified textures, nonstandard models and redstone torches keep the
+input geometry. `-Dspectralgi.torchFlame=false` opts out on the next
+launch. Already recorded scenes retain their geometry.
+
+### A reconstructed flame in front of raster depth
+
+At 100 blocks, two adjacent pixels in the game showed the raster
+image even though the reconstructed torch was bright and opaque.
+The jittered depth sometimes missed the tip. For opaque pixels in the
+sparse light layer we now test an unjittered ray through the centre.
+Only a first hit on the torch can bring depth closer. The pass leaves
+colour and coverage alone. It does not fill translucent edges.
+
+In a separate instrumented host build using the same GPU program we
+sampled a 448 × 44 crop before and after this pass. Of 6,187
+frames, 4,544 matched fixed poses. We observed
+19,091 depth changes and no colour writes. Replaying the
+saved raster depth for the 100-block view put both pixels in front
+in 214 of 919
+additional frames, in phases 2, 4, 6, 10, 12 and 18 of the jitter
+cycle. This is a prediction with fixed raster depth. We did not
+record the final composite on every frame. A foreground wall kept
+the central source hidden in all 652 wall trials.
+
+### Moving past nine torches
+
+The first 188-block recording clipped the entire row of lamps even
+though it was visible in game. We discarded that replay and recorded
+all four distances again with a 14-chunk radius. All four scenes
+contain 198 torch quads. The following headless replays isolate the
+small-light filter, before the game composites the result.
+
+| Internal | Blocks | Linear CV | Display CV | GPU ms |
+| --- | ---: | ---: | ---: | ---: |
+| 853 × 480 | 60 | 15.15% → 0.82% | 7.53% → 3.62% | 8.546 → 8.958 |
+| 853 × 480 | 100 | 15.74% → 0.83% | 6.08% → 2.99% | 9.012 → 9.175 |
+| 853 × 480 | 150 | 20.22% → 0.86% | 7.64% → 1.49% | 9.245 → 9.704 |
+| 853 × 480 | 188 | 35.51% → 0.86% | 65.80% → 8.16% | 9.150 → 9.205 |
+| 427 × 240 | 60 | 22.86% → 0.80% | 6.75% → 3.87% | 4.662 → 4.861 |
+| 427 × 240 | 100 | 58.59% → 0.81% | 17.99% → 4.40% | 4.780 → 5.062 |
+| 427 × 240 | 150 | 52.79% → 0.79% | 20.13% → 2.32% | 4.924 → 5.316 |
+| 427 × 240 | 188 | 53.11% → 0.88% | 70.41% → 5.25% | 4.873 → 4.990 |
+
+We ran off, on, on, off at 1280 × 720 with 36 warm-up and 96 measured
+frames per run, moving 0.18 output pixels per frame. Each series
+sums positive signal in a four-pixel radius above a local background.
+We averaged each torch's coefficient of variation over the two runs
+per setting and report the median across the row. Times average
+the two frame-time medians. The filtered linear signal agrees with a
+stationary 1600 × 900 in-game trace to within 0.558% after scaling
+for pixel area. Both use the same lighting model, so the agreement
+only tests consistency across resolutions.
+
+### Moving a saved camera under water
+
+Two camera tracks started under a pier in water, but their snapshot
+had been taken in air. At 640 × 360 and 64 PATH samples per pixel,
+the original medium left both views nearly black. With
+`--camera-medium probe`, both matched the explicit water setting
+`0x3f76e403` byte for byte in the display RGB and the unfiltered
+beauty channel. This checks the starting medium for these views.
+A path that crosses an interface still needs valid surface geometry.
+
+### A bounded handoff between distant levels
+
+A patch changing resolution must clip its walls against the surface
+actually installed next door. A planned but queued level can differ
+by many blocks. Each handoff now gathers the neighbours that own
+affected walls. Nearby switches can share supports in the same batch.
+A bounded search fits smaller jobs into the remaining upload slots.
+A separate coverage key reacts to trace distance changes even with
+the camera and loaded chunks held still.
+
+A CPU replay used heights from 6,584 complete chunks, synthetic colours
+and four interpolated camera routes. With a 64-chunk radius over 2,350
+frames, the sum of missing wall area along shared coarse edges fell
+from 24,837 to 1,819 square blocks × frames. This is a geometry metric.
+It excludes missing chunks and does not measure visibility. Including
+three stress routes gave 1,014,909 to 11,707 over 3,516 frames. Missing
+columns stayed at 11,162 accumulated observations. Upload count at
+the 95th percentile and at the maximum stayed at 10 and 16 per frame.
+All 144 still captures retained their byte digest. On a synthetic
+continuous landscape, the 28-step sprint at six frames per chunk took
+137 frames to finish all refinement after stopping, up from 74. Some
+surfaces can remain coarse longer while keeping the walls closed.
+
+
+### Separating particle noise from the water interface
+
+Profiling large live RGB samples on three submerged views pointed to
+the solar connection *after* scattering, even on walks that started on
+a rough bed. At that first surface the continuation now uses the ordinary
+BSDF and a 10% mixture component aimed along the transmission lobe. Both
+densities enter the throughput and the probability passed on to GI,
+including the probability of surviving termination. A particle event
+cannot become a diffuse GI anchor. [SunlitBedTest](../tests/SunlitBedTest.java)
+compares a flat tank at several depths with and without the GI reservoir.
+At eight blocks the measured mean was 1.29732 with GI and 1.29754 without.
+The coefficient of variation of a single sample with GI fell from 6.75 to
+0.803. The camera and the medium are stationary.
+
+In a separate paired replay, each row uses two orders of the same
+recorded views. The two variance columns use different resolutions and
+measure different outputs. The first uses 416 × 234 unfiltered RGB
+and the second 960 × 540 display pixels after ray reconstruction.
+Times are the mean of the two median GPU frame times for the display
+case on the laptop. These numbers isolate the bed proposal before the
+later side-exit change.
+
+| View | Raw temporal Y variance | Display Y variance | GPU ms before | GPU ms after |
+|---|---:|---:|---:|---:|
+| Dive | −97.84% | −0.87% | 12.83 | 13.29 |
+| Submerged | −93.11% | −3.60% | 9.54 | 9.84 |
+| Up through the cone | 0.00% | +0.50% | 10.46 | 10.24 |
+| Waterline | −94.85% | −0.89% | 9.37 | 9.54 |
+| New pier, below | −85.30% | −1.93% | 12.58 | 13.27 |
+| New pier, channel | −88.49% | −1.02% | 11.82 | 11.85 |
+| New pier, air | 0.00% | +0.08% | 14.39 | 14.35 |
+| Window | 0.00% | −0.10% | 12.40 | 11.99 |
+
+A second way of starting more water walks was slower. One version
+reduced display variance by 7.2% and 9.9% in two views but increased
+frame time by 22.5% and 30.5%. We left that approach out of the
+default. Scheduling existing starts from opposite ends of the queue
+improved the median of paired GPU frame-time ratios to 0.934 on
+six views at 1600 × 900 and 0.960 on the separate set. The queue
+order can affect floating-point summation and reconstruction history.
+
+### Sunlight through a water wall
+
+A ceiling beside a shallow pool revealed an assumption in the live
+RGB direct-light query. All exits were treated as horizontal, and a
+sheet of glass touching the water could also lose the whole term.
+The proposal starts on the air-side disc and picks a possible boundary
+axis. A continuation that reaches a different boundary retains BSDF or
+phase sampling. The matching path needs the change of solid angle, the
+transmission of each interface and the selection probability of the
+axis. An ordinary flat pool with no side walls can skip that selection.
+Keep the conditional law for the particle direction consistent with any
+shared draw of the sun. The strict spectral integrators have their own
+source samplers.
+
+In a CPU check with the vertical component of the sun at 0.2, direct
+luminance through the wall changed from 0.181 to 1.257 ± 0.008
+(one standard error) against 1.249 from independent integration. With a
+short roof that blocked the fictitious top exit, the old value was zero
+and the new estimate stayed at 1.257. A separate single-particle check
+integrated over the finite source for four water depths (0.18, 2, 8
+and 14 blocks) and two sun heights (0.15 and 0.8). At 4,194,304 draws
+per case all eight means were within 1.94 estimated standard errors.
+This only checks those transport terms. Complex stacks, arbitrary
+wedges, finite bounce limits and reuse need separate tests.
+
+
+
+In a separate GPU test with one bounce, a 45° source should give the
+same direct light through the top or side of a flat tank. For open
+water, the old top, side and sheltered side means were 1.72468,
+0.92692 and zero. The revised means were 1.72467, 1.72306 and 1.72216.
+With touching glass the sheltered side read 1.66449 against 1.67092 at
+the top. With ice it read 1.71346 against 1.71522. The permanent
+[WaterExitTest](../tests/WaterExitTest.java) also rotates the apparatus
+around the vertical and records the raw samples before reconstruction.
+
+### A water path for the camera
+
+Separating extinction from display is important here. I integrated a
+single fixed water segment against the tabulated colour matching functions,
+the solar spectrum and a simple daylight filter, relative to zero length.
+At 1.9 blocks the red to green transmission ratio was 0.640. The three
+live RGB wavelengths gave 0.681. In that case the RGB approximation
+transmits *more* relative red. This calculation excludes the bed,
+reflected sky, particles scattering light into the camera and the
+display curve. A coloured shallow is not by itself evidence of an
+extinction bug.
+
+The optional [tidal camera](../examples/packs/tidal-camera.sgi)
+uses a separate pinhole guide through up to four smooth interfaces.
+The guide measures the first liquid segment and stops. At one and two
+blocks on the shallow chart, the sampled display RGB values at noon
+changed from (188, 236, 238) and (148, 227, 237) to (200, 235, 236)
+and (169, 226, 234). At six blocks both read (90, 195, 218). Under
+the surface the pack partially adapts white balance, with less correction
+in the bright escape cone. The linear film remains available for a
+different grade.
+
+### Night on a finite landscape
+
+At fixed exposure the adapted foot on a saved linear image lifted the
+midnight median from 51.1 to 60.0 in eight-bit display units. The
+1st and 99th percentiles on a thunderstorm image moved from 20.0
+and 38.2 to 11.9 and 47.2. Reprocessing the noon and overcast images
+gave identical codes. In two separate game runs at 1920 × 1080 with
+moving clouds and automatic exposure, midnight medians rose from
+49.8 and 46.2 to 58.8 and 56.1. Noon held at 142.8. The corollary
+is less wide-scale contrast in parts of the moonlit sky. Storm and
+cloud states vary between launches.
+
+The raster terrain fit now removes that foot from the display sample
+before fitting, then reintroduces its luminance without amplifying a
+tint error from the light map. Sharing the basis across channels reduces
+the fit readback from seven to three render targets (161,280 to 69,120
+bytes per update). This is a bandwidth count, not a measured frame-rate
+increase.
+
+At a distance of 1,000 blocks a different failure appeared. Some live
+stages still interpreted finite hits as sky although the ray interval
+extended to 2,048. Use one depth sentinel for the meter, motion,
+reconstruction and final depth test.
+[RidgeMeterTest](../tests/RidgeMeterTest.java) moves a lit plane from
+952 to 1,024 and 1,456 blocks, far enough from the outer fade of the
+1,920-block test landscape. Four exposure offsets of +0.411, +0.486,
+−0.688 and −0.709 EV fell to −0.0003, +0.0103, −0.0059 and −0.0061 EV.
+
+The cloud reprojection still uses the opacity centroid where the camera
+is inside the deck. A two-axis variant reduced the aggregate error in
+one replay, but increased it by 4.97% on the cloud-interior portion of
+the separate set. Keep one scalar inverse distance per texel. At the
+tested resolution its storage fell from 9 MiB to 4.5 MiB. A CPU replay
+of 672,000 rays, including the poles, longitude wrap and thin cloud,
+returned the same indices, weights and directions with both layouts.
+This equivalence does not mean that a reused cloud map is identical
+to a fresh bake.
+
+### Keeping the shore in the picture
+
+A cabin above the water exposed a gap between the last fully traced
+section and the server view distance. The renderer reserved the entire
+square for detailed geometry. Inside the outer four chunks of a 16-chunk
+view with a 12-chunk trace, this could leave only a raster silhouette.
+There was no corresponding hit for the shadows or for a reflection.
+The one-block surface now continues into the ring. A coarser mesh can
+cover a pending upload outside the detailed square.
+
+On a 1600 × 900 game capture with DLSS quality 2, compare the same
+camera against a 16-chunk trace. Select stable foreground pixels in a
+fixed window using raster depth and the longer trace. Across sunset,
+noon and midnight the mean absolute difference in display luma over
+7,647 samples fell from 49.78 to 7.99 on a 0–255 scale. Sunset alone
+went from 82.02 to 10.59. Of 2,679 distant samples missed or poorly
+covered in the original capture, the fraction with a positive traced
+depth no farther than 1.03 times raster depth plus 0.3 rose from
+19.0% to 97.8%. These figures use separate, settled frames. Raster
+depth, camera depth and the final reconstruction can disagree along
+a moving edge. The longer trace is a comparison image.
+
+At the other extreme a fresh spawn at Y = 244 with a view distance
+of eight chunks could never start the renderer. The Sodium adapter
+waited for a nonempty mesh, but that camera could see only the distant
+archive. Validate the mapped output hook and vertex format at startup.
+Keep the existing fallback if the hook or layout is absent. Two fresh
+loads with Sodium 0.8.15 then reached the game with 96-chunk stored
+terrain. In the clear run the gorge view had 7,899 covered pixels
+beyond 1,000 blocks and reached 1,544.7 blocks in view depth. With
+a cloud base at 188 the top camera sat inside the layer. At a lower
+camera the standard deviation of traced luma over 7,541 matching distant
+pixels in the gorge changed from 4.90 to 4.69. Inside the cloud it fell
+from 9.48 to 2.58 over 4,486 matching pixels in the upper view.
+
+### Fresh samples for a trained movie frame
+
+A warm automatic Adaptive exposure can inherit both a directional
+guide and an estimator choice. Replaying the samples used to select
+that estimator makes the next estimate depend on its own samples. In
+a CPU experiment a unit stripe covered one quarter of each pixel in
+a 16 × 16 tile. Using the native budget arithmetic with fixed synthetic
+costs (bidirectional to path tracing ratio 5 to 1), 8,192 held-out
+seeds and four iterations, replay gave 0.2478012. Fresh draws gave
+0.2499360, a paired separation of 13.04 standard errors. At 20 iterations
+the means were 0.2496514 and 0.2500371. A different stripe covering
+three quarters of each pixel showed no significant difference in the
+four-iteration test. This isolates selection bias under fixed costs.
+
+[AdaptiveMovieTest](../tests/AdaptiveMovieTest.java) uses a stationary
+emissive edge and six GPU frames at 49 × 33, twelve iterations each.
+The last four frames used to repeat exactly. With a separate stream per
+exposure, the edge means were 0.5182, 0.4889, 0.4924 and 0.5094. This
+test catches repeated noise. It cannot establish unbiasedness of all
+paths. [ShutterFilmTest](../tests/ShutterFilmTest.java) also exercises
+the 24-bit wrap, history reset and CPU-only case. See the
+[camera guide](camera.md#exposure-over-time) for resuming an older take.
+
+### A valid mountain behind an unfinished corner
+
+A jump of 178 blocks could leave a pillar floating in blue sky. Its
+depth was still in the film. Two unfinished columns near the edge of
+the exact square, outside the rounded game neighbourhood, could cut
+the directional support field. The atmosphere then faded the whole
+slope. [WorldHorizon](../src/main/java/dev/spectralgi/WorldHorizon.java)
+lets an available reduced mesh cover these corners until a slab or a
+fine mesh actually owns them. It gives partial corners priority in the
+existing work budget. The atmosphere still respects genuine holes.
+[TerrainEdgeTest](../tests/terrain/TerrainEdgeTest.java) covers the ownership
+rule. The `horizonRing` switch controls the fallback.
+
+Two isolated game launches repeated the same route at 1920 × 1080
+with eight chunks of game and exact geometry and a 64-chunk horizon.
+Each capture was requested about 0.8 seconds after the jump. Each
+launch had a settled reference from the destination. We compared
+matching screen coordinates, using only depth and coverage to
+select them. The common reference mask has 341,548 pixels with
+camera depth in (240,970] in the first reference, depth agreement
+under two blocks and coverage above 0.98 in both references. In the
+stable subset all nine pixels of the 3 × 3 neighbourhood also retain
+coverage above 0.98 and stay within two blocks of their own reference
+on both jumps being compared.
+
+| Visit | Stable pixels | Full mask MAE before / after | Stable MAE before / after | Large blue increases before / after |
+|---|---:|---:|---:|---:|
+| First | 196,073 | 30.704 / 4.412 | 32.089 / 3.062 | 50,736 / 9 |
+| Second | 197,508 | 48.844 / 6.257 | 49.633 / 3.457 | 74,880 / 41 |
+| Third | 213,351 | 13.997 / 5.804 | 11.306 / 3.460 | 829 / 97 |
+
+MAE uses display luma in 8-bit code values. The last column counts
+stable pixels where both linear Y and blue exceeded the held frame
+by 0.15 and 0.20 respectively. These correlated visits do not measure
+streaming latency across machines. Geometry can still change from an
+eight-block to a four-block grid over several frames. The second and
+third visits showed transient steps at the pillar silhouettes.
+
+### Backlit terrain at the depth test
+
+A nearer game face can win the GL depth test after development has
+already put lens glow in the traced image. Its replacement then looks
+like a dark pinhole in a bright bank. The optional 192 × 108 RGBA16F
+plane carries the same bloom sum into the replacement pass. The
+pass applies it once where the traced image loses. The lighting fit
+removes it before recovering incident light. An older buffer or an
+older device module can omit the plane. The Java switch
+`-Dspectralgi.farBloom=false` disables its use by the compositor.
+
+A CPU sweep moved a point 16 units above threshold through 400
+subpixel phases. Bilinear reduction delivered 0.594 to 8.727 times
+the expected integrated energy at 1080p and 0.412 to 9.382 at 4K.
+Area integration including fractional edge cells delivered
+0.99918 to 0.99966 and 0.99859 to 0.99931 respectively.
+[FarBloomTest](../tests/FarBloomTest.java) checks an odd-sized
+GPU image with and without the volume plane, a short buffer,
+disabled bloom and a sentinel after the advertised capacity.
+
+The game comparison used a 1600 × 900 cabin window with 16 game
+chunks, a 12-chunk trace and a 16-chunk reference. We selected
+distant rejections by pre-change depth and reference coverage.
+For 38 backlit pixels the mean absolute display luma difference fell
+from 96.49 to 34.75. The count more than 80 codes too dark fell from
+28 to zero. At noon the error on 45 rejections went from 56.41 to
+37.82. At midnight it went from 17.56 to 11.82 on 48 rejections, but
+the signed mean moved from +1.74 to +11.70. Surface simplification
+and the night lighting fit remain visible sources of error.
+
+### Distant surfaces in the adapted night view
+
+The far lighting fit used to learn the dark adaptation of the trace
+from whichever nearby surfaces happened to win the depth test.
+Remove the extra luminance before the fit and reapply the camera
+response at the receiving surface. The added luminance is neutral.
+This avoids multiplying chroma errors in the game light map. The
+fit now reads three targets per cell instead of seven.
+
+A second coast, captured in four isolated launches at 1440 × 810,
+used a 16-chunk game radius, a 12-chunk trace and a separate 16-chunk
+comparison trace. The 616,060 selected samples cover six cameras.
+The mask uses common opaque raster depth above 145 blocks, coverage
+in the longer trace and a miss, low coverage or a late hit in the
+shorter pre-change trace. The night subset uses 288,624 samples from
+the same hillside at full moon, with a test lamp and at new moon.
+
+| Camera set | Previous fit | With night response | With night response and terrain ring |
+|---|---:|---:|---:|
+| Midnight | 7.985 | 2.974 | 3.786 |
+| Storm | 6.87 | 3.75 | 5.02 |
+| Morning | 13.67 | 13.79 | 14.91 |
+| Noon | 10.42 | 10.45 | 9.36 |
+| All six | 9.281 | 6.488 | 7.012 |
+
+The measure is mean absolute display luma difference, in code values.
+On the midnight subset the terrain ring raised depth coverage from
+97.2% to 99.6%, at a cost of 0.81 codes compared with the new fit
+alone. The combined view still averaged 3.23 codes too dark. A
+coarser surface can genuinely have a different normal or shadow.
+The separate launches include exposure and weather variation.
+
+### Scheduling reconnected paths
+
+[The scheduler](../native/adaptive.cpp) can trace up to four samples
+per pixel in separate launch rows. The absolute sample index still
+determines the random stream. Exactly one thread owns each scratch
+slot in a launch. A later launch on the same stream may reuse that
+slot with an index larger by four, preserving even and odd groups.
+[The fold](../native/recon_batch.h) combines those slots with the
+existing sensor splats. This changes addition order. For a fixed guide,
+tile assignment and number of samples the integrand, path proposals,
+MIS denominators and image normalization are unchanged. The guide
+learns from floating-point atomic updates and automatic scheduling uses
+measured cost. Neither promises identical images between runs.
+
+This path runs in strict Adaptive without merging on eligible
+reconnected PT tiles. Photon caustics, PT key images, reconnection
+pilots and hero control retain the serial path. For a comparison set
+`SPECTRALGI_RECON_BATCH=0` before launch. It has no effect on the live
+RGB renderer. [The host test](../tests/native/recon_batch.cpp) compared
+350 dispatch layouts, 989,598 samples and 217,369 folds, including odd
+sample counts, partial tiles and stale scratch. Launches fell from
+1,722 to 505 for those layouts. No additional image buffer is required.
+
+On one RTX 5060 Laptop GPU with strict forced PT, water dispersion,
+no clamping and the same seeds within each pair, a small dispatch
+experiment used the per-tile pilot threshold 0.005, a halo and a solar
+MIS share of one. At 416 × 234, 24 iterations and four seeds per view,
+the ratios of batched to serial GPU time were 0.935, 0.926, 0.932 at
+two samples per iteration and 0.923, 0.920, 0.947 at four for the lake,
+oblique view and ramp. Two additional odd-count lake pairs at
+256 × 144 used five samples for 16 iterations. The median time ratio
+over the 26 pairs was 0.925. The largest relative difference in mean
+linear Y was 0.000203%.
+
+With the ordinary guide settings, a separate pair of seeds at 1920 ×
+1080 and two samples for 13 iterations gave 0.980 and 0.957 on the
+lake and oblique view. At 960 × 540 and four samples for 16 iterations,
+the coast, sea and pool gave 0.978, 0.965 and 0.997. These compare two
+ways of scheduling reconnection. For the separate question of when to
+use it, see [camera-dependent cost and variance](validation.md#water-regions-and-cost).
+
+A failure between allocating the two splat images and the local
+estimate used to leave a valid-looking first allocation. A smaller
+queued job could reuse a missing or undersized second buffer.
+[Storage preparation](../native/recon_storage.h) now checks both
+capacities, clears the active ranges at first use in each job and
+discards both on failure. [Fault injection](../tests/native/recon_storage.cpp)
+stops each allocation and each clear in turn, then checks a smaller
+job, reuse and repair of a partial pair.
+
+One remaining limitation concerns the scheduler's estimate of the
+part of the variance that scales with sample count. A splat crossing
+into a tile with a different even to odd ratio changes the expected
+values of the two half-estimates. Both schedules use this proxy.
+With a constant one-band source on a 32 × 1 film, reconstruction radius
+1.5 and 131,072 trials, a pixel with three samples next to a tile with
+eight gave a proxy 1.63 times the measured value. Three pixels from
+the boundary it was 0.995 times. The two halves are added at their
+original weights in the actual film. Discarding later measurements
+also has a cost. In a two-tile simulation with twice the path variance
+during training, using only the first 16 measurement passes gave
+1.60 times the final tile variance per sample. Including 64 later
+passes gave 1.13 times. Keep accumulating measurements. These tests
+characterize allocation error and cannot establish unbiasedness of an
+entire renderer.
+
+### Path guiding and rare samples
+
+To check how scheduling interacts with training, we also let strict
+Adaptive select the connection strategy with merging disabled. At
+480 × 270 each image used 52 film iterations and 24 to 26 measurement
+iterations. Each call requested one iteration. The number of camera
+samples varied by tile. Water guide 11 and reconnection were enabled.
+Six seeds ran in two groups (71659, 4321, 15361 and 81603, 71623, 5519),
+reversing the order of treatments in the second group. T is the ratio
+of median GPU time including measurements, excluding compilation.
+V is the across-seed variance of signed linear RGB, weighted by
+(0.2126, 0.7152, 0.0722) and divided at each pixel by
+(0.04 + max(0, reference Y))². A four-seed PT run supplied the
+independent reference. Values below one favor the new schedule.
+
+| View | Batched / serial T | Batched / serial T × V | T × V with one seed omitted, range |
+| --- | ---: | ---: | ---: |
+| Coast | 0.922 | 0.632 | 0.530–0.709 |
+| Lake | 0.948 | 5.004 | 0.929–7.374 |
+| Oblique | 0.915 | 0.905 | 0.901–0.909 |
+| Pool | 1.000 | 1.008 | 1.005–1.010 |
+| Ramp | 0.924 | 1.035 | 0.897–1.102 |
+| Sea | 0.912 | 0.712 | 0.677–0.756 |
+
+Batches finished earlier in 32 of 36 pairs. On the lake a single
+seed (71623) produced Y = 37.018 at (104, 144). The range in the last
+column shows how much this changes the conclusion about error. In
+the sea view the batched mean was 2.43% higher than serial, 2.93
+paired standard errors. The distance from the independent PT
+estimate was 1.21 standard errors. Neither estimate establishes
+convergence in the tail.
+
+As a control, we repeated the serial configuration with the same
+seeds, exchanging the order of the groups. Median time ratios ranged
+from 0.992 to 1.036. Even here the coast and ramp gave T × V ratios
+of 2.432 and 2.334. One pixel contributed 61.5% and 50.0% of the
+repeat's weighted variance in these two views. The lake, oblique,
+pool and sea ratios were 1.046, 1.032, 1.004 and 0.890. Comparisons
+based solely on one bright reflection can reverse between runs.
+
+We replayed a different sea outlier at 960 × 540 with four samples
+per iteration, forcing PT with reconnection and seed 46306. At
+(755, 454) serial and batched luminance after 16 iterations were
+1986.95 and 0.632. The first two iterations agreed in the surrounding
+9 × 9 region. The first local difference appeared in iteration three.
+The sixteenth iteration contributed 31782.08 and 1.013 respectively.
+Disabling solar guiding alone reproduced this event. With directional
+guiding disabled as well, the maximum channel difference across
+the image was 9.54e-7 and relative L1 was 1.81e-11. Parallel insertions
+and floating-point additions in the training table can change a later
+proposal. Keeping each sample's random stream therefore does not
+guarantee identical guided histories. Both paths retain these samples
+at their original weight.
+
+We tested two additional controls. For a low ray over a shore the
+actual hit was at x = 41.229 while projecting onto a flat surface gave
+x = 23.836 on dry land. Probing the major axis of the projected lobe
+reduced Y on a particular lake pixel from 13.87 to 0.339, yet it
+increased T × V on the coast by a factor of 6.02. The extra footprint
+test stays off. Increasing the camera technique's relative MIS weight
+for a delta chain ending at the sun helped the ramp. With batches and
+a unit adjustment the T × V ratios relative to serial were 0.335,
+0.972, 0.924, 0.954, 0.689 and 0.706 in table order. The coast took
+14.1% longer and a separate ten-seed series with the adjustment had
+a single lake sample account for 98% of image variance. This remains
+an experiment for connection-only Adaptive (`SPECTRALGI_SOLAR_MIS=1`).
+The release uses batches with both experimental controls off.
+
+### Sun and sea on the first 0.5.0 candidate
+
+In the six-seed development run the sea view was 2.432% brighter on
+average with batches. Just 144 pixels around the solar disc accounted
+for 2.240 percentage points of that difference. On the raw 480 × 270
+film the projected sun is at (240, 191.84), counting upwards. Land
+occludes the flat mirror direction at (240, 106.44). The visible
+reflection is higher in the image.
+
+We chose two rectangles on the development data, then paired 32 new
+seeds on the first candidate with water dispersion and reconnection
+enabled. We reversed launch order between successive groups of eight.
+Adaptive ran 52 image iterations and 25 to 26 measurements. As a
+control we forced three PT samples per pixel per iteration for eight
+other seeds. We also reran the first four of those eight with both
+directional and solar guiding disabled.
+
+| Schedule | Pairs | T | T × V | Frame Y | Sun Y | Reflection Y | Remaining Y |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Adaptive | 32 | 1.013 | 0.480 | -0.0832% | +0.0732% | -2.6560% | -0.0989% |
+| PT | 8 | 0.957 | 0.957 | -0.0000% | -0.0000% | -0.0001% | -0.0002% |
+| PT, guides off | 4 | 0.962 | 0.962 | +0.0000% | +0.0000% | -0.0000% | +0.0000% |
+
+T and V follow the definition above. Brightness differences are
+changes in the mean of unclipped linear Y, relative to serial in
+each region. Both rectangles span columns 234 through 245. The sun
+covers rows 186 through 197 and the visible streak rows 112 through
+126, inclusive. The last column excludes both. Resampling the 32
+Adaptive pairs together, the 95% percentile interval for the
+whole-frame change was -0.7895% to +0.6364%. With guides disabled,
+the largest absolute channel difference was 1.467e-07.
+One bright sample matters. At (376, 239) seed 1110055 alone takes
+the serial image from a typical Y near 0.55 to 3409.79. This pixel
+accounts for 35.46% of the serial weighted variance. Omitting one
+pair at a time gives a range of 0.446 to 0.633 for Adaptive T × V.
+Dropping the pilot weights gives 0.918 across all 32 pairs. In 43 of
+the 144 tiles the weighted product increased. We retained every pair.
+The display depth correction after this test left the offline GPU
+program byte-for-byte identical.
+
+This test compares two schedules with reconnection on. It cannot
+establish unbiasedness or predict the benefit of switching it on.
+
+### Cost of exporting glare for distant geometry
+
+Headless playback of the window capture used DLSS quality index 0,
+flags 9 and three blocks of 120 frames at each output size. In an
+A/B/B/A comparison we discarded the first block at each resolution.
+The median GPU time for bloom, including the extra 192 × 108 export,
+changed from 0.2545 to 0.2635 ms at 1920 × 1080 and from 0.6560 to
+0.6655 ms at 3840 × 2160. Median block means for the whole frame
+were 20.84 and 20.68 ms, then 77.88 and 77.21 ms respectively.
+This bounds the observed cost on one RTX 5060 Laptop GPU in a
+stationary capture. Traversal and drawing distant chunks in Minecraft
+are outside this timing.

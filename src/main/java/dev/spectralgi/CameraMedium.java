@@ -12,8 +12,10 @@ final class CameraMedium {
         var pos = net.minecraft.util.math.BlockPos.ofFloored(cam.getPos());
         if (cam.getSubmersionType() == net.minecraft.block.enums.CameraSubmersionType.WATER)
             return 3 | (net.minecraft.client.color.world.BiomeColors.getWaterColor(client.world, pos) & 0xFFFFFF) << 8;
-        String id = net.minecraft.registry.Registries.BLOCK.getId(client.world.getBlockState(pos).getBlock()).getPath();
-        int m = Materials.classify(id);
+        var state = client.world.getBlockState(pos);
+        if (state.isAir()) return 0;
+        String id = net.minecraft.registry.Registries.BLOCK.getId(state.getBlock()).getPath();
+        int m = BlockMaterial.classify(id);
         int kind = m & 255;
         return kind == 1 || kind == 2 || kind == 6 ? m : 0;
     }

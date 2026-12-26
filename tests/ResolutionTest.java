@@ -14,6 +14,11 @@ public final class ResolutionTest {
         }
         for (int i = 0; i < 60; i++) width = resolution.width(1280, 320, 250);
         if (width >= 1280 || width < 320) throw new AssertionError("Overloaded width: " + width);
+        for (int i = 0; i < 120; ++i)
+            if (resolution.width(1280, 250, true) != 1280 || resolution.width(960, 1, true) != 960)
+                throw new AssertionError("Reference did not respect the requested width");
+        if (resolution.width(1280, 0, false) != width)
+            throw new AssertionError("Reference timing contaminated interactive resolution");
         resolution.reset();
         if (resolution.width(1280, 320, 250) != 1280)
             throw new AssertionError("A new viewport inherited the old width at the same ceiling");

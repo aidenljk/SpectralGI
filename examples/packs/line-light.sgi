@@ -1,0 +1,6 @@
+spectralgi 1
+# A stylized scene lit entirely by narrow green sources. Importance
+# changes the packet distribution while retaining broad-band support.
+let line = exp(-pow((lambda-538)/1.8,2))
+illuminant = 80*line
+wavelength = line

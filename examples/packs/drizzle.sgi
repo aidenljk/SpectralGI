@@ -1,0 +1,10 @@
+spectralgi 1
+# Keep isolated patches between blocks damp, let raised edges dry.
+# source.x in rain_film is the geometric storage relative to a level floor.
+let basin = smoothstep(.65, 1.5, source.x)
+rain_film = value * vec3(.84, .40 + .60 * basin, .25 + .75 * basin)
+
+# source.y in the particle stages selects snow. Keep the warm lamp
+# reflections in rain, with slightly cooler, less opaque snowflakes.
+precipitation = value * mix(vec3(1, .97, .94), vec3(.72, .85, 1), source.y)
+streak = mix(vec3(.76, .86, .52), vec3(.66, .82, 1), source.y)

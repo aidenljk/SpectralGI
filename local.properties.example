@@ -13,6 +13,9 @@
 # A throw-away copy of a game directory for the automated in-game QA runs (never your real saves).
 #qaGame=D:/games/spectral-qa
 
+# Explicit Python for the PowerShell launchers when the Windows app execution alias is inactive.
+#python=C:/Python313/python.exe
+
 # Scene snapshots and other large inputs of the promo / benchmark tools.
 #data=D:/spectralgi-data
 

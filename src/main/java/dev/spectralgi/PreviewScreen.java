@@ -1,6 +1,9 @@
 package dev.spectralgi;
 
 import java.awt.image.BufferedImage;
+import java.io.IOException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import javax.imageio.ImageIO;
@@ -24,6 +27,7 @@ final class PreviewScreen extends Screen {
     private NativeImageBackedTexture texture;
     private int tw, th;
     private long version = Long.MIN_VALUE;
+    private CompletableFuture<RenderQueue.Preview> pending;
     private boolean triedFile;
     private String note = "";
 
@@ -51,29 +55,65 @@ final class PreviewScreen extends Screen {
         texture.upload();
     }
 
-    /** The newest live image, else (once) the finished render's PNG (shrunk to at most 1280 pixels wide). */
+    /** Decode once, off the render thread. Bound both portrait and landscape previews. */
+    private static RenderQueue.Preview decode(Path file) {
+        try (var input = ImageIO.createImageInputStream(file.toFile())) {
+            if (input == null) throw new IOException("Cannot open " + file);
+            var readers = ImageIO.getImageReaders(input);
+            if (!readers.hasNext()) throw new IOException("Invalid image " + file);
+            var reader = readers.next();
+            try {
+                reader.setInput(input, true, true);
+                int longest = Math.max(reader.getWidth(0), reader.getHeight(0));
+                int step = Math.max(1, (longest + 1279) / 1280);
+                var param = reader.getDefaultReadParam();
+                param.setSourceSubsampling(step, step, 0, 0);
+                BufferedImage image = reader.read(0, param);
+                int w = image.getWidth(), h = image.getHeight();
+                int[] abgr = image.getRGB(0, 0, w, h, null, 0, w);
+                for (int i = 0; i < abgr.length; i++) {
+                    int c = abgr[i];
+                    abgr[i] = 0xFF000000 | (c & 255) << 16 | (c & 0xff00) | (c >>> 16 & 255);
+                }
+                return new RenderQueue.Preview(w, h, abgr, 0);
+            } finally {
+                reader.dispose();
+            }
+        } catch (IOException e) {
+            throw new CompletionException(e);
+        }
+    }
+
     private void refresh() {
+        boolean rendering = job.status.equals("rendering");
         RenderQueue.Preview p = job.preview;
-        if (p != null) {
-            if (p.version() != version) { upload(p.w(), p.h(), p.abgr()); version = p.version(); note = ""; }
+        if (p != null || rendering) {
+            triedFile = false;
+            pending = null;
+            if (p != null && p.version() != version) {
+                upload(p.w(), p.h(), p.abgr());
+                version = p.version();
+                note = "";
+            } else if (p == null) note = Lang.get("spectralgi.preview.waiting");
             return;
         }
-        if (triedFile) return;
-        triedFile = true;
-        Path png = job.output().resolve("final.png");
-        if (!Files.isRegularFile(png)) { note = Lang.get(job.status.equals("rendering") ? "spectralgi.preview.waiting" : "spectralgi.preview.none"); return; }
-        try {
-            BufferedImage img = ImageIO.read(png.toFile());
-            int f = Math.max(1, (img.getWidth() + 1279) / 1280), w = Math.max(1, img.getWidth() / f), h = Math.max(1, img.getHeight() / f);
-            int[] abgr = new int[w * h];
-            for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
-                int argb = img.getRGB(x * f, y * f);
-                abgr[y * w + x] = 0xFF000000 | (argb & 0xFF) << 16 | (argb & 0xFF00) | (argb >> 16 & 0xFF);
+        if (!triedFile) {
+            triedFile = true;
+            Path png = job.output().resolve("final.png");
+            if (!Files.isRegularFile(png)) { note = Lang.get("spectralgi.preview.none"); return; }
+            note = Lang.get("spectralgi.preview.waiting");
+            pending = CompletableFuture.supplyAsync(() -> decode(png));
+        }
+        if (pending != null && pending.isDone()) {
+            try {
+                var decoded = pending.join();
+                upload(decoded.w(), decoded.h(), decoded.abgr());
+                note = Lang.get("spectralgi.preview.final");
+            } catch (CompletionException e) {
+                note = String.valueOf(e.getCause().getMessage());
+            } finally {
+                pending = null;
             }
-            upload(w, h, abgr);
-            note = Lang.get("spectralgi.preview.final");
-        } catch (Exception e) {
-            note = String.valueOf(e.getMessage());
         }
     }
 
@@ -117,6 +157,9 @@ final class PreviewScreen extends Screen {
 
     @Override
     public void removed() {
+        pending = null;
+        triedFile = false;
+        version = Long.MIN_VALUE;
         if (texture != null) { client.getTextureManager().destroyTexture(TEXTURE); texture = null; }
     }
 

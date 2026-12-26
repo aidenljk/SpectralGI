@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "mineral_light_example",
+  "version": "1.0.0",
+  "name": "Mineral Light",
+  "environment": "client",
+  "entrypoints": { "spectralgi": ["example.MineralLight"] },
+  "depends": { "spectralgi": "*", "java": ">=21" }
+}
