@@ -263,7 +263,9 @@ without a reference, not a ranking. The film shows the tile decisions of the 256
 ## Water regions and cost
 
 The following v0.5 development experiment compares reconnection **on / off**.
-It keeps the number of passes fixed. It is separate from the timed reef runs
+Both development arms set `SPECTRALGI_SOLAR_MIS=1` and
+`SPECTRALGI_DISC_PROPOSAL=0.75`. The release defaults for both are zero.
+The experiment keeps the number of passes fixed. It is separate from the timed reef runs
 above. Use a scene with water dispersion and force the path tracing arm of
 Adaptive, one sample per pass, 64 passes at 480 × 270. Pair the 12 seed
 values between arms and keep signed linear sensor RGB, before any display
@@ -293,6 +295,33 @@ p = 0.794. A lower work estimate on one crop cannot establish correctness
 or justify switching the entire frame. Check means against an independent
 reference and test occluded foreground, reverse support, and film deposits
 separately. These results are specific to spectral offline rendering.
+
+### Repeat on the first 0.5.0 candidate
+
+We repeated this fixed-pass experiment with 12 fresh seed pairs in
+each view. The first candidate left both solar controls at their default
+of zero. Each group of three seeds ran both treatments. Reconnection
+ran second in groups one and four and first in groups two and three.
+Each of the 120 images used 64 calls and 64 image iterations.
+The table uses the same regions, reference and on / off ratios.
+The release added a real-time depth pass for torches. Both builds
+carry the same offline GPU program (SHA-256
+`e60cd23ee3a726c3bc73c2366281cb9a185f920a9be6a44afa6be90d556f51bb`).
+
+| View | Median GPU time | Whole frame | Water [95% bootstrap] | Dry | Water chroma |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Coast | 1.689 | 0.241 | 0.237 [0.152, 0.334] | 1.644 | 0.166 |
+| Lake | 1.171 | 1.107 | 0.786 [0.730, 0.829] | 1.166 | 0.342 |
+| Oblique | 1.329 | 0.685 | 0.649 [0.555, 0.763] | 1.327 | 0.572 |
+| Ramp | 1.490 | 1.105 | 1.101 [0.996, 1.207] | 1.492 | 1.074 |
+| Sea | 1.282 | 1.285 | 1.295 [1.276, 1.328] | 1.281 | 1.358 |
+
+All regional estimates charge the full cost of the frame, even for the water
+chroma column. The GPU time ratio includes rendering calls and excludes
+compilation. Between these two tables the binary, the solar controls
+and the seeds changed. Their difference does not isolate any one cause.
+To choose a setting for a final frame, use separate pilot images,
+fix the sample count and start again with fresh random streams.
 
 ## Films
 

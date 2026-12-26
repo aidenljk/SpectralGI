@@ -3385,6 +3385,65 @@ Modified textures, nonstandard models and redstone torches keep the
 input geometry. `-Dspectralgi.torchFlame=false` opts out on the next
 launch. Already recorded scenes retain their geometry.
 
+### A reconstructed flame in front of raster depth
+
+At 100 blocks, two adjacent pixels in the game showed the raster
+image even though the reconstructed torch was bright and opaque.
+The jittered depth sometimes missed the tip. For opaque pixels in the
+sparse light layer we now test an unjittered ray through the centre.
+Only a first hit on the torch can bring depth closer. The pass leaves
+colour and coverage alone. It does not fill translucent edges.
+
+In a separate instrumented host build using the same GPU program we
+sampled a 448 × 44 crop before and after this pass. Of 6,187
+frames, 4,544 matched fixed poses. We observed
+19,091 depth changes and no colour writes. Replaying the
+saved raster depth for the 100-block view put both pixels in front
+in 214 of 919
+additional frames, in phases 2, 4, 6, 10, 12 and 18 of the jitter
+cycle. This is a prediction with fixed raster depth. We did not
+record the final composite on every frame. A foreground wall kept
+the central source hidden in all 652 wall trials.
+
+### Moving past nine torches
+
+The first 188-block recording clipped the entire row of lamps even
+though it was visible in game. We discarded that replay and recorded
+all four distances again with a 14-chunk radius. All four scenes
+contain 198 torch quads. The following headless replays isolate the
+small-light filter, before the game composites the result.
+
+| Internal | Blocks | Linear CV | Display CV | GPU ms |
+| --- | ---: | ---: | ---: | ---: |
+| 853 × 480 | 60 | 15.15% → 0.82% | 7.53% → 3.62% | 8.546 → 8.958 |
+| 853 × 480 | 100 | 15.74% → 0.83% | 6.08% → 2.99% | 9.012 → 9.175 |
+| 853 × 480 | 150 | 20.22% → 0.86% | 7.64% → 1.49% | 9.245 → 9.704 |
+| 853 × 480 | 188 | 35.51% → 0.86% | 65.80% → 8.16% | 9.150 → 9.205 |
+| 427 × 240 | 60 | 22.86% → 0.80% | 6.75% → 3.87% | 4.662 → 4.861 |
+| 427 × 240 | 100 | 58.59% → 0.81% | 17.99% → 4.40% | 4.780 → 5.062 |
+| 427 × 240 | 150 | 52.79% → 0.79% | 20.13% → 2.32% | 4.924 → 5.316 |
+| 427 × 240 | 188 | 53.11% → 0.88% | 70.41% → 5.25% | 4.873 → 4.990 |
+
+We ran off, on, on, off at 1280 × 720 with 36 warm-up and 96 measured
+frames per run, moving 0.18 output pixels per frame. Each series
+sums positive signal in a four-pixel radius above a local background.
+We averaged each torch's coefficient of variation over the two runs
+per setting and report the median across the row. Times average
+the two frame-time medians. The filtered linear signal agrees with a
+stationary 1600 × 900 in-game trace to within 0.558% after scaling
+for pixel area. Both use the same lighting model, so the agreement
+only tests consistency across resolutions.
+
+### Moving a saved camera under water
+
+Two camera tracks started under a pier in water, but their snapshot
+had been taken in air. At 640 × 360 and 64 PATH samples per pixel,
+the original medium left both views nearly black. With
+`--camera-medium probe`, both matched the explicit water setting
+`0x3f76e403` byte for byte in the display RGB and the unfiltered
+beauty channel. This checks the starting medium for these views.
+A path that crosses an interface still needs valid surface geometry.
+
 ### A bounded handoff between distant levels
 
 A patch changing resolution must clip its walls against the surface
@@ -3774,8 +3833,9 @@ entire renderer.
 
 To check how scheduling interacts with training, we also let strict
 Adaptive select the connection strategy with merging disabled. At
-480 × 270 each image used 52 film iterations plus 26 measurements,
-one camera sample per call, water guide 11 and reconnection enabled.
+480 × 270 each image used 52 film iterations and 24 to 26 measurement
+iterations. Each call requested one iteration. The number of camera
+samples varied by tile. Water guide 11 and reconnection were enabled.
 Six seeds ran in two groups (71659, 4321, 15361 and 81603, 71623, 5519),
 reversing the order of treatments in the second group. T is the ratio
 of median GPU time including measurements, excluding compilation.
@@ -3836,6 +3896,49 @@ a unit adjustment the T × V ratios relative to serial were 0.335,
 a single lake sample account for 98% of image variance. This remains
 an experiment for connection-only Adaptive (`SPECTRALGI_SOLAR_MIS=1`).
 The release uses batches with both experimental controls off.
+
+### Sun and sea on the first 0.5.0 candidate
+
+In the six-seed development run the sea view was 2.432% brighter on
+average with batches. Just 144 pixels around the solar disc accounted
+for 2.240 percentage points of that difference. On the raw 480 × 270
+film the projected sun is at (240, 191.84), counting upwards. Land
+occludes the flat mirror direction at (240, 106.44). The visible
+reflection is higher in the image.
+
+We chose two rectangles on the development data, then paired 32 new
+seeds on the first candidate with water dispersion and reconnection
+enabled. We reversed launch order between successive groups of eight.
+Adaptive ran 52 image iterations and 25 to 26 measurements. As a
+control we forced three PT samples per pixel per iteration for eight
+other seeds. We also reran the first four of those eight with both
+directional and solar guiding disabled.
+
+| Schedule | Pairs | T | T × V | Frame Y | Sun Y | Reflection Y | Remaining Y |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Adaptive | 32 | 1.013 | 0.480 | -0.0832% | +0.0732% | -2.6560% | -0.0989% |
+| PT | 8 | 0.957 | 0.957 | -0.0000% | -0.0000% | -0.0001% | -0.0002% |
+| PT, guides off | 4 | 0.962 | 0.962 | +0.0000% | +0.0000% | -0.0000% | +0.0000% |
+
+T and V follow the definition above. Brightness differences are
+changes in the mean of unclipped linear Y, relative to serial in
+each region. Both rectangles span columns 234 through 245. The sun
+covers rows 186 through 197 and the visible streak rows 112 through
+126, inclusive. The last column excludes both. Resampling the 32
+Adaptive pairs together, the 95% percentile interval for the
+whole-frame change was -0.7895% to +0.6364%. With guides disabled,
+the largest absolute channel difference was 1.467e-07.
+One bright sample matters. At (376, 239) seed 1110055 alone takes
+the serial image from a typical Y near 0.55 to 3409.79. This pixel
+accounts for 35.46% of the serial weighted variance. Omitting one
+pair at a time gives a range of 0.446 to 0.633 for Adaptive T × V.
+Dropping the pilot weights gives 0.918 across all 32 pairs. In 43 of
+the 144 tiles the weighted product increased. We retained every pair.
+The display depth correction after this test left the offline GPU
+program byte-for-byte identical.
+
+This test compares two schedules with reconnection on. It cannot
+establish unbiasedness or predict the benefit of switching it on.
 
 ### Cost of exporting glare for distant geometry
 
