@@ -1,6 +1,7 @@
 package dev.spectralgi;
 
 import java.nio.ByteBuffer;
+import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import static org.lwjgl.opengl.GL33C.*;
 
@@ -19,6 +20,10 @@ final class Presenter {
     static final String ATMOSPHERE = """
             uniform float aerial, daylight;
             uniform vec2 depthTerms;
+            uniform float landscapeRange, deckBase, viewRanges[24];
+            // Same sentinel as native/live/raster.h. Real hillside depths
+            // can exceed 1000 blocks with the distant terrain layer.
+            const float traceSkyThreshold = 9999.0;
             float projectedDepth(float z) {
                 float zc = max(z * 0.998 - 0.02, 0.06);
                 return clamp(0.5 * (depthTerms.x * -zc + depthTerms.y) / zc + 0.5, 0.0, 1.0);
@@ -28,16 +33,40 @@ final class Presenter {
                 float air = aerial * d * d / (1.0 + d * d);
                 return fog + (1.0 - fog) * air;
             }
-            // Open deep shade, but keep a steeper rise into warm sunlit midtones.
-            // Both adjustments vanish at black and white. Neither feeds the meter or fit.
-            vec3 daylightLook(vec3 c, float coverage) {
-                vec3 x = min(c / max(coverage, 0.003), vec3(1.0));
-                float y = dot(x, vec3(0.2126, 0.7152, 0.0722));
-                vec3 toe = 0.09 * (1.0 - x) * (1.0 - x) / (x + 0.05);
-                float sun = smoothstep(0.26, 0.62, y) * (1.0 - smoothstep(0.66, 0.84, y));
-                return c + daylight * coverage * x * (1.0 - x) * (toe + sun * vec3(0.22, 0.16, 0.08));
+            // Match atmosphere/extent.cuh. Keep blindness, dimension fog
+            // and short custom fog ranges outside this distance transition.
+            float groundEdge(vec3 p, float fog, float end) {
+                if (landscapeRange <= 0.0 || end < 0.9 * landscapeRange) return fog;
+                // A raster column can stand between a traced near section
+                // and the horizon mesh. All three must use the same aperture.
+                float radius = length(p.xz);
+                if (radius <= landscapeRange) return 0.0;
+                float s = mod(atan(p.z, p.x) * (24.0 / 6.28318530718), 24.0);
+                int a = clamp(int(s), 0, 23), b = a == 23 ? 0 : a + 1;
+                float reach = max(landscapeRange, mix(viewRanges[a], viewRanges[b], s - float(a)));
+                float rise = p.y / max(length(p), 0.001);
+                float ground = 1.0 - smoothstep(0.0, 0.025, rise);
+                float high = max(p.y, 4200.0 * rise);
+                float edge = smoothstep(0.0, max(64.0, .28 * reach), radius - reach);
+                return edge * ground * smoothstep(0.0, 8.0, deckBase - high);
             }
-            """;
+            """ + LiveDisplay.GRADE;
+
+    static void landscapeUniforms(int program, float[] lens) {
+        float range = lens.length > 52 ? lens[52] : 0;
+        float base = lens.length > 52 && ((int)lens[32] & 2) != 0 ?
+                lens[41] - lens[1] - 28 * lens[25] : 1e6f;
+        glUniform1f(glGetUniformLocation(program, "landscapeRange"), range);
+        glUniform1f(glGetUniformLocation(program, "deckBase"), base);
+        int location = glGetUniformLocation(program, "viewRanges[0]");
+        if (location >= 0 && range > 0) {
+            try (MemoryStack stack = MemoryStack.stackPush()) {
+                var ranges = stack.callocFloat(24);
+                if (lens.length >= 128) ranges.put(lens, 104, 24).flip();
+                glUniform1fv(location, ranges);
+            }
+        }
+    }
     // The traced image is depth-tested against vanilla's depth buffer: its first-hit
     // view depth goes through vanilla's projection, slightly towards the camera so identical surfaces
     // keep the traced colour, while nearer vanilla geometry the tracer has not received yet stays visible.
@@ -48,7 +77,8 @@ final class Presenter {
             uniform int useDepth;
             // Vanilla's terrain fog (the world border of the render distance), applied to traced surfaces too: the trace
             // now reaches the render distance, and unfogged traced terrain ended in a hard line against the sky.
-            uniform int fogOn, fogShape;
+            uniform int fogOn, fogShape, usePlate;
+            uniform sampler2D plate;
             uniform vec4 fogColor;
             uniform vec2 fogRange;
             uniform mat4 invViewProj;
@@ -70,15 +100,19 @@ final class Presenter {
                 if (color.a < 0.003) depth = 1.0;
                 else {
                     float z = texture(tracedDepth, uv).r;
-                    if (z >= 1000.0) depth = 1.0;      // sky: only the light look's bloom goes over vanilla's sky
+                    if (z >= traceSkyThreshold) depth = 1.0;
                     else if (z > 0.0) {
                         depth = projectedDepth(z);
                         if (fogOn != 0) {
                             float ndc = (depthTerms.x * -z + depthTerms.y) / z;
                             vec4 c = invViewProj * vec4(uv * 2.0 - 1.0, ndc, 1.0);
                             vec3 pos = c.xyz / c.w;
-                            float f = displayFog(pos, fogAmount(pos));
-                            color.rgb = mix(color.rgb, fogColor.rgb * color.a, f);
+                            float f = fogAmount(pos);
+                            bool sky = usePlate != 0 && fogColor.a >= .999;
+                            if (sky) f = groundEdge(pos, f, fogRange.y);
+                            color.rgb = mix(color.rgb, fogColor.rgb * color.a, displayFog(pos, 0.0));
+                            vec3 target = sky ? texture(plate, uv).rgb : fogColor.rgb;
+                            color.rgb = mix(color.rgb, target * color.a, f);
                         }
                     }
                     if (useDepth == 0) depth = 0.0;
@@ -88,7 +122,13 @@ final class Presenter {
             }
             """;
 
-    private int program, vao, texture, depthTexture, pbo, w, h;
+    private static final int PLATE_W = 384, PLATE_H = 216, PLATE_BYTES = 4 * PLATE_W * PLATE_H;
+    private static final int VOLUME_BYTES = 8 * PLATE_W * PLATE_H;
+    private static final int GLOW_W = PLATE_W / 2, GLOW_H = PLATE_H / 2;
+    private static final int EXTRA_BYTES = PLATE_BYTES + VOLUME_BYTES + 8 * GLOW_W * GLOW_H;
+    private int program, vao, texture, depthTexture, pbo, w, h, skyTexture;
+    private int cloudTexture, glowTexture;
+    private boolean skyActive, cloudActive, glowActive;
     private int depthTermsUniform, useDepthUniform, fogOnUniform, fogShapeUniform, fogColorUniform, fogRangeUniform, invViewProjUniform;
     private int aerialUniform, daylightUniform;
     private ByteBuffer readback;
@@ -110,6 +150,7 @@ final class Presenter {
         glUseProgram(program);
         glUniform1i(glGetUniformLocation(program, "traced"), 0);
         glUniform1i(glGetUniformLocation(program, "tracedDepth"), 1);
+        glUniform1i(glGetUniformLocation(program, "plate"), 2);
         glUseProgram(0);
         depthTermsUniform = glGetUniformLocation(program, "depthTerms");
         useDepthUniform = glGetUniformLocation(program, "useDepth");
@@ -123,7 +164,7 @@ final class Presenter {
     }
 
     /** Vanilla's terrain fog for the traced pixels (null = none, e.g. under water: the trace has the real medium). */
-    record Fog(float[] color, float start, float end, boolean sphere, org.joml.Matrix4f invViewProj, float aerial) {}
+    record Fog(LiveDisplay.Fog fade, org.joml.Matrix4f invViewProj, float[] lens) {}
 
     private static int shader(int stage, String source) {
         int shader = glCreateShader(stage);
@@ -137,14 +178,14 @@ final class Presenter {
     /** Traces the frame and uploads image + first-hit depth (textures tracedTexture / tracedDepth). */
     double prepare(int renderW, int renderH, int width, int height, float[] camera, int flags, int bounces, int photons) {
         // Raw GL calls are bracketed by exact restoration so Mojang's cached state stays valid.
-        GlState state = new GlState().save();
-        try {
+        try (GlState state = new GlState(3, 0)) {
             glActiveTexture(GL_TEXTURE0);
             if (width != w || height != h) resize(width, height);
             double milliseconds;
+            int medium = CameraMedium.current();
             if (interop) {
                 try {
-                    milliseconds = NativeBridge.render(pbo, renderW, renderH, camera, flags, bounces, photons);
+                    milliseconds = NativeBridge.renderAt(pbo, renderW, renderH, camera, flags, bounces, photons, medium);
                 } catch (RuntimeException failure) {
                     // A purely compute-capable NVIDIA device can still trace on a hybrid graphics machine.
                     String message = String.valueOf(failure.getMessage()).toLowerCase(java.util.Locale.ROOT);
@@ -154,9 +195,9 @@ final class Presenter {
                     interop = false;
                     NativeBridge.dlss(0, 0, 0);
                     resize(renderW, renderH); // release the failed PBO and keep the internal ray budget
-                    milliseconds = hostFrame(camera, flags, bounces, photons);
+                    milliseconds = hostFrame(camera, flags, bounces, photons, medium);
                 }
-            } else milliseconds = hostFrame(camera, flags, bounces, photons);
+            } else milliseconds = hostFrame(camera, flags, bounces, photons, medium);
 
             glBindTexture(GL_TEXTURE_2D, texture);
             if (interop) {
@@ -176,19 +217,46 @@ final class Presenter {
                 readback.clear();
                 glActiveTexture(GL_TEXTURE0);
             }
+            skyActive = camera.length > 32 && ((int)camera[32] & 1) != 0;
+            boolean capped = skyActive && camera.length > 52 && camera[23] > 0 && camera[23] < camera[52];
+            cloudActive = capped && ((int)camera[32] & 2) != 0;
+            // Without depth rejection even a transparent trace adds its
+            // own premultiplied bloom in the final pass.
+            glowActive = depthTested && capped && FarField.enabled && FarField.MATCH_BLOOM;
+            if (skyActive) {
+                glActiveTexture(GL_TEXTURE2);
+                long start = (long)w*h*8;
+                uploadPlate(skyTexture, PLATE_W, PLATE_H, GL_UNSIGNED_BYTE, start);
+                if (cloudActive) uploadPlate(cloudTexture, PLATE_W, PLATE_H, GL_HALF_FLOAT, start + PLATE_BYTES);
+                if (glowActive) uploadPlate(glowTexture, GLOW_W, GLOW_H, GL_HALF_FLOAT,
+                        start + PLATE_BYTES + (cloudActive ? VOLUME_BYTES : 0));
+                glActiveTexture(GL_TEXTURE0);
+            }
             return milliseconds;
-        } finally {
-            state.restore();
         }
     }
 
+    int skyPlate() { return skyActive ? skyTexture : 0; }
+    int cloudVolume() { return cloudActive ? cloudTexture : 0; }
+    int glowPlate() { return glowActive ? glowTexture : 0; }
+
+    private void uploadPlate(int target, int width, int height, int type, long offset) {
+        glBindTexture(GL_TEXTURE_2D, target);
+        if (interop) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, type, offset);
+        else {
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, type,
+                    readback.position(Math.toIntExact(offset)));
+            readback.clear();
+        }
+    }
     int tracedTexture() { return texture; }
+    int tracedWidth() { return w; }
+    int tracedHeight() { return h; }
     int tracedDepth() { return depthTested ? depthTexture : 0; }
 
     /** depthM22/M32: vanilla projection terms (view z -> clip z) for the depth-tested composite. */
     void composite(float depthM22, float depthM32, Fog fog, float daylight) {
-        GlState state = new GlState().save();
-        try {
+        try (GlState state = new GlState(3, 1)) {
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, texture);
             glActiveTexture(GL_TEXTURE1);
@@ -202,40 +270,54 @@ final class Presenter {
             // Traced surfaces (water and glass included) write their depth, so vanilla particles drawn
             // later behind a traced water surface are hidden instead of painted over it.
             glDepthMask(useDepth);
-            glEnable(GL_BLEND);
-            glBlendEquation(GL_FUNC_ADD);
-            // premultiplied colour (display pass): the light look's bloom is added over vanilla's sky where alpha is 0
-            glBlendFuncSeparate(GL_ONE,GL_ONE_MINUS_SRC_ALPHA,GL_ZERO,GL_ONE);
+            // The light look adds bloom over vanilla sky even where coverage is zero.
+            state.premultiplied();
             glDisable(GL_CULL_FACE);
             glDisable(GL_SCISSOR_TEST);
             glUseProgram(program);
             glUniform2f(depthTermsUniform, depthM22, depthM32);
             glUniform1i(useDepthUniform, useDepth ? 1 : 0);
+            glUniform1i(glGetUniformLocation(program, "usePlate"), skyActive ? 1 : 0);
+            if (skyActive) {
+                glActiveTexture(GL_TEXTURE2);
+                glBindTexture(GL_TEXTURE_2D, skyTexture);
+                glActiveTexture(GL_TEXTURE0);
+            }
             glUniform1f(daylightUniform, daylight);
-            boolean fogged = fog != null && fog.end() > fog.start();
+            boolean fogged = fog != null && fog.fade().end() > fog.fade().start();
             glUniform1i(fogOnUniform, fogged ? 1 : 0);
             if (fogged) {
-                glUniform1f(aerialUniform, fog.aerial());
-                float[] c = fog.color();
-                glUniform4f(fogColorUniform, c[0], c[1], c[2], c.length > 3 ? c[3] : 1);
-                glUniform2f(fogRangeUniform, fog.start(), fog.end());
-                glUniform1i(fogShapeUniform, fog.sphere() ? 0 : 1);
+                var fade = fog.fade();
+                landscapeUniforms(program, fog.lens());
+                glUniform1f(aerialUniform, fade.aerial());
+                glUniform4f(fogColorUniform, fade.red(), fade.green(), fade.blue(), fade.alpha());
+                glUniform2f(fogRangeUniform, fade.start(), fade.end());
+                glUniform1i(fogShapeUniform, fade.sphere() ? 0 : 1);
                 try (var stack = org.lwjgl.system.MemoryStack.stackPush()) {
                     glUniformMatrix4fv(invViewProjUniform, false, fog.invViewProj().get(stack.mallocFloat(16)));
                 }
             }
             glBindVertexArray(vao);
             glDrawArrays(GL_TRIANGLES, 0, 3);
-        } finally {
-            state.restore();
         }
     }
 
-    private double hostFrame(float[] camera, int flags, int bounces, int photons) {
-        if (readback == null) readback = MemoryUtil.memAlloc(Math.multiplyExact(w*h, 8));
-        double milliseconds = NativeBridge.render(0, w, h, camera, flags, bounces, photons);
+    private double hostFrame(float[] camera, int flags, int bounces, int photons, int medium) {
+        if (readback == null) readback = MemoryUtil.memAlloc(Math.addExact(Math.multiplyExact(w*h, 8), EXTRA_BYTES));
+        double milliseconds = NativeBridge.renderAt(0, w, h, camera, flags, bounces, photons, medium);
         NativeBridge.readbackFrame(readback);
         return milliseconds;
+    }
+
+    private static int plateTexture(int width, int height, int format, int type) {
+        int id = glGenTextures();
+        glBindTexture(GL_TEXTURE_2D, id);
+        glTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, GL_RGBA, type, 0L);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        return id;
     }
 
     private void resize(int width, int height) {
@@ -249,6 +331,9 @@ final class Presenter {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        skyTexture = plateTexture(PLATE_W, PLATE_H, GL_RGBA8, GL_UNSIGNED_BYTE);
+        cloudTexture = plateTexture(PLATE_W, PLATE_H, GL_RGBA16F, GL_HALF_FLOAT);
+        glowTexture = plateTexture(GLOW_W, GLOW_H, GL_RGBA16F, GL_HALF_FLOAT);
         depthTexture = glGenTextures();
         glBindTexture(GL_TEXTURE_2D, depthTexture);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_R32F, w, h, 0, GL_RED, GL_FLOAT, 0L);
@@ -260,7 +345,7 @@ final class Presenter {
             // RGBA8 image followed by the float first-hit depth plane.
             pbo = glGenBuffers();
             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
-            glBufferData(GL_PIXEL_UNPACK_BUFFER, (long)w*h*8, GL_STREAM_DRAW);
+            glBufferData(GL_PIXEL_UNPACK_BUFFER, (long)w*h*8 + EXTRA_BYTES, GL_STREAM_DRAW);
         }
     }
 
@@ -274,6 +359,9 @@ final class Presenter {
             pbo = 0;
         }
         if (texture != 0) { glDeleteTextures(texture); texture = 0; }
+        if (skyTexture != 0) { glDeleteTextures(skyTexture); skyTexture = 0; }
+        if (cloudTexture != 0) { glDeleteTextures(cloudTexture); cloudTexture = 0; }
+        if (glowTexture != 0) { glDeleteTextures(glowTexture); glowTexture = 0; }
         if (depthTexture != 0) { glDeleteTextures(depthTexture); depthTexture = 0; }
         if (readback != null) { MemoryUtil.memFree(readback); readback = null; }
     }

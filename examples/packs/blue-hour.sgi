@@ -1,0 +1,15 @@
+spectralgi 1
+# Preserve colour differences inside luminous blocks. Above the knee,
+# log compression has unit slope at the join and a positive derivative.
+# The same multiplier on all channels also keeps negative components.
+let peak = max(0.8, max(value.r, max(value.g, value.b)))
+let mapped = 0.8 + 0.75 * log(1 + (peak - 0.8) / 0.75)
+post = value * (mapped / peak)
+
+---
+spectralgi 1
+# Cool the edges of the frame after the shoulder. In this section
+# value is the compressed colour. Both steps run before display mapping.
+let axis = (uv - vec3(.5,.5,0)) * vec3(1.4,1,0)
+let tint = vec3(.81,.93,1)
+post = (value + vec3(.001,.002,.004)) * mix(1,tint,.9*dot(axis,axis))

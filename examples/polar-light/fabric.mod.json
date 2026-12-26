@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "polar_light_example",
+  "version": "1.0.0",
+  "name": "Polar Light",
+  "environment": "client",
+  "entrypoints": { "spectralgi": ["example.PolarLight"] },
+  "depends": { "spectralgi": "*", "java": ">=21" }
+}

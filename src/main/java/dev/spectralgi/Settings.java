@@ -56,13 +56,31 @@ final class Settings {
     static OfflineSettings offlineDefaults() {
         Properties p = new Properties();
         try (Reader in = Files.newBufferedReader(OFFLINE)) { p.load(in); } catch (IOException ignored) { return OfflineSettings.photo(); }
-        return OfflineSettings.load(p);
+        try {
+            OfflineSettings s = OfflineSettings.load(p);
+            // Older defaults used NONE for both, or OIDN for stills and temporal for cinema.
+            if (s.denoiser == OfflineSettings.Denoiser.NONE) s.movieDenoiser = s.denoiser;
+            try { s.movieDenoiser = OfflineSettings.Denoiser.valueOf(p.getProperty("movieDenoiser", s.movieDenoiser.name())); }
+            catch (IllegalArgumentException ignored) {}
+            return s;
+        } catch (IllegalArgumentException e) {
+            SpectralClient.LOG.warn("Invalid offline defaults in {}", OFFLINE, e);
+            return OfflineSettings.photo();
+        }
+    }
+
+    static OfflineSettings movieDefaults() {
+        OfflineSettings s = offlineDefaults();
+        s.denoiser = s.movieDenoiser;
+        return s;
     }
 
     static void saveOfflineDefaults(OfflineSettings s) {
         try {
             Files.createDirectories(OFFLINE.getParent());
-            try (Writer out = Files.newBufferedWriter(OFFLINE)) { s.save().store(out, "Spectral GI offline defaults"); }
+            Properties p = s.save();
+            p.setProperty("movieDenoiser", s.movieDenoiser.name());
+            try (Writer out = Files.newBufferedWriter(OFFLINE)) { p.store(out, "Spectral GI offline defaults"); }
         } catch (IOException e) {
             SpectralClient.LOG.warn("Could not save {}", OFFLINE, e);
         }

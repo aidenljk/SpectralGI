@@ -1,0 +1,6 @@
+spectralgi 1
+# Four-neighbour unsharp mask before the display shoulder.
+let dx = texel*vec3(1,0,0)
+let dy = texel*vec3(0,1,0)
+let low = (tap(uv-dx)+tap(uv+dx)+tap(uv-dy)+tap(uv+dy))*.25
+post = value + clamp((value-low)*.25,-.035,.035)

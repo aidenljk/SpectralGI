@@ -29,12 +29,42 @@ $SgiJar = Join-Path $SgiRepo "build\libs\spectralgi-$SgiVersion.jar"
 # Use the selected jar's Fabric version, not the checkout's version, for QA baselines.
 function Install-SgiJar([string]$Jar, [string]$Game) {
     $install = Join-Path $SgiRepo 'tools\instance\install_jar.py'
-    if (Get-Command py.exe -ErrorAction SilentlyContinue) { & py -3 $install $Jar $Game }
+    $interpreter = Get-SgiSetting 'python'
+    if ($interpreter) { & $interpreter $install $Jar $Game }
+    elseif (Get-Command py.exe -ErrorAction SilentlyContinue) { & py.exe -3 $install $Jar $Game }
     else { & python $install $Jar $Game }
     if ($LASTEXITCODE -ne 0) { throw "Failed to install SpectralGI from $Jar" }
 }
 function Assert-SgiQaGame {
     if (-not $SgiQaGame -or -not (Test-Path -LiteralPath $SgiQaGame)) {
         throw 'Set qaGame in local.properties to a throw-away copy of a game directory (never your real saves).'
+    }
+}
+
+# Keep flags local to one test-list row, including when the command throws.
+# PowerShell can coerce $null to an empty string at the .NET boundary. In
+# a child with the UCRT, getenv then returns "" and atoi silently picks 0.
+function Invoke-SgiTestCase([string]$Overrides, [scriptblock]$Run) {
+    $original = @{}
+    try {
+        foreach ($entry in $Overrides.Split(';')) {
+            if (-not $entry) { continue }
+            $cut = $entry.IndexOf('=')
+            if ($cut -le 0) { throw "Expected NAME=value in the test environment" }
+            $key = $entry.Substring(0, $cut)
+            if (-not $original.ContainsKey($key)) {
+                $original[$key] = [Environment]::GetEnvironmentVariable($key)
+            }
+            [Environment]::SetEnvironmentVariable($key, $entry.Substring($cut + 1))
+        }
+        & $Run
+    } finally {
+        foreach ($key in $original.Keys) {
+            if ($null -eq $original[$key]) {
+                Remove-Item -LiteralPath ('Env:\' + $key) -ErrorAction SilentlyContinue
+            } else {
+                [Environment]::SetEnvironmentVariable($key, $original[$key])
+            }
+        }
     }
 }

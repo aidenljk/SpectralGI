@@ -4,7 +4,7 @@ import java.nio.file.*;
 import java.util.zip.GZIPInputStream;
 
 /**
- * Where the noise of a paused / running photo job comes from: reads renders/<id>/checkpoint.bin (RenderQueue.Checkpoint:
+ * Where the noise of a paused / running photo job comes from: reads renders/<id>/checkpoint.bin (RenderCheckpoint:
  * sums r,g,b,n and squares r^2,g^2,b^2,n, native float order, rows bottom first) and prints the noise statistics, the
  * share of pixels per relative-error class, a coarse map of the pixels with relative error > 1, and for those pixels
  * how much of their second moment one sample would need to hold (largest-sample estimate sqrt(S2) / (n mean)).
@@ -15,8 +15,10 @@ public final class CheckpointNoise {
         int w = Integer.parseInt(a[1]), h = Integer.parseInt(a[2]);
         float[] sum = new float[4 * w * h], sq = new float[4 * w * h];
         try (DataInputStream in = new DataInputStream(new BufferedInputStream(new GZIPInputStream(Files.newInputStream(Path.of(a[0])), 1 << 16)))) {
-            in.readInt(); in.readInt(); in.readUTF();
+            in.readInt(); int version = in.readInt(); in.readUTF();
             int pass = in.readInt(), iteration = in.readInt(); double seconds = in.readDouble();
+            if (version >= 2) in.readInt();
+            if (version >= 3) { in.readInt(); in.readInt(); }
             System.out.printf("pass %d iteration %d seconds %.0f%n", pass, iteration, seconds);
             for (float[] dst : new float[][]{sum, sq}) {
                 byte[] b = new byte[w * h * 16]; in.readFully(b);

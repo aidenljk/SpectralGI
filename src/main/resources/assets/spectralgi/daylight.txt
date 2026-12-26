@@ -1,0 +1,26 @@
+SpectralGI daylight measurements
+
+The two measurement tables in this distribution are adapted under the
+Creative Commons Attribution 4.0 International licence (CC BY 4.0).
+https://creativecommons.org/licenses/by/4.0/
+
+Solar irradiance
+    TSIS-1 Hybrid Solar Reference Spectrum, version 2
+    O. M. Coddington, E. C. Richard, D. Harber, P. Pilewskie, T. N. Woods,
+    M. Snow and coauthors (2023). Published by LASP, University of Colorado
+    Boulder, provided through LISIRD, dataset tsis1_hsrs_p1nm.
+    https://lasp.colorado.edu/lisird/data/tsis1_hsrs/
+    https://doi.org/10.1029/2022EA002637
+    SpectralGI retains the 360 to 830 nm portion, quantizes irradiance in
+    increments of 0.00005 W/(m^2 nm) and rescales to its scene light units.
+
+Ozone absorption
+    Serdyuchenko-Gorshelev UV/VIS/NIR ozone absorption cross-section
+    Anna Serdyuchenko, Victor Gorshelev, Mark Weber and John P. Burrows,
+    Institute of Environmental Physics, University of Bremen.
+    https://doi.org/10.5281/zenodo.5793207
+    SpectralGI selects the 233 K column, averages 1 nm bands from 360 to
+    830 nm, clips negative means and quantizes to 1e-25 cm^2 per molecule.
+
+Neither data provider endorses this renderer. See tools/spectrum/daylight.py
+in the source repository for the transformation and pinned source hashes.

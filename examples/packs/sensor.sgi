@@ -1,0 +1,6 @@
+spectralgi 1
+# An illustrative optical notch filter in front of a CIE observer.
+# A direct camera hit and the same light after multiple bounces are
+# filtered once, on readout. The lamp itself does not change.
+let notch = exp(-pow((lambda-589)/14,2))
+sensor = value * (1-.94*notch)

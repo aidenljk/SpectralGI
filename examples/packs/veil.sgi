@@ -1,0 +1,9 @@
+spectralgi 1
+# Thin streaks with an irregular edge. Try Smooth ice at 25% to 50%
+# and point a wide camera toward the sun or a full moon.
+let a = 6.28318531 * uv.x
+let b = 6.28318531 * uv.y
+let drift = sin(a+b)*.86
+let sheet = sin(drift+b*4-a)*.07
+let thread = sin(drift*3+b*21-a*5)*.0275
+cloud = vec3(value.x*.8+.28, .56+.18*value.y, sheet+thread+.1775)

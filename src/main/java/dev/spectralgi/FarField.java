@@ -32,7 +32,9 @@ import static org.lwjgl.opengl.GL33C.*;
  */
 final class FarField {
     static volatile boolean enabled = Settings.flag("farField", true);
-    private static final int HEIGHT_SIZE = 1024, GRID_X = 48, GRID_Y = 30, TARGETS = 7, SUMS = 28;
+    private static final boolean MATCH_NIGHT = Settings.flag("farNight", true);
+    static final boolean MATCH_BLOOM = Settings.flag("farBloom", true);
+    private static final int HEIGHT_SIZE = 1024, GRID_X = 48, GRID_Y = 30, TARGETS = 3, SUMS = 10;
     private static final int CHUNKS_PER_FRAME = Settings.integer("farFieldChunks", 48, 4, 1024);
 
     private static final String VERTEX = """
@@ -47,6 +49,8 @@ final class FarField {
     private static final String COMMON = """
             #version 330 core
             uniform sampler2D vanillaColor;   // copy of vanilla's opaque terrain
+            uniform sampler2D glowPlate;
+            uniform bool useGlow;
             uniform sampler2D vanillaDepth;
             uniform sampler2D traced;         // premultiplied RGBA8 (display encoded)
             uniform sampler2D tracedDepth;    // first-hit view depth (1e4 = sky / nothing)
@@ -58,6 +62,7 @@ final class FarField {
             uniform vec3 keyDir;              // sun, or the moon at night
             uniform vec4 fogColor;
             uniform vec2 fogRange;
+            uniform float opaqueEnd;
             uniform int fogShape, useTracedDepth;
             uniform vec2 screen;              // vanilla framebuffer size
             uniform vec3 boxMin, boxMax;      // camera-relative box of the traced sections
@@ -89,6 +94,11 @@ final class FarField {
                 float d = fogShape == 0 ? length(p) : max(length(p.xz), abs(p.y));
                 if (d <= fogRange.x) return 0.0;
                 return (d < fogRange.y ? smoothstep(fogRange.x, fogRange.y, d) : 1.0) * fogColor.a;
+            }
+            float rasterFog(vec3 p) {
+                if (opaqueEnd <= fogRange.y) return fogAmount(p);
+                float d = fogShape == 0 ? length(p) : max(length(p.xz), abs(p.y));
+                return smoothstep(fogRange.x, opaqueEnd, d) * fogColor.a;
             }
             vec3 toLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
             vec3 toSrgb(vec3 c) { return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c)); }
@@ -138,13 +148,65 @@ final class FarField {
                 return visibility;
             }
             """;
+    private static final String NIGHT = """
+            uniform vec3 nightResponse;     // scene strength, adapted foot, exposure
+            const vec3 sensor = vec3(.2126, .7152, .0722);
+            // Extra gain from the adapted branch of optics.cuh lookNight.
+            float nightGain(float y) {
+                float amount = nightResponse.x * nightResponse.y * (1.0 - smoothstep(.015, .15, y));
+                return amount * .060 / ((y + .002) * (1.0 + y / .050));
+            }
+            """;
     // Re-lights vanilla's far terrain where the trace has nothing (alpha ~0), before vanilla's own water / glass.
-    private static final String SHADE = COMMON + Presenter.ATMOSPHERE + """
+    private static final String SHADE = COMMON + Presenter.ATMOSPHERE + NIGHT + """
             uniform vec3 A, B, S;
+            // Keep the chromatic response of optics.cuh lookNight. Add the
+            // extra luminance as neutral light so the lift does not amplify
+            // colour errors in the vanilla texture and lightmap.
+            vec3 terrainColour(vec3 d) {
+                if (nightResponse.x <= 0.0) return d;
+                float y = dot(d, sensor);
+                float mixWeight = 1.0 - smoothstep(.015, .15, y);
+                if (nightResponse.y > 0.0 && nightResponse.z > 0.0 && y > .015 && y < .5) {
+                    float faint = 1.0 - smoothstep(.005, .014, y / nightResponse.z);
+                    float neutral = 1.0 - smoothstep(.24, .68, (d.r - d.b) / y);
+                    float shoulder = 1.0 - smoothstep(.16, .5, y);
+                    mixWeight += (1.0 - mixWeight) * nightResponse.y * faint * neutral * shoulder;
+                }
+                vec3 tint = vec3(.82, 1.03, 1.28);
+                vec3 colour = mix(d, tint * (y / dot(tint, sensor)), nightResponse.x * mixWeight);
+                return nightResponse.z > 0.0 && y < .15 ? colour + vec3(y * nightGain(y)) : colour;
+            }
             uniform sampler2D sky;
             uniform int skyValid;
+            uniform sampler2D cloudVolume;
+            uniform float cloudHeight;
             in vec2 uv;
             out vec4 result;
+            // Match raster.h. No interpolation across adjacent atlas tiles.
+            vec4 sliceAt(int k) {
+                if (k <= 0) return vec4(0.0, 0.0, 0.0, 1.0);
+                vec2 border = 1.5 / vec2(textureSize(cloudVolume, 0));
+                vec2 local = clamp(uv, border, vec2(1.0) - border);
+                int i = min(8, k - 1);
+                return texture(cloudVolume, (local + vec2(i % 3, i / 3)) / 3.0);
+            }
+            vec3 inFront(vec3 p, vec3 color) {
+                if (cloudHeight <= 0.0) return color;
+                float top = deckBase + cloudHeight;
+                if (deckBase >= max(0.0, p.y) || top <= min(0.0, p.y)) return color;
+                float distanceToHit = length(p);
+                float first = 0.0, last = clamp(1.6 * landscapeRange, 384.0, 2048.0);
+                if (abs(p.y) > 1e-7 * distanceToHit) {
+                    vec2 plane = vec2(deckBase, top) * (distanceToHit / p.y);
+                    first = max(0.0, min(plane.x, plane.y));
+                    last = min(last, max(plane.x, plane.y));
+                }
+                if (first >= last) return color;
+                float t = 9.0 * clamp((distanceToHit - first) / (last - first), 0.0, 1.0);
+                vec4 layer = mix(sliceAt(int(t)), sliceAt(int(t) + 1), fract(t));
+                return layer.rgb + layer.a * color;
+            }
             void main() {
                 ivec2 p = ivec2(gl_FragCoord.xy);
                 float depth = texelFetch(vanillaDepth, p, 0).r;
@@ -153,16 +215,18 @@ final class FarField {
                 vec4 surfaceRay = texture(traced, uv);
                 float z = useTracedDepth != 0 ? texture(tracedDepth, uv).r : 1e4;
                 // A clearly closer section is still waiting for upload. Never replace it with sky.
-                bool hit = z > 0.0 && z < 1000.0;
+                bool hit = z > 0.0 && z < traceSkyThreshold;
                 bool pending = hit && dot(pos, forward) < z * 0.97 - 0.3;
                 bool occluded = hit && projectedDepth(z) > depth;
-                if (surfaceRay.a > 0.99 && !pending && !occluded) discard;
+                bool atmosphere = skyValid == 2 && fogColor.a >= .999;
+                vec3 haze = atmosphere ? texture(sky, uv).rgb : fogColor.rgb;
+                if (surfaceRay.a > 0.99 && !pending && !occluded && (hit || !atmosphere)) discard;
                 float e = max(abs(pos.x), max(abs(pos.y), abs(pos.z)));
                 bool interior = e <= cover.x - 0.99 * cover.y &&
                         all(greaterThan(pos, boxMin - 0.05)) && all(lessThan(pos, boxMax + 0.05));
                 if (interior && !pending) {
                     if (skyValid == 0 || !hit) discard;
-                    result = texelFetch(sky, p, 0);
+                    result = skyValid == 2 ? texture(sky, uv) : texelFetch(sky, p, 0);
                     // Two cutout samples can hit different sprigs of the same crown.
                     // If GL_LEQUAL will reject the trace, composite it here instead of
                     // leaving a sky pinhole. Keep the real raster depth for entities.
@@ -172,17 +236,31 @@ final class FarField {
                 }
                 // Keep the floor behind traced water, except in the actual coverage fade band.
                 if (interior && surfaceRay.a <= 0.99) discard;
-                float f = fogAmount(pos);
-                if (f > 0.92) discard;                                       // vanilla's fog wall
+                float f = rasterFog(pos);
+                if (f > 0.92 && !atmosphere) discard;
+                if (f >= .999) {
+                    result = vec4(daylightLook(haze, 1.0), 1.0);
+                    return;
+                }
                 vec3 n = normalAt(p, pos);
                 vec3 v = texelFetch(vanillaColor, p, 0).rgb;
                 vec3 surface = clamp((v - f * fogColor.rgb) / (1.0 - f), 0.0, 1.0);
                 vec3 a = toLinear(surface) / faceShade(n);
                 float s = max(dot(n, keyDir), 0.0);
                 if (s > 0.0) s *= keyVisibility(pos, n);
-                vec3 T = a * max(A + B * n.y + S * s, vec3(0.0));
-                vec3 c = toSrgb(film(T));
-                result = vec4(daylightLook(mix(c, fogColor.rgb, displayFog(pos, f)), 1.0), 1.0);
+                vec3 T = terrainColour(a * max(A + B * n.y + S * s, vec3(0.0)));
+                vec3 light = atmosphere ? inFront(pos, T) : T;
+                // A later GL_LEQUAL pass adds the glow once where the trace
+                // wins. A closer raster fragment rejects that pass, including
+                // its lens flare. Restore just the optical term before film.
+                if (useGlow && (occluded || z >= traceSkyThreshold || surfaceRay.a < .003))
+                    light += texture(glowPlate, uv).rgb;
+                vec3 c = toSrgb(film(light));
+                // The sky texture describes an escape. A finite hit
+                // receives a veil, not a copy of the cloud behind it.
+                float edge = atmosphere ? groundEdge(pos, fogAmount(pos), fogRange.y) : f;
+                c = mix(c, fogColor.rgb, displayFog(pos, 0.0));
+                result = vec4(daylightLook(mix(c, haze, edge), 1.0), 1.0);
             }
             """;
     // Outside a capped trace there is no RR coverage. A single raster sample can switch from
@@ -210,21 +288,34 @@ final class FarField {
                 result = vec4(sum * (1.0 / 16.0), texelFetch(vanillaColor, p, 0).a);
             }
             """;
-    // Normal equations of the fit over one tile of traced pixels: per channel the 3x3 matrix (6 values) and the
-    // right-hand side (3), 27 sums + the weight, packed into 7 RGBA32F targets.
-    private static final String FIT = COMMON + Presenter.ATMOSPHERE + """
+    // Apply the two light tints of the sampled frame before summing RGB.
+    // One symmetric matrix, right-hand side and weight fit in three RGBA32F targets.
+    private static final String FIT = COMMON + Presenter.ATMOSPHERE + NIGHT + """
             uniform vec2 tile;     // tile size in pixels
             uniform int stride, tracedFog;
+            uniform vec3 fitAmbient, fitKey;
+            // A linear light fit cannot represent the shadow lift. Invert
+            // y = l * (1 + gain(l)) for the scale l/y in [0,1]. The native
+            // response is monotone. Interpolate inside the final bracket.
+            vec3 beforeLift(vec3 target) {
+                if (nightResponse.x <= 0.0 || nightResponse.y <= 0.0 || nightResponse.z <= 0.0) return target;
+                float y = dot(target, sensor);
+                if (y <= 0.0 || y >= .15) return target;
+                float lo = 0.0, hi = 1.0, lower = 0.0, upper = 1.0 + nightGain(y);
+                for (int i = 0; i < 8; ++i) {
+                    float t = .5 * (lo + hi);
+                    float value = t * (1.0 + nightGain(t * y));
+                    if (value < 1.0) { lo = t; lower = value; }
+                    else { hi = t; upper = value; }
+                }
+                return target * mix(lo, hi, (1.0 - lower) / (upper - lower));
+            }
             layout(location = 0) out vec4 o0;
             layout(location = 1) out vec4 o1;
             layout(location = 2) out vec4 o2;
-            layout(location = 3) out vec4 o3;
-            layout(location = 4) out vec4 o4;
-            layout(location = 5) out vec4 o5;
-            layout(location = 6) out vec4 o6;
             void main() {
-                float sums[28];
-                for (int i = 0; i < 28; ++i) sums[i] = 0.0;
+                vec4 first = vec4(0.0), second = vec4(0.0);
+                vec2 last = vec2(0.0);
                 ivec2 base = ivec2(floor(gl_FragCoord.xy) * tile), size = ivec2(tile);
                 for (int y = stride / 2; y < size.y; y += stride) for (int x = stride / 2; x < size.x; x += stride) {
                     ivec2 p = base + ivec2(x, y);
@@ -244,32 +335,32 @@ final class FarField {
                     if (f > 0.3) continue;
                     vec3 n = normalAt(p, pos);
                     vec3 v = texelFetch(vanillaColor, p, 0).rgb;
-                    vec3 a = toLinear(clamp((v - f * fogColor.rgb) / (1.0 - f), 0.0, 1.0)) / faceShade(n);
+                    float raster = rasterFog(pos);
+                    vec3 a = toLinear(clamp((v - raster * fogColor.rgb) / (1.0 - raster), 0.0, 1.0)) / faceShade(n);
                     // Undo the native display fade before fitting incident light.
                     float ft = tracedFog != 0 ? displayFog(pos, f) : 0.0;
                     vec3 surface = clamp((t.rgb / t.a - ft * fogColor.rgb) / (1.0 - ft), 0.0, 1.0);
+                    // The input is already developed with lens glow. Remove its
+                    // broad component before fitting the lighting so it is not
+                    // applied to every distant surface and added again in SHADE.
                     vec3 T = unfilm(toLinear(surface));
+                    if (useGlow) T = max(T - textureLod(glowPlate, uv, 0.0).rgb, vec3(0.0));
+                    T = beforeLift(T);
                     float s = max(dot(n, keyDir), 0.0);
                     if (s > 0.0) s *= keyVisibility(pos, n);
                     float distance = length(pos);
                     // the far end of the trace counts most (it looks like the far field: the close-up canopy does not)
                     float w = clamp((distance - 8.0) / 40.0, 0.05, 1.0); w *= w;
-                    for (int c = 0; c < 3; ++c) {
-                        float f1 = a[c], f2 = a[c] * n.y, f3 = a[c] * s, target = T[c];
-                        int k = c * 9;
-                        sums[k] += w * f1 * f1; sums[k + 1] += w * f1 * f2; sums[k + 2] += w * f1 * f3;
-                        sums[k + 3] += w * f2 * f2; sums[k + 4] += w * f2 * f3; sums[k + 5] += w * f3 * f3;
-                        sums[k + 6] += w * f1 * target; sums[k + 7] += w * f2 * target; sums[k + 8] += w * f3 * target;
-                    }
-                    sums[27] += w;
+                    // Columns A, B and S are ambient, n.y * ambient and direct.
+                    vec3 ambient = a * fitAmbient, direct = a * fitKey * s;
+                    float aa = dot(ambient, ambient), ad = dot(ambient, direct), at = dot(ambient, T);
+                    first += w * vec4(aa, aa * n.y, ad, aa * n.y * n.y);
+                    second += w * vec4(ad * n.y, dot(direct, direct), at, at * n.y);
+                    last += w * vec2(dot(direct, T), 1.0);
                 }
-                o0 = vec4(sums[0], sums[1], sums[2], sums[3]);
-                o1 = vec4(sums[4], sums[5], sums[6], sums[7]);
-                o2 = vec4(sums[8], sums[9], sums[10], sums[11]);
-                o3 = vec4(sums[12], sums[13], sums[14], sums[15]);
-                o4 = vec4(sums[16], sums[17], sums[18], sums[19]);
-                o5 = vec4(sums[20], sums[21], sums[22], sums[23]);
-                o6 = vec4(sums[24], sums[25], sums[26], sums[27]);
+                o0 = first;
+                o1 = second;
+                o2 = vec4(last, 0.0, 0.0);
             }
             """;
 
@@ -377,8 +468,7 @@ final class FarField {
         var target = MinecraftClient.getInstance().getFramebuffer();
         int w = target.textureWidth, h = target.textureHeight;
         if (w < 1 || h < 1) return;
-        GlState state = new GlState().save();
-        try {
+        try (GlState state = new GlState(1, 0)) {
             glBindFramebuffer(GL_READ_FRAMEBUFFER, target.fbo);
             glReadBuffer(GL_COLOR_ATTACHMENT0);
             if (sky == 0) sky = glGenTextures();
@@ -391,8 +481,6 @@ final class FarField {
                 glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
             }
             skyValid = true;
-        } finally {
-            state.restore();
         }
     }
 
@@ -400,14 +488,14 @@ final class FarField {
      * After vanilla's opaque terrain and the trace (prepare), before vanilla's own water and glass: fits the model on the
      * traced pixels and re-lights the raster far field in the main framebuffer.
      */
-    void apply(MinecraftClient client, Camera camera, Matrix4f view, Matrix4f projection, float[] lens, int traced, int tracedDepth,
-               float aerial, boolean tracedFog, float daylight) {
+    void apply(MinecraftClient client, Camera camera, Matrix4f view, Matrix4f projection, float[] lens,
+               int traced, int tracedDepth, int plate, int volume, int glow,
+               float aerial, boolean tracedFog, float daylight, float exposure) {
         if (!enabled || client.world == null || camera.getSubmersionType() != CameraSubmersionType.NONE) return;
         var target = client.getFramebuffer();
         int fw = target.textureWidth, fh = target.textureHeight;
         if (fw < 1 || fh < 1) return;
-        GlState state = new GlState().save();
-        try {
+        try (GlState state = new GlState(8, TARGETS)) {
             if (shadeProgram == 0) initialize();
             updateHeights(client.world, camera);
             tints(lens);
@@ -430,20 +518,30 @@ final class FarField {
             glActiveTexture(GL_TEXTURE2); glBindTexture(GL_TEXTURE_2D, traced);
             glActiveTexture(GL_TEXTURE3); glBindTexture(GL_TEXTURE_2D, tracedDepth);
             glActiveTexture(GL_TEXTURE4); glBindTexture(GL_TEXTURE_2D, heightTexture);
-            glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_2D, sky);
+            glActiveTexture(GL_TEXTURE5); glBindTexture(GL_TEXTURE_2D, plate != 0 ? plate : sky);
+            glActiveTexture(GL_TEXTURE6); glBindTexture(GL_TEXTURE_2D, volume);
+            glActiveTexture(GL_TEXTURE7); glBindTexture(GL_TEXTURE_2D, glow);
             glActiveTexture(GL_TEXTURE0);
-            glDisable(GL_DEPTH_TEST); glDepthMask(false); glDisable(GL_BLEND);
+            glDisable(GL_DEPTH_TEST); glDepthMask(false);
             glDisable(GL_CULL_FACE); glDisable(GL_SCISSOR_TEST);
-            glColorMask(true, true, true, true);
             glBindVertexArray(vao);
 
+            // Both passes use the same completed meter reading.
+            long response = MATCH_NIGHT ? NativeBridge.nightResponse() : 0;
+            float scene = Float.intBitsToFloat((int)response), foot = Float.intBitsToFloat((int)(response >>> 32));
+
             // At rest a new fit mostly chases Monte Carlo noise. Keep drawing every frame,
-            // but decimate the seven-target reduction once the initial exposure has settled.
+            // but decimate the reduction once the initial exposure has settled.
             stationary = fitted && java.util.Arrays.equals(lastView, 0, 14, lens, 0, 14) ? stationary + 1 : 0;
             System.arraycopy(lens, 0, lastView, 0, 14);
             if (stationary < 60 || (stationary & 3) == 0) {
                 glUseProgram(fitProgram);
                 uniforms(fitProgram, camera, view, projection, lens, fw, fh, tracedDepth != 0);
+                glUniform3f(glGetUniformLocation(fitProgram, "nightResponse"), scene, foot, exposure);
+                glUniform1i(glGetUniformLocation(fitProgram, "glowPlate"), 7);
+                glUniform1i(glGetUniformLocation(fitProgram, "useGlow"), glow != 0 ? 1 : 0);
+                glUniform3f(glGetUniformLocation(fitProgram, "fitAmbient"), (float)ambientTint[0], (float)ambientTint[1], (float)ambientTint[2]);
+                glUniform3f(glGetUniformLocation(fitProgram, "fitKey"), (float)keyTint[0], (float)keyTint[1], (float)keyTint[2]);
                 glUniform1i(glGetUniformLocation(fitProgram, "tracedFog"), tracedFog ? 1 : 0);
                 glUniform1f(glGetUniformLocation(fitProgram, "aerial"), aerial);
                 glUniform2f(glGetUniformLocation(fitProgram, "tile"), (float)Math.ceil(fw / (double)GRID_X), (float)Math.ceil(fh / (double)GRID_Y));
@@ -471,8 +569,14 @@ final class FarField {
                 glUniform2f(glGetUniformLocation(shadeProgram, "depthTerms"), projection.m22(), projection.m32());
                 glUniform1f(glGetUniformLocation(shadeProgram, "aerial"), aerial);
                 glUniform1f(glGetUniformLocation(shadeProgram, "daylight"), daylight);
+                glUniform3f(glGetUniformLocation(shadeProgram, "nightResponse"), scene, foot, exposure);
                 glUniform1i(glGetUniformLocation(shadeProgram, "sky"), 5);
-                glUniform1i(glGetUniformLocation(shadeProgram, "skyValid"), skyValid && tracedFog &&
+                glUniform1i(glGetUniformLocation(shadeProgram, "cloudVolume"), 6);
+                glUniform1i(glGetUniformLocation(shadeProgram, "glowPlate"), 7);
+                glUniform1i(glGetUniformLocation(shadeProgram, "useGlow"), glow != 0 ? 1 : 0);
+                glUniform1f(glGetUniformLocation(shadeProgram, "cloudHeight"),
+                        volume != 0 ? Math.clamp(lens[42], 4, 512) * (1 + .5f * lens[33]) : 0);
+                glUniform1i(glGetUniformLocation(shadeProgram, "skyValid"), plate != 0 ? 2 : skyValid && tracedFog &&
                         Scene.coversRenderDistance() && skyW == fw && skyH == fh ? 1 : 0);
                 glUniform3f(glGetUniformLocation(shadeProgram, "A"), (float)params[0], (float)params[3], (float)params[6]);
                 glUniform3f(glGetUniformLocation(shadeProgram, "B"), (float)params[1], (float)params[4], (float)params[7]);
@@ -489,9 +593,31 @@ final class FarField {
         } catch (RuntimeException e) {
             enabled = false;                 // the traced image itself is unaffected
             SpectralClient.LOG.error("Far field disabled", e);
-        } finally {
-            state.restore();
         }
+    }
+
+    // Vanilla normally writes the fog colour alone at the outer edge,
+    // making material recovery ill-conditioned even a few blocks in.
+    // Retain colour in the three opaque layers only. Restore the original
+    // range before any early return, translucency, HUD or entity pass.
+    private float savedEnd, opaqueEnd;
+
+    void beginOpaque(boolean atmosphere) {
+        opaqueEnd = 0;
+        if (!atmosphere || !enabled || !fitted) return;
+        float start = RenderSystem.getShaderFogStart(), end = RenderSystem.getShaderFogEnd();
+        float[] color = RenderSystem.getShaderFogColor();
+        if (!(start >= 0 && end > start && end >= .9f * Scene.renderRange() && end < 16384)
+                || (color.length > 3 && !(color[3] >= .999f))) return;
+        savedEnd = end;
+        opaqueEnd = end * 1.5f;
+        RenderSystem.setShaderFogEnd(opaqueEnd);
+    }
+
+    void endOpaque() {
+        if (opaqueEnd > 0 && RenderSystem.getShaderFogEnd() == opaqueEnd)
+            RenderSystem.setShaderFogEnd(savedEnd);
+        else opaqueEnd = 0;
     }
 
     private void uniforms(int p, Camera camera, Matrix4f view, Matrix4f projection, float[] lens, int fw, int fh, boolean useDepth) {
@@ -512,6 +638,8 @@ final class FarField {
         float[] fog = RenderSystem.getShaderFogColor();
         glUniform4f(glGetUniformLocation(p, "fogColor"), fog[0], fog[1], fog[2], fog.length > 3 ? fog[3] : 1);
         glUniform2f(glGetUniformLocation(p, "fogRange"), RenderSystem.getShaderFogStart(), RenderSystem.getShaderFogEnd());
+        glUniform1f(glGetUniformLocation(p, "opaqueEnd"), opaqueEnd);
+        Presenter.landscapeUniforms(p, lens);
         glUniform1i(glGetUniformLocation(p, "fogShape"), RenderSystem.getShaderFogShape() == FogShape.SPHERE ? 0 : 1);
         glUniform1i(glGetUniformLocation(p, "useTracedDepth"), useDepth ? 1 : 0);
         glUniform2f(glGetUniformLocation(p, "screen"), fw, fh);
@@ -540,23 +668,12 @@ final class FarField {
         int tiles = GRID_X * GRID_Y;
         for (int t = 0; t < tiles; ++t)
             for (int i = 0; i < SUMS; ++i) sums[i] += tileSums[((i >> 2) * tiles + t) * 4 + (i & 3)];
-        double weight = sums[27];
+        double weight = sums[9];
         if (!(weight > 20)) return;           // too few traced pixels in view (keep the last fit)
-        // One scalar A, B, S for all channels, times fixed light colours (ambient: the sky's tint, direct: the sun's or
-        // the moon's colour): a free fit per channel recoloured vanilla's textures (green-dominated views gave a magenta
-        // "sun" and a green ambient). The normal equations of the scalars follow from the per-channel sums:
-        // M[i][j] = sum_c t_ic t_jc M_c[i][j], r[i] = sum_c t_ic r_c[i].
-        double[][] tint = {ambientTint, ambientTint, keyTint};
-        double[][] m = new double[3][3];
-        double[] r = new double[3];
-        int[][] index = {{0, 1, 2}, {1, 3, 4}, {2, 4, 5}};
-        for (int c = 0; c < 3; ++c) {
-            int k = c * 9;
-            for (int i = 0; i < 3; ++i) {
-                for (int j = 0; j < 3; ++j) m[i][j] += tint[i][c] * tint[j][c] * sums[k + index[i][j]];
-                r[i] += tint[i][c] * sums[k + 6 + i];
-            }
-        }
+        // One scalar A, B and S shared by RGB. Apply the current light colours
+        // to the solved scalars below, even if they changed during readback.
+        double[][] m = {{sums[0], sums[1], sums[2]}, {sums[1], sums[3], sums[4]}, {sums[2], sums[4], sums[5]}};
+        double[] r = {sums[6], sums[7], sums[8]};
         double[] prior = fitted ? new double[]{scalar[0], scalar[1], scalar[2]} : new double[]{1, 0, 0};
         double[] x = constrained(m, r, prior);
         if (!fitted) System.arraycopy(x, 0, scalar, 0, 3);

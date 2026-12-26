@@ -1,0 +1,5 @@
+warm|4700|tp @s 1060.5 63.2 824.5 278 5;fillbiome 1049 50 813 1073 77 838 minecraft:river|9
+rainwalk|6000|tp @s 1060.5 63.3 824.5 278 14;weather rain 10000|10
+rain|5300|tp @s 1060.5 63.2 824.5 278 5;weather thunder 10000|11
+snow|4300|tp @s 1060.5 63.2 824.5 278 5;fillbiome 1049 50 813 1073 77 838 minecraft:snowy_plains;weather rain 10000|10
+snowNight|17500|tp @s 1060.5 63.2 824.5 278 5;weather rain 10000|9

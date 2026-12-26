@@ -1,0 +1,7 @@
+start|3400|tp @s 1060.5 145 824.5 270 14;weather clear 10000|6
+studio|2650|fill 1056 145 812 1075 152 836 minecraft:air;fill 1056 144 812 1075 144 836 minecraft:polished_deepslate;fill 1063 145 820 1066 145 829 minecraft:deepslate_tiles;fill 1064 146 821 1065 147 822 minecraft:snow_block;fill 1064 146 824 1065 147 825 minecraft:blue_ice;fill 1064 146 827 1065 147 828 minecraft:honeycomb_block;tp @s 1059.6 146.1 824.9 270 11|9
+ice|3600|tp @s 1062.46 146.18 823.75 303 16|8
+chalk|4350|tp @s 1062.7 146.01 822.96 257 12|8
+wax|3900|tp @s 1062.2 146.3 829.7 237 16|8
+glacier|10800|fill 1061 145 817 1073 145 831 minecraft:snow_block;fill 1064 146 817 1072 147 831 minecraft:packed_ice;fill 1064 146 823 1072 147 826 minecraft:blue_ice;fill 1064 148 817 1072 148 831 minecraft:snow_block;fill 1064 146 824 1069 148 825 minecraft:air;fill 1066 149 825 1071 150 830 minecraft:snow_block;fill 1066 149 819 1071 152 822 minecraft:snow_block;fill 1064 149 819 1065 150 820 minecraft:snow_block;fill 1065 148 824 1066 148 825 minecraft:snow_block;setblock 1067 146 824 minecraft:lantern;setblock 1070 147 824 minecraft:sea_lantern;tp @s 1061 146.31 822.9 291 2|8
+frost|16400|weather clear 10000;tp @s 1061.8 146.13 823.6 292 6|8

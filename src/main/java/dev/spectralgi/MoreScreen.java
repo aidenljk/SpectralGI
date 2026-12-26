@@ -31,8 +31,9 @@ final class MoreScreen extends Screen {
         toggle(right, y, column, () -> Lang.text("spectralgi.more.restir_gi", ScreenTexts.onOrOff(SpectralClient.restirGi)),
                () -> { SpectralClient.restirGi = !SpectralClient.restirGi; Settings.put("restirGi", SpectralClient.restirGi); });
         y += row;
-        toggle(left, y, column, () -> Lang.text("spectralgi.more.entities", ScreenTexts.onOrOff(LiveEntities.enabled)),
-               () -> { LiveEntities.enabled = !LiveEntities.enabled; Settings.put("liveEntities", LiveEntities.enabled); });
+        toggle(left, y, column, () -> Lang.text("spectralgi.more.entities",
+                LiveEntities.enabled ? Lang.text("spectralgi.more.visibility." + LiveEntities.traced) : ScreenTexts.OFF),
+                LiveEntities::cycle);
         toggle(right, y, column, () -> Lang.text("spectralgi.more.self_shadow", ScreenTexts.onOrOff(LiveEntities.selfShadow)),
                () -> { LiveEntities.selfShadow = !LiveEntities.selfShadow; Settings.put("selfShadow", LiveEntities.selfShadow); });
         y += row;
@@ -99,7 +100,9 @@ final class MoreScreen extends Screen {
         y += row;
         statusY = y + 4;
         y += 14;
-        addDrawableChild(ButtonWidget.builder(ScreenTexts.DONE, b -> close()).dimensions(width / 2 - column / 2, y + row - 20, column, 20).build());
+        addDrawableChild(ButtonWidget.builder(Lang.text("spectralgi.environment.title"),
+                b -> client.setScreen(new EnvironmentScreen(this))).dimensions(left, y + row - 20, column, 20).build());
+        addDrawableChild(ButtonWidget.builder(ScreenTexts.DONE, b -> close()).dimensions(right, y + row - 20, column, 20).build());
     }
 
     private void toggle(int x, int y, int w, Supplier<Text> label, Runnable action) {

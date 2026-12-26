@@ -1,0 +1,5 @@
+# Only in a disposable copy of the coast QA world. Full captures include the same-frame stroke.
+before|17600|tp @s 1060.5 64.0 824.5 278 -9;weather rain 10000;gamerule doFireTick false|10
+strike|17600|tp @s 1060.5 64.0 824.5 278 -9;weather rain 10000|4|0|summon minecraft:lightning_bolt 1074 63 826|lightning
+after|17600|tp @s 1060.5 64.0 824.5 278 -9;weather rain 10000|4
+far|14100|tp @s 1060.5 71.0 824.5 276 -14;weather thunder 10000|4|0|summon minecraft:lightning_bolt 1124 69 848|lightning

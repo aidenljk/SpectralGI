@@ -1,0 +1,8 @@
+spectralgi 1
+# Illustrative oxide on iron. Vary the thickness in world space and keep
+# the texture's roughness detail. Gold, copper and stone remain uncoated.
+let iron = 1-step(.1,abs(metal_id-230))
+let thickness = 55+185*noise(position*.55)
+tag = iron*thickness
+roughness = mix(value,.16+.36*value,iron)
+film = vec3(tag,2.25+33000/(lambda*lambda),.94)

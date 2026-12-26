@@ -1,0 +1,8 @@
+warm|3800|tp @s 1060.5 63.3 824.5 278 6;weather clear 10000;fillbiome 1049 50 813 1073 77 838 minecraft:river|7
+dock|10600|fill 1066 63 823 1079 63 826 minecraft:spruce_planks;fill 1066 58 822 1066 64 822 minecraft:stripped_spruce_log;fill 1066 58 827 1066 64 827 minecraft:stripped_spruce_log;fill 1073 58 822 1073 64 822 minecraft:stripped_spruce_log;fill 1073 58 827 1073 64 827 minecraft:stripped_spruce_log;fill 1079 58 822 1079 64 822 minecraft:stripped_spruce_log;fill 1079 58 827 1079 64 827 minecraft:stripped_spruce_log;setblock 1066 65 822 minecraft:lantern;setblock 1066 65 827 minecraft:lantern;setblock 1073 65 822 minecraft:lantern;setblock 1073 65 827 minecraft:lantern;setblock 1079 65 822 minecraft:lantern;setblock 1079 65 827 minecraft:lantern;tp @s 1061.5 63.3 823.5 282 5|9
+sunset|12200|tp @s 1062.5 63.0 820.5 297 3|8
+night|17700|tp @s 1062.5 64.2 824.5 273 9;weather clear 10000|9
+lamps|17600|tp @s 1062.5 63.8 824.5 275 8;weather rain 10000|10
+rain|7500|tp @s 1064.0 64.1 824.5 282 17;weather thunder 10000|10
+flakes|17300|tp @s 1062.5 63.8 824.5 275 8;fillbiome 1049 50 813 1073 77 838 minecraft:snowy_plains;weather rain 10000|10
+day|4000|tp @s 1061.5 63.5 822 285 7;weather rain 10000|8

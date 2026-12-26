@@ -12,9 +12,12 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import struct
+import time
 import urllib.request
 import zipfile
 
+import device_cache
 import sgienv
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -82,11 +85,23 @@ def prepare(sdk):
     (sdk/"ready-12.9-8.1").touch()
 
 
+# Fixed order of the independently loadable OptiX modules, mirrored by Renderer::Family.
+FAMILIES = ("CORE", "BDPT", "VCM", "SPPM", "MLT", "ADAPTIVE", "RECONNECT", "QUERIES", "MANIFOLD", "FILM")
+
 # Jar resources. pathtrace.ptx is the output of builds before the OptiX IR: removed, or it would be packed into the jar.
-OUTPUTS={"pathtrace.cu":"pathtrace.optixir","nrc.cu":"nrc.ptx","post.cu":"post.ptx","offline.cu":"offline.ptx"}
+OUTPUTS={"pathtrace.cu":"pathtrace.sgm","nrc.cu":"nrc.ptx","post.cu":"post.ptx","offline.cu":"offline.sgm"}
 
 
-def compile_device(sdk,all_ptx=False):
+def compile_device(sdk,all_ptx=False,workers=3,monolithic=False,rebuild=False,audit=None,audit_path=None):
+    sources = [*OUTPUTS, "sky_solver.cu", "spectral_live.cu", "queries.cu", "camera.cu"]
+    def snapshot():
+        return {source: device_cache.inputs(PROJECT / "native", source) for source in sources}
+
+    deps = snapshot()
+    sdk_id = device_cache.toolchain(sdk)
+    cache = PROJECT / "build" / "nvrtc"
+    compiled = []
+    hits = []
     bin_dir=sdk/"cuda"/"bin"
     os.environ["PATH"]=str(bin_dir)+os.pathsep+os.environ.get("PATH","")
     with os.add_dll_directory(str(bin_dir)):
@@ -101,15 +116,35 @@ def compile_device(sdk,all_ptx=False):
         resources=PROJECT/"src/main/resources/native/windows-x86_64"
         resources.mkdir(parents=True,exist_ok=True)
         (resources/"pathtrace.ptx").unlink(missing_ok=True)
-        for source,optix,ir in (("pathtrace.cu",True,not all_ptx),("nrc.cu",False,False),("post.cu",False,False),
-                                ("offline.cu",True,False)):
+        def compile_one(source, family=None, fixed=False):
+            start = time.monotonic()
+            optix = source in ("pathtrace.cu", "offline.cu", "camera.cu", "queries.cu", "spectral_live.cu")
+            ir = source == "pathtrace.cu" and not all_ptx
+            opts=["--std=c++17","--gpu-architecture=compute_75","--use_fast_math",
+                  *(["--device-as-default-execution-space"] if optix else []),*(["--optix-ir"] if ir else []),
+                  "-I"+str(PROJECT/"native"),"-I"+str(sdk/"optix"/"include"),"-I"+str(sdk/"cuda"/"include")]
+            if fixed:
+                opts.append("-DSG_FIXED_WALK")
+            if audit_path is not None and family in ("CORE","ADAPTIVE","RECONNECT","FILM","VCM"):
+                opts.append(f"-DSG_AUDIT_PATH={audit_path}")
+            if audit is not None and source == "pathtrace.cu" and family is None:
+                opts.append(f"-DSG_AUDIT_LIVE={audit[0]}")
+                if len(audit)>1:
+                    opts.extend(f"-DSG_AUDIT_{axis}={value}" for axis,value in zip(("X","Y","W","H"),audit[1:]))
+            if family:
+                # In the split build each module leaves some shared inline helpers unused.
+                opts.extend(("-DSG_SPLIT", "-DSG_" + family, "--diag-suppress=177"))
+            signature = device_cache.key(source, opts, deps[source], sdk_id)
+            slot = cache / f"{source}-{family or 'all'}-{'fixed' if fixed else 'full'}.bin"
+            if not rebuild:
+                cached = device_cache.read(slot, signature)
+                if cached is not None:
+                    hits.append(slot)
+                    return cached
             p=ctypes.c_void_p()
             code=PROJECT/"native"/source
             checked(api.nvrtcCreateProgram(ctypes.byref(p),code.read_bytes(),source.encode(),0,None,None))
             try:
-                opts=["--std=c++17","--gpu-architecture=compute_75","--use_fast_math",
-                      *(["--device-as-default-execution-space"] if optix else []),*(["--optix-ir"] if ir else []),
-                      "-I"+str(PROJECT/"native"),"-I"+str(sdk/"optix"/"include"),"-I"+str(sdk/"cuda"/"include")]
                 args=(ctypes.c_char_p * len(opts))(*[str.encode(s) for s in opts])
                 result=api.nvrtcCompileProgram(p,len(opts),args)
                 size=ctypes.c_size_t()
@@ -129,11 +164,65 @@ def compile_device(sdk,all_ptx=False):
                     text=ctypes.create_string_buffer(size.value)
                     checked(api.nvrtcGetPTX(p,text))
                     data=text.value
-                output=resources/OUTPUTS[source]
-                output.write_bytes(data)
-                print(f"Compiled {output} ({len(data):,} bytes{', PTX' if all_ptx and source=='pathtrace.cu' else ''})")
+                print(f"Compiled {source} {family or ''}{' fixed' if fixed else ''} ({len(data):,} bytes in {time.monotonic()-start:.1f}s)", flush=True)
+                compiled.append((slot, signature, data))
+                return data
             finally:
                 api.nvrtcDestroyProgram(ctypes.byref(p))
+
+        # A sky or post pack never pays for an interpreter at every scattering event. The
+        # programmable walkers are compiled by NVRTC here, but linked by the driver only on use.
+        def archive(parts):
+            return b"SGM1" + struct.pack("<I", len(parts)) + b"".join(
+                struct.pack("<I", len(code)) + code for code in parts)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            # Plain CUDA sources compile quickly and reject unqualified
+            # host functions that the OptiX builds allow. Check them
+            # before queueing all integrator specializations.
+            solver = pool.submit(compile_one, "sky_solver.cu")
+            other = {name: pool.submit(compile_one, name) for name in ("post.cu", "nrc.cu")}
+            outputs = {name: task.result() for name, task in other.items()}
+            solver.result()
+            families = (None,) if monolithic else ("MLT","RECONNECT","VCM","ADAPTIVE","BDPT","MANIFOLD","SPPM","CORE","QUERIES","FILM")
+            def source_for(family):
+                if family in (None, "QUERIES"):
+                    return "queries.cu"
+                if family in ("CORE", "MANIFOLD", "FILM"):
+                    return "camera.cu"
+                return "offline.cu"
+
+            pts = {(f, fixed): pool.submit(compile_one, source_for(f), f, fixed)
+                   for f in families for fixed in (True, False)}
+            live = [pool.submit(compile_one, source, None, fixed)
+                    for source in ("pathtrace.cu", "spectral_live.cu") for fixed in (True, False)]
+            # A plain CUDA solver shared by the game and the offline renderer. Put it in
+            # the live archive so a headless renderer can rebuild a captured sky too.
+            live.append(solver)
+            live.append(pool.submit(compile_one, "pathtrace.cu", "PREPARE", True))
+            # Spectral transport has its own walk. One programmable camera
+            # supplies stable guides and path starts for both spectral banks.
+            live.append(pool.submit(compile_one, "pathtrace.cu", "PRIMARY"))
+            # Separated refracted rays use scalar transport in both banks.
+            live.extend(pool.submit(compile_one, "spectral_live.cu", "TRANSMIT", fixed)
+                        for fixed in (True, False))
+            ready, pending = concurrent.futures.wait(
+                [*live, *pts.values()], return_when=concurrent.futures.FIRST_EXCEPTION)
+            for task in pending:
+                task.cancel()
+            for task in ready:
+                task.result()
+            outputs["pathtrace.cu"] = archive([task.result() for task in live])
+            outputs["offline.cu"] = archive([pts[f, fixed].result() for fixed in (True, False)
+                                              for f in ((None,) if monolithic else FAMILIES)])
+        if snapshot() != deps:
+            raise RuntimeError("Device sources changed during compilation. Run the build again.")
+        for slot, signature, data in compiled:
+            device_cache.write(slot, signature, data)
+        print(f"NVRTC: {len(hits)} cached, {len(compiled)} compiled", flush=True)
+        for source, data in outputs.items():
+            device_cache.replace(resources / OUTPUTS[source], data)
+        for obsolete in ("offline.ptx", "pathtrace.optixir"):
+            (resources / obsolete).unlink(missing_ok=True)
 
 
 if __name__=="__main__":
@@ -141,7 +230,20 @@ if __name__=="__main__":
     arg.add_argument("--sdk",type=Path,default=sgienv.deps()/"sdk")
     arg.add_argument("--prepare",action="store_true")
     arg.add_argument("--ptx",action="store_true",help="pathtrace.cu as PTX too, under the same name (measurements)")
+    arg.add_argument("--workers",type=int,default=3,choices=range(1,9),help="parallel NVRTC programs")
+    arg.add_argument("--monolithic",action="store_true",help="compile one offline module for A/B tests")
+    arg.add_argument("--rebuild",action="store_true",help="bypass the NVRTC cache and refresh its contents")
+    arg.add_argument("--audit-live",type=int,nargs="+",metavar="N",
+                     help="RGB walk diagnostics only: minimum linear peak, optional x y width height (bottom up)")
+    arg.add_argument("--audit-path",type=int,metavar="N",
+                     help="camera terms and Adaptive estimates: minimum absolute linear RGB component (small jobs only)")
     args=arg.parse_args()
+    if args.audit_path is not None and (args.monolithic or not 0<=args.audit_path<=1000000):
+        arg.error("expected a split build and a path threshold in [0, 1000000]")
+    if args.audit_live is not None:
+        a=args.audit_live
+        if len(a) not in (1,5) or any(not 0<=v<=1000000 for v in a) or not a[0] or (len(a)>1 and not min(a[3:])):
+            arg.error("expected a positive threshold and optional nonempty film region")
     cache=args.sdk.resolve()
     prepare(cache)
-    if not args.prepare: compile_device(cache,args.ptx)
+    if not args.prepare: compile_device(cache,args.ptx,args.workers,args.monolithic,args.rebuild,args.audit_live,args.audit_path)

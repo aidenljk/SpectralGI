@@ -14,6 +14,7 @@ final class PhotoMode {
     static void capture(MinecraftClient client) {
         if (client == null || client.world == null) return;
         try {
+            GraphicsBridge.loadIntegrators();
             OfflineSettings settings = Settings.offlineDefaults();
             int w = settings.width > 0 ? settings.width : client.getFramebuffer().viewportWidth;
             int h = settings.height > 0 ? settings.height : client.getFramebuffer().viewportHeight;

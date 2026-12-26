@@ -1,0 +1,5 @@
+spectralgi 1
+# Parallel brush marks on horizontal and vertical metal faces.
+# Choose the direction in world coordinates. A parallel normal keeps its isotropic lobe.
+roughness = mix(value,.47,metal)
+anisotropy = vec3(0,0,.92)

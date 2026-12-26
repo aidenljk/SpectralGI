@@ -1,0 +1,7 @@
+# A bank of fog burning off above sea level. Face +X between trees.
+# shot_s elapsed_s wind_x wind_z cover rain thunder local wet sun_az sun_el daylight moon density base_y scale g
+0        0          1.0    0.4    .41   0    0       0     .26  -10      4     .48      0    .034    65.0    6.2  .64
+2       15          1.5    0.6    .39   0    0       0     .23   -6      7     .73      0    .028    64.5    5.8  .67
+4       30          2.4    0.9    .35   0    0       0     .16    1     14    1         0    .014    63.5    4.0  .72
+6       44          3.0    1.6    .32   0    0       0     .10    7     21    1         0    .004    62.0    3.0  .73
+8       48          3.1    1.6    .32   0    0       0     .09    9     23    1         0    0       61.0    2.5  .73

@@ -1,0 +1,10 @@
+# Backlighting on a row of cutouts, then in a canopy. Use only the throwaway coast world.
+ridge|1800|tp @s 955.5 211 853.5 270 23;weather clear 10000;tick freeze|10
+leaves|1800|fill 949 209 841 966 218 864 air;fill 960 211 848 960 215 851 oak_leaves[persistent=true];fill 960 211 852 960 215 855 birch_leaves[persistent=true];fill 960 211 856 960 215 859 spruce_leaves[persistent=true];tp @s 954.5 211 854 270 -11|9
+sunlit|1800|tp @s 966.5 211 854 90 -11|6
+crown|4000|fill 949 209 841 966 218 864 air;tp @s 960.5 140 835.5 90 -32;spreadplayers 960 835 0 2 false @s;tp @s ~ ~ ~ 90 -32|9
+forest|5900|tp @s ~ ~ ~ 270 -12|6
+high|6100|tp @s 1736.5 70 1352.5 247 35|12
+waterline|1550|tp @s 1736.5 62.18 1352.5 270 5|6
+storm|6900|tick unfreeze;tp @s 1736.5 63.2 1352.5 248 10;weather thunder 10000|12
+restore|3400|weather clear 10000;tp @s 1060.5 66 824.5 278 13|5

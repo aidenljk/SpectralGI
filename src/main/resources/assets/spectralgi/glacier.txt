@@ -1,0 +1,22 @@
+Glacial ice, spectral attenuation and absorption
+
+Adapted from Matthew G. Cooper, Laurence C. Smith, Arno K. Rennermalm,
+Marco Tedesco, Rohi Muthyala, Sasha Z. Leidman, Samiah E. Moustafa and
+Jessica V. Fayne (2021). University of California, Los Angeles, PANGAEA.
+Optical attenuation coefficients of glacier ice, West Greenland.
+Layer A, 12-77 cm, Table A2 https://doi.org/10.1594/PANGAEA.930270
+Layer B, 53-124 cm, Table A1 https://doi.org/10.1594/PANGAEA.913508
+Collection https://doi.org/10.1594/PANGAEA.930278
+Article https://doi.org/10.5194/tc-15-1931-2021
+
+These two data sets are available under Creative Commons Attribution 4.0
+International https://creativecommons.org/licenses/by/4.0/
+
+Changes by SpectralGI
+The 1 nm data from 360 nm onward have been transformed to attenuation
+and a fitted two-flux scattering coefficient. From 601 through 700 nm
+the deeper model combines a constant scattering coefficient with the
+near-surface absorption curve. Values above 700 nm use the last knot.
+These models control how spatially scattered light is shared between
+opposite faces. Application to packed and blue ice is an approximation.
+No endorsement by the original authors or data provider is implied.

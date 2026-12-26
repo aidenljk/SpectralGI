@@ -1,0 +1,5 @@
+spectralgi 1
+# A print look in display-linear space. Raw beauty and scene lighting stay unchanged.
+let y = luma(value)
+let tone = mix(vec3(.92,1,1.12),vec3(1.1,1,.89),smoothstep(.04,.7,y))
+post = mix(vec3(.006,.008,.014),value*tone,.988)

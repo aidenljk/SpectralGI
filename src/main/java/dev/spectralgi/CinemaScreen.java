@@ -1,5 +1,6 @@
 package dev.spectralgi;
 
+import dev.spectralgi.api.CameraTrack;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -19,7 +20,7 @@ final class CinemaScreen extends Screen {
     private final Screen parent;
 
     CinemaScreen(Screen parent) {
-        super(dev.spectralgi.Lang.text("spectralgi.cinema.title"));
+        super(Lang.text("spectralgi.cinema.title"));
         this.parent = parent;
     }
 
@@ -27,21 +28,34 @@ final class CinemaScreen extends Screen {
         try {
             if (Cinema.recording()) {
                 Path done = Cinema.stopRecording();
-                if (client.player != null) client.player.sendMessage(dev.spectralgi.Lang.text("spectralgi.cinema.saved", String.valueOf(done)), false);
+                if (client.player != null) client.player.sendMessage(Lang.text("spectralgi.cinema.saved", String.valueOf(done)), false);
             } else {
                 OfflineSettings s = Settings.offlineDefaults();
                 Cinema.startRecording(s.giRange, client.getFramebuffer().viewportWidth, client.getFramebuffer().viewportHeight);
-                if (client.player != null) client.player.sendMessage(dev.spectralgi.Lang.text("spectralgi.cinema.recording", 0), true);
+                if (client.player != null) client.player.sendMessage(Lang.text("spectralgi.cinema.recording", 0), true);
             }
         } catch (IOException | RuntimeException e) {
-            SpectralClient.LOG.warn("Recording toggle failed", e);
+            reportFailure(client,e);
+        }
+    }
+
+    static void reportFailure(MinecraftClient client, Exception failure) {
+        SpectralClient.LOG.warn("Recording failed", failure);
+        if (client.player != null) {
+            Text message = failure instanceof Cinema.InterruptedCapture e
+                    ? Lang.text("spectralgi.cinema.interrupted",e.saved.toString())
+                    : Lang.text("spectralgi.cinema.failure",String.valueOf(failure.getMessage()));
+            client.player.sendMessage(message,false);
         }
     }
 
     static Path latestRecording() {
         if (!Files.isDirectory(Cinema.RECORDINGS)) return null;
         try (Stream<Path> dirs = Files.list(Cinema.RECORDINGS)) {
-            return dirs.filter(Files::isDirectory).max(Comparator.naturalOrder()).orElse(null);
+            return dirs.filter(Files::isDirectory)
+                    .filter(dir -> !dir.getFileName().toString().startsWith(RecordingWriter.PREFIX))
+                    .filter(dir -> Files.isRegularFile(dir.resolve("base.sgscene")))
+                    .max(Comparator.naturalOrder()).orElse(null);
         } catch (IOException e) {
             return null;
         }
@@ -50,12 +64,12 @@ final class CinemaScreen extends Screen {
     @Override
     protected void init() {
         int w = 220, x = width / 2 - w / 2, y = height / 2 - 60;
-        addDrawableChild(ButtonWidget.builder(Text.translatable(Cinema.recording() ? "spectralgi.cinema.stop" : "spectralgi.cinema.record"),
+        addDrawableChild(ButtonWidget.builder(Lang.text(Cinema.recording() ? "spectralgi.cinema.stop" : "spectralgi.cinema.record"),
                 b -> { toggleRecording(client); clearAndInit(); }).dimensions(x, y, w, 20).build());
-        addDrawableChild(ButtonWidget.builder(dev.spectralgi.Lang.text("spectralgi.cinema.key"), b -> addKeyframe()).dimensions(x, y + 24, w, 20).build());
-        addDrawableChild(ButtonWidget.builder(dev.spectralgi.Lang.text("spectralgi.cinema.clear"), b -> clearKeyframes()).dimensions(x, y + 48, w, 20).build());
-        addDrawableChild(ButtonWidget.builder(dev.spectralgi.Lang.text("spectralgi.cinema.render"), b -> queueRender()).dimensions(x, y + 72, w, 20).build());
-        addDrawableChild(ButtonWidget.builder(dev.spectralgi.Lang.text("spectralgi.queue.open"), b -> client.setScreen(new RenderQueueScreen(this))).dimensions(x, y + 96, w, 20).build());
+        addDrawableChild(ButtonWidget.builder(Lang.text("spectralgi.cinema.key"), b -> addKeyframe()).dimensions(x, y + 24, w, 20).build());
+        addDrawableChild(ButtonWidget.builder(Lang.text("spectralgi.cinema.clear"), b -> clearKeyframes()).dimensions(x, y + 48, w, 20).build());
+        addDrawableChild(ButtonWidget.builder(Lang.text("spectralgi.cinema.render"), b -> queueRender()).dimensions(x, y + 72, w, 20).build());
+        addDrawableChild(ButtonWidget.builder(Lang.text("spectralgi.queue.open"), b -> client.setScreen(new RenderQueueScreen(this))).dimensions(x, y + 96, w, 20).build());
         addDrawableChild(ButtonWidget.builder(ScreenTexts.DONE, b -> close()).dimensions(x, y + 128, w, 20).build());
     }
 
@@ -64,12 +78,13 @@ final class CinemaScreen extends Screen {
         Path rec = latestRecording();
         if (rec == null || client.player == null) return;
         try {
-            List<Cinema.Keyframe> keys = new ArrayList<>(Cinema.readTrack(rec));
-            float time = keys.isEmpty() ? 0f : keys.get(keys.size() - 1).time() + 2f;
+            CameraTrack track = Cinema.readTrack(rec);
+            List<CameraTrack.Key> keys = new ArrayList<>(track.keys());
+            double time = keys.isEmpty() ? 0 : track.duration() + 2;
             var cam = client.gameRenderer.getCamera();
             var pos = cam.getPos();
-            keys.add(new Cinema.Keyframe(time, pos.x, pos.y, pos.z, cam.getYaw(), cam.getPitch(), client.options.getFov().getValue()));
-            Cinema.writeTrack(rec, keys);
+            keys.add(new CameraTrack.Key(time, pos.x, pos.y, pos.z, cam.getYaw(), cam.getPitch(), client.options.getFov().getValue()));
+            Cinema.writeTrack(rec, new CameraTrack(track.curve(), keys));
         } catch (IOException e) {
             SpectralClient.LOG.warn("Keyframe failed", e);
         }
@@ -85,10 +100,10 @@ final class CinemaScreen extends Screen {
         Path rec = latestRecording();
         if (rec == null) return;
         RenderQueue.Job job = new RenderQueue.Job();
-        job.id = "cinema-" + rec.getFileName();
+        job.id = RenderQueue.uniqueId(RenderQueue.safeId("cinema-" + rec.getFileName()));
         job.type = "cinema"; job.scene = rec;
-        job.settings = Settings.offlineDefaults();
-        if (job.settings.denoiser == OfflineSettings.Denoiser.OIDN) job.settings.denoiser = OfflineSettings.Denoiser.OPTIX_TEMPORAL;
+        job.settings = Settings.movieDefaults();
+        GraphicsBridge.loadIntegrators();
         RenderQueue.add(job);
     }
 
@@ -98,7 +113,7 @@ final class CinemaScreen extends Screen {
         context.drawCenteredTextWithShadow(textRenderer, title, width / 2, height / 2 - 84, 0xFFFFFF);
         Path rec = latestRecording();
         String info = rec == null ? "-" : rec.getFileName().toString();
-        try { if (rec != null) info = Lang.get("spectralgi.cinema.keyframes", info, Cinema.readTrack(rec).size()); } catch (IOException ignored) {}
+        try { if (rec != null) info = Lang.get("spectralgi.cinema.keyframes", info, Cinema.readTrack(rec).keys().size()); } catch (IOException ignored) {}
         context.drawCenteredTextWithShadow(textRenderer, Text.literal(info), width / 2, height / 2 - 72, 0xA0A0A0);
     }
 

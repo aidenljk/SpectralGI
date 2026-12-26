@@ -1,0 +1,9 @@
+{
+  "schemaVersion": 1,
+  "id": "prism_path",
+  "version": "1.0.0",
+  "name": "Prism Path",
+  "environment": "client",
+  "entrypoints": { "spectralgi:integrator": ["example.PrismPath"] },
+  "depends": { "spectralgi": ">=0.5.0", "java": ">=21" }
+}

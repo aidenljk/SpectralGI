@@ -108,22 +108,32 @@ def take(game, name):
     script = Path(name) if Path(name).suffix == ".shot" else SHOTS / f"{name}.shot"
     name = script.stem
     control = game / "control"
-    for old in (control / "done" / f"{name}.shot", control / "done" / f"{name}.shot.rejected"):
+    outcomes = {kind: control / "done" / f"{name}.shot{suffix}"
+                for kind, suffix in (("complete", ""), ("rejected", ".rejected"), ("failed", ".failed"))}
+    for old in outcomes.values():
         old.unlink(missing_ok=True)
     (control / "inbox").mkdir(exist_ok=True)
     pending = control / "inbox" / f"{name}.shot.tmp"
     shutil.copyfile(script, pending)
     pending.replace(control / "inbox" / f"{name}.shot")          # the director never sees half a script
     for _ in range(1800):
-        if (control / "done" / f"{name}.shot").exists() or (control / "done" / f"{name}.shot.rejected").exists():
+        outcome = next((kind for kind, marker in outcomes.items() if marker.exists()), None)
+        if outcome:
             break
         time.sleep(.5)
     else:
         raise SystemExit(f"{name}: no result after 15 minutes")
+    if outcome != "complete":
+        raise SystemExit(f"{name}: shot {outcome}, see control/film.log")
+    for raw in outcomes["complete"].read_text(encoding="utf-8-sig").splitlines():
+        fields = raw.split()
+        if len(fields) >= 2 and fields[0] == "name":
+            name = fields[1]
     lines = [l for l in (control / "film.log").read_text(encoding="utf-8", errors="replace").splitlines() if f" {name}: " in l or "rejected" in l or "failed" in l]
     print("\n".join(l[:300] for l in lines[-3:]))
     video = control / "out" / name / f"{name}.mkv"
-    if video.exists():
+    summary = video.with_name("summary.txt").read_text(encoding="utf-8")
+    if "ffmpeg_exit=0" in summary and video.exists():
         frames = int(cut.run([cut.FFPROBE, "-v", "error", "-count_packets", "-select_streams", "v:0", "-show_entries", "stream=nb_read_packets",
                               "-of", "csv=p=0", video]).stdout.decode().strip().strip(","))
         step = max(1, (frames - 1) // 7)

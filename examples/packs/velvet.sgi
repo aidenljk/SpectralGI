@@ -1,0 +1,4 @@
+spectralgi 1
+# Let fibre coverage follow a soft two-pixel nap across existing wool.
+# value is zero on other surfaces. No spectral dispatch is required.
+sheen = saturate(value * (1.05 + .21 * sin(8 * pi * (position.x + position.z + .2 * position.y))))

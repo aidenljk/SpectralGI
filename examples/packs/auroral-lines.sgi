@@ -1,0 +1,18 @@
+spectralgi 1
+# Green arc, lower violet edge and red upper curtain.
+let night = smoothstep(0,-.20,sun.y)
+let az = normalize(dir*vec3(1,0.092,1))
+let arc = .145+.43*noise(dir*3+time*.024)
+let h = dir.y-arc
+let strands = noise(az*112 + time*.097)*noise(dir*13)
+let intensity = .06+strands
+let lower = smoothstep(-.018,.035,h)
+let layers = exp(-abs(h-vec3(0.23,0.078,0.032))*vec3(7,12,42))
+airglow = lower*layers*night*intensity*vec3(0.044,0.175,0.153)
+let red = exp(-pow((lambda-630)/3.2,2))
+let green = exp(-pow((lambda-557.7)/3.2,2))
+let violet = exp(-pow((lambda-427.8)/3.2,2))
+# An artistic broad blue shoulder softens the yellow-green band.
+let cyan = exp(-pow((lambda-475)/8,2))
+sky_bands = vec3(red,green+.125*cyan,violet)
+wavelength = .65*red + green + .44*violet+.14*cyan

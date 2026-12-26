@@ -17,14 +17,13 @@ foreach ($line in Get-Content -LiteralPath $List) {
     $opts = if ($f.Count -gt 3) { $f[3].Split(';') | Where-Object { $_ } } else { @() }
     if (Get-Process java, javaw -ErrorAction SilentlyContinue) { "$id skipped: a game is running"; continue }
     Install-SgiJar $jar $SgiQaGame
-    $envs = @{}
-    if ($f.Count -gt 4 -and $f[4]) { foreach ($kv in $f[4].Split(';')) { $p = $kv.Split('='); $envs[$p[0]] = [Environment]::GetEnvironmentVariable($p[0]); [Environment]::SetEnvironmentVariable($p[0], $p[1]) } }
     $cap = Join-Path $Out $id
     if (Test-Path -LiteralPath $cap) { Remove-Item -Recurse -Force -LiteralPath $cap }
     $jvm = @("-Dspectralgi.qaView=$view", '-Dspectralgi.qaWorldTime=3400', '-Dspectralgi.qaBurst=40') + $opts
     $jvmText = ($jvm | ForEach-Object { "'$_'" }) -join ','
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "& '$launch' -Qa -Frames 300 -Width 2560 -Height 1600 -GameDirectory '$SgiQaGame' -CaptureDir '$cap' -JvmOption @($jvmText)" *> "$cap.log"
-    foreach ($k in $envs.Keys) { [Environment]::SetEnvironmentVariable($k, $envs[$k]) }
+    Invoke-SgiTestCase $f[4] {
+        powershell -NoProfile -ExecutionPolicy Bypass -Command "& '$launch' -Qa -Frames 300 -Width 2560 -Height 1600 -GameDirectory '$SgiQaGame' -CaptureDir '$cap' -JvmOption @($jvmText)" *> "$cap.log"
+    }
     $s = Get-Content "$cap\summary.txt" -TotalCount 1 -ErrorAction SilentlyContinue
     "{0}: {1}" -f $id, ($s -replace '.*internal=', 'internal=' -replace ' transfer.*optix_p50', ' optix_p50' -replace ' optix_p95.*', '')
 }

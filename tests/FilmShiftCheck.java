@@ -1,5 +1,5 @@
 import dev.spectralgi.NativeBridge;
-import java.lang.reflect.Method;
+import dev.spectralgi.SceneSnapshot;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Path;
@@ -13,7 +13,7 @@ import java.util.Locale;
  *   misaligned: shifted[x]  vs unshifted[x]
  *   noise:      unshifted (seed 2)[x] vs unshifted[x]
  * PASS when aligned is within 15% of the noise floor and misaligned is clearly above it, for both shift directions.
- * java --enable-native-access=ALL-UNNAMED -cp <jar> FilmShiftCheck.java <scene.sgscene> ['-Dpasses=64']
+ * java --enable-native-access=ALL-UNNAMED -cp <jar> '-Dpasses=64' FilmShiftCheck.java <scene.sgscene>
  */
 public final class FilmShiftCheck {
     static final int W = 320, H = 180;
@@ -54,12 +54,9 @@ public final class FilmShiftCheck {
         NativeBridge.load();
         boolean pass = true;
         try {
-            Class<?> sc = Class.forName("dev.spectralgi.SceneSnapshot");
-            Method load = sc.getDeclaredMethod("load", Path.class); load.setAccessible(true);
-            Object snap = load.invoke(null, Path.of(a[0]));
-            Method upload = sc.getDeclaredMethod("upload"); upload.setAccessible(true);
-            upload.invoke(snap);
-            float[] cam = ((float[]) sc.getField("camera").get(snap)).clone();
+            SceneSnapshot snap = SceneSnapshot.load(Path.of(a[0]));
+            snap.uploadOffline();
+            float[] cam = snap.camera.clone();
             cam[13] = (float) W / H;
             for (int integrator : new int[]{0, 2}) {
                 String name = integrator == 0 ? "PT  " : "BDPT";

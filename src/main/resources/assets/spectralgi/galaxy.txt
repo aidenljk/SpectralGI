@@ -1,0 +1,27 @@
+Diffuse starlight for SpectralGI (galaxy.bin)
+
+Source of the relative directional distribution
+NASA's Scientific Visualization Studio, Ernie Wright, Deep Star Maps
+2020, visualization 4851. Equatorial J2000 four-kilopixel radiance grid.
+https://science.nasa.gov/svs/deep-star-maps-2020/
+
+The visualization uses Hipparcos-2, Tycho-2 and Gaia Data Release 2
+with auxiliary stellar catalogues. See the NASA entry for its full
+source list. Gaia is an ESA mission. Gaia data were processed by the
+Gaia Data Processing and Analysis Consortium (DPAC), funded by national
+institutions participating in the Gaia Multilateral Agreement.
+
+Changes by SpectralGI contributors
+  - Estimate the angular distribution of the unresolved background with
+    a trimmed mean, annular outlier rejection and spherical filtering.
+  - Normalize its energy to a sky average of 76.6 S10. This is a model
+    of the diffuse component. The input has clipped stellar peaks and
+    artist-adjusted colours. It is not a calibrated radiometric survey.
+  - Store fourth roots of the intensities in a compact three-channel
+    table. The separate bright catalogue is not in this file.
+
+For the input digest, estimator and exact layout see tools/spectrum/galaxy.py.
+For the sky brightness scale see C. R. Benn and S. L. Ellison, La Palma
+Night-Sky Brightness, sections 1.1 to 1.3 and Table 2.
+https://www.ing.iac.es/Astronomy/observing/conditions/skybr/skybr.html
+No endorsement by NASA, ESA or the data contributors is implied.

@@ -1,0 +1,7 @@
+spectralgi 1
+# Tungsten filaments at 2600 K for warm and neutral lamps.
+# Keep the original spectral shape for saturated blue lamps such as soul fire.
+let filament = smoothstep(-.25, -.03, albedo.x - albedo.z) * source.z
+illuminant = mix(value, blackbody(2600), filament)
+# Spend more samples on lamps as night falls. Every active strategy retains support.
+lights = mix(value, vec3(.1,.17,.73), smoothstep(.12,-.06,sun.y))

@@ -3,8 +3,9 @@ package dev.spectralgi.mixin;
 import dev.spectralgi.Scene;
 import dev.spectralgi.SpectralClient;
 import net.minecraft.client.render.*;
-import net.minecraft.client.render.chunk.ChunkBuilder;
 import net.minecraft.client.world.ClientWorld;
+import net.minecraft.particle.ParticleEffect;
+import net.minecraft.particle.ParticleTypes;
 import org.joml.Matrix4f;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Invoker;
@@ -19,7 +20,10 @@ abstract class WorldMixin {
     protected abstract void spectralgi$drawLayer(RenderLayer layer,double x,double y,double z,
                                                 Matrix4f view,Matrix4f projection);
     @Inject(method = "method_3244", at = @At("HEAD"), remap = false)
-    private void spectralgi$world(ClientWorld world, CallbackInfo ci) { Scene.clear(); }
+    private void spectralgi$world(ClientWorld world, CallbackInfo ci) {
+        dev.spectralgi.SpectralClient.finishRecording();
+        Scene.clear();
+    }
 
     @Inject(method = "method_3279", at = @At("HEAD"), remap = false)
     private void spectralgi$reload(CallbackInfo ci) { Scene.clear(); }
@@ -42,6 +46,28 @@ abstract class WorldMixin {
                 spectralgi$drawLayer(RenderLayer.getTranslucent(),eye.x,eye.y,eye.z,view,projection));
     }
 
+    @Inject(method = "method_22714", at = @At("HEAD"), cancellable = true, remap = false)
+    private void spectralgi$precipitation(CallbackInfo ci) {
+        if (SpectralClient.customPrecipitation()) ci.cancel();
+    }
+
+    // Keep the game's rain audio and steam on hot surfaces. Only suppress the blue splash
+    // sprites from tickRainSplashing when the tracer is already drawing impacts.
+    @Redirect(method = "method_22713", at = @At(value = "INVOKE", remap = false,
+            target = "Lnet/minecraft/class_638;method_8406(Lnet/minecraft/class_2394;DDDDDD)V"),
+            remap = false, require = 0)
+    private void spectralgi$splash(ClientWorld world, ParticleEffect effect,
+                                    double x, double y, double z, double vx, double vy, double vz) {
+        if (effect != ParticleTypes.RAIN || !SpectralClient.customPrecipitation())
+            world.addParticle(effect, x, y, z, vx, vy, vz);
+    }
+
+    // Only suppress the later vanilla cloud pass after a successful traced composite in this frame.
+    @Inject(method = "method_3259", at = @At("HEAD"), cancellable = true, remap = false)
+    private void spectralgi$clouds(CallbackInfo ci) {
+        if (SpectralClient.customSky()) ci.cancel();
+    }
+
     // Vanilla's celestial bodies: push, Y(-90), X(sky angle x 360), sun / moon / stars. The traced sun's path is tilted
     // towards +z (CameraFrame.sunTilt): the same world-space rotation about x goes in front of the Y(-90) rotation
     // (4th MatrixStack.multiply of renderSky), so the sun disc, moon and stars move with it.
@@ -58,11 +84,5 @@ abstract class WorldMixin {
     private void spectralgi$tracedEntity(net.minecraft.entity.Entity entity, double x, double y, double z, float tickDelta,
             net.minecraft.client.util.math.MatrixStack matrices, VertexConsumerProvider consumers, CallbackInfo ci) {
         if (SpectralClient.entityTraced(entity)) ci.cancel();
-    }
-
-    @Redirect(method = "method_3251", at = @At(value = "INVOKE",
-            target = "Lnet/minecraft/class_846$class_849;method_3641(Lnet/minecraft/class_1921;)Z"), remap = false)
-    private boolean spectralgi$skipTracedTranslucency(ChunkBuilder.ChunkData data, RenderLayer layer) {
-        return data.isEmpty(layer) || (layer == RenderLayer.getTranslucent() && SpectralClient.traced(data));
     }
 }

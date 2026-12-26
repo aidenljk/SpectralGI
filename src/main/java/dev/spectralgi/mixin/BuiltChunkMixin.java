@@ -19,6 +19,6 @@ abstract class BuiltChunkMixin {
 
     @Inject(method = "method_3675", at = @At("HEAD"), remap = false)
     private void spectralgi$evict(CallbackInfo ci) {
-        Scene.publish(spectralgi$epoch, ((ChunkBuilder.BuiltChunk)(Object)this).getOrigin(), null);
+        Scene.unload(spectralgi$epoch, ((ChunkBuilder.BuiltChunk)(Object)this).getOrigin());
     }
 }

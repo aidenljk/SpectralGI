@@ -1,5 +1,8 @@
 package dev.spectralgi;
 
+import dev.spectralgi.api.Lens;
+import dev.spectralgi.api.Shutter;
+import dev.spectralgi.api.RayScene;
 import java.util.Properties;
 
 /**
@@ -26,7 +29,13 @@ public final class OfflineSettings {
      *  5 all path traced without caustic merging; 0 = adaptive. */
     int adaptiveForce = 0;
     Integrator integrator = Integrator.PATH;
+    // A local integrator extension overrides the native choices without changing
+    // them, so switching back restores the user's previous estimator.
+    String provider = "";
+    boolean external() { return !provider.isEmpty(); }
     Denoiser denoiser = Denoiser.OIDN;
+    // Defaults screen only. A queued job has one definite denoiser.
+    Denoiser movieDenoiser = Denoiser.OPTIX_TEMPORAL;
     Devices devices = Devices.GPU;
     boolean strict = true;              // unbiased reference estimator
     public int samples = 1024;                 // fixed sample budget per pixel (0 = until time / noise)
@@ -55,6 +64,7 @@ public final class OfflineSettings {
     int width = 0, height = 0;          // 0 = the display size at capture time
     int giRange = 8;                    // chunks of scene captured around the camera
     int seed = 1;
+    public Lens lens = Lens.PINHOLE;
     boolean exr = true, png = true;
     // Display of the PNGs (never the EXRs, which stay physical radiance), always at the capture's exposure: look = with
     // the light look of the real-time display (bloom of strong light, night look of weak light; Look), off (default) =
@@ -65,6 +75,8 @@ public final class OfflineSettings {
     String shaderPack = PACK_REALTIME;
     static final String PACK_REALTIME = "*";
     int fps = 30;                       // cinema
+    public Shutter shutter = Shutter.INSTANT;
+    public boolean interpolate;
 
     static OfflineSettings defaults() { return new OfflineSettings(); }
 
@@ -76,25 +88,57 @@ public final class OfflineSettings {
         return s;
     }
 
-    /** Layout read by NativeBridge.offlineBegin (host.cpp). */
-    /** cameraMedium: material word of the medium the camera starts in (0 air). Strict mode never caps bounces. */
-    float[] toNative(int cameraMedium) {
+    /**
+     * Builds a fresh argument block for {@link NativeBridge#offlineBegin} in this version.
+     * Persist settings through properties, as the native layout may change between releases.
+     * @param cameraMedium packed material word from the scene, or zero for air
+     */
+    public float[] toNative(int cameraMedium) { return toNative(cameraMedium, lens.focus()); }
+
+    float[] toNative(int cameraMedium, float previousFocus) {
+        float[] path = pathSettings(cameraMedium);
+        if (!lens.enabled()) return path;
+        float[] out = java.util.Arrays.copyOf(path, 34);
+        out[27] = lens.focus();
+        out[28] = lens.fNumber();
+        out[29] = lens.sensorWidth();
+        out[30] = lens.blades();
+        out[31] = lens.bladeAngle();
+        out[32] = lens.squeeze();
+        out[33] = previousFocus;
+        return out;
+    }
+
+    RayScene.Options rayOptions() {
+        return new RayScene.Options(dispersion, waterDispersion, volumes, fogDensity,
+                fogHeight, fogFalloff, fogAnisotropy, waterTurbidity);
+    }
+
+    private float[] pathSettings(int cameraMedium) {
         // Adaptive runs its own configuration: plain light sampling, no branching, no manifold sampling, no clamp,
         // no bounce cap (its path-tracing candidate is the guided unbiased tracer).
         if (adaptive)
             return new float[]{0, rrDepth, 1, 1, 0, splitBudget, dispersion ? 1 : 0, waterDispersion ? 1 : 0, volumes ? 1 : 0, 1,
                     fogDensity, fogHeight, fogFalloff, fogAnisotropy, waterTurbidity, filterRadius, 0, seed,
                     ADAPTIVE_ID, mergeRadius, mergeAlpha, largeStep, 0, cameraMedium & 0xFFFF, cameraMedium >>> 16,
-                    adaptiveMode()};
+                    adaptiveMode(), devices == Devices.CPU ? 1 : 0};
         return new float[]{strict ? 0 : maxDepth, rrDepth, lightSamples, integrator == Integrator.BRANCHED ? Math.max(2, bsdfSplits) : bsdfSplits,
                 integrator == Integrator.BRANCHED ? Math.max(1, splitDepth) : splitDepth, splitBudget,
                 dispersion ? 1 : 0, waterDispersion ? 1 : 0, volumes ? 1 : 0, strict ? 1 : 0,
                 fogDensity, fogHeight, fogFalloff, fogAnisotropy, waterTurbidity, filterRadius, strict ? 0 : clampRadiance, seed,
-                integrator.ordinal(), mergeRadius, mergeAlpha, largeStep, manifold ? 1 : 0, cameraMedium & 0xFFFF, cameraMedium >>> 16, 0};
+                integrator.ordinal(), mergeRadius, mergeAlpha, largeStep, manifold ? 1 : 0, cameraMedium & 0xFFFF, cameraMedium >>> 16, 0, devices == Devices.CPU ? 1 : 0};
     }
 
     private int adaptiveMode() {
         return adaptiveForce >= 2 && adaptiveForce <= 5 ? adaptiveForce : adaptiveMerging ? 1 : 0;
+    }
+
+    // Adaptive requests strict native paths regardless of the manual preset.
+    // In automatic connection-only mode, keep samples disjoint from draws
+    // used to train the inherited proposal. Forced modes start cold.
+    // CPU-only Adaptive runs the ordinary unguided path tracer.
+    boolean freshCinemaStreams() {
+        return !external() && devices != Devices.CPU && adaptive && adaptiveMode() == 0;
     }
 
     boolean usesAdaptiveMerging() {
@@ -108,6 +152,7 @@ public final class OfflineSettings {
      * consistent; a radiance clamp makes any of them biased. Denoised outputs are never ground truth.
      */
     String estimatorKey() {
+        if (external()) return "external";
         if (adaptive) return usesAdaptiveMerging() ? "consistent" : "unbiased";
         if (!strict && (clampRadiance > 0 || maxDepth > 0)) return "biased";      // clamp or bounce cap: truncated estimate
         return switch (integrator) {
@@ -119,6 +164,7 @@ public final class OfflineSettings {
     /** Readable class; "unbiased" is relative to the scene model (see the manifest's model and subsampled lines). */
     String estimator() {
         return switch (estimatorKey()) {
+            case "external" -> "extension-defined (" + provider + ")";
             case "unbiased" -> "unbiased (relative to the scene model)";
             case "unbiased_fast" -> "unbiased (relative to the scene model; non-strict options)";
             case "consistent" -> "consistent (biased for finite samples)";
@@ -129,6 +175,7 @@ public final class OfflineSettings {
     Properties save() {
         Properties p = new Properties();
         p.setProperty("mode", adaptive ? "ADAPTIVE" : "MANUAL"); p.setProperty("adaptiveMerging", "" + adaptiveMerging);
+        if (external()) p.setProperty("photoIntegrator", provider);
         if (adaptiveForce != 0) p.setProperty("adaptiveForce", "" + adaptiveForce);
         p.setProperty("integrator", integrator.name()); p.setProperty("denoiser", denoiser.name()); p.setProperty("devices", devices.name());
         p.setProperty("strict", "" + strict); p.setProperty("samples", "" + samples); p.setProperty("timeLimit", "" + timeLimit);
@@ -141,8 +188,19 @@ public final class OfflineSettings {
         p.setProperty("filterRadius", "" + filterRadius); p.setProperty("clampRadiance", "" + clampRadiance);
         p.setProperty("mergeRadius", "" + mergeRadius); p.setProperty("mergeAlpha", "" + mergeAlpha); p.setProperty("largeStep", "" + largeStep);
         p.setProperty("width", "" + width); p.setProperty("height", "" + height); p.setProperty("giRange", "" + giRange);
+        p.setProperty("shutterAngle", Double.toString(shutter.angle()));
+        p.setProperty("timeSamples", Integer.toString(shutter.samples()));
+        p.setProperty("interpolate", Boolean.toString(interpolate));
         p.setProperty("seed", "" + seed); p.setProperty("exr", "" + exr); p.setProperty("png", "" + png); p.setProperty("fps", "" + fps);
         p.setProperty("look", "" + look); p.setProperty("shaderPack", shaderPack);
+        if (!lens.equals(Lens.PINHOLE)) {
+            p.setProperty("focusDistance", "" + lens.focus());
+            p.setProperty("fNumber", "" + lens.fNumber());
+            p.setProperty("sensorWidth", "" + lens.sensorWidth());
+            p.setProperty("apertureBlades", "" + lens.blades());
+            p.setProperty("bladeAngle", "" + lens.bladeAngle());
+            p.setProperty("squeeze", "" + lens.squeeze());
+        }
         return p;
     }
 
@@ -156,6 +214,7 @@ public final class OfflineSettings {
         // Files from before the mode existed keep what they were set up with: their integrator, by hand (turning old
         // path-tracing jobs into Adaptive ones made a re-render of an old job a different estimator under the same
         // name). New jobs get Adaptive from the defaults (photo()).
+        s.provider = p.getProperty("photoIntegrator", "");
         String mode = p.getProperty("mode");
         s.adaptive = mode != null && mode.equals("ADAPTIVE");
         s.adaptiveMerging = b(p, "adaptiveMerging", s.adaptiveMerging);
@@ -174,6 +233,13 @@ public final class OfflineSettings {
         s.width = i(p, "width", s.width); s.height = i(p, "height", s.height); s.giRange = i(p, "giRange", s.giRange);
         s.seed = i(p, "seed", s.seed); s.exr = b(p, "exr", s.exr); s.png = b(p, "png", s.png); s.fps = i(p, "fps", s.fps);
         s.look = b(p, "look", s.look);
+        double angle = Double.parseDouble(p.getProperty("shutterAngle","0"));
+        s.shutter = new Shutter(angle,i(p, "timeSamples", angle == 0 ? 1 : 9));
+        s.interpolate = b(p, "interpolate", s.shutter.active());
+        Lens base = Lens.PINHOLE;
+        s.lens = new Lens(f(p, "focusDistance", base.focus()), f(p, "fNumber", base.fNumber()),
+                f(p, "sensorWidth", base.sensorWidth()), i(p, "apertureBlades", base.blades()),
+                f(p, "bladeAngle", base.bladeAngle()), f(p, "squeeze", base.squeeze()));
         // files from before the per-job choice: shaderPack=true / false (the real-time pack / none)
         String pack = p.getProperty("shaderPack", s.shaderPack).trim();
         s.shaderPack = pack.equals("true") ? PACK_REALTIME : pack.equals("false") ? "" : pack;

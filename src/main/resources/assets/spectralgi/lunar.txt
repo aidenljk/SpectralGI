@@ -1,0 +1,30 @@
+Lunar surface and illumination data for SpectralGI
+
+lunar.bin is derived from NASA's CGI Moon Kit (SVS 4720).
+https://science.nasa.gov/svs/cgi-moon-kit/
+Visualization by Ernie Wright (USRA), scientist Noah Petro (NASA GSFC).
+Colour source credit NASA / GSFC / Arizona State University, LROC WAC
+Hapke normalized colour mosaic. Elevation credit NASA / GSFC / MIT,
+Lunar Orbiter Laser Altimeter (LOLA). Both instruments flew on the
+Lunar Reconnaissance Orbiter.
+
+The mod samples the 2025 4K colour map as a relative luminance field.
+The elevation grid at 16 samples per degree determines visibility
+from the observer and Sun. Seven lit phases store the square root of
+relative luminance times Lommel-Seeliger reflectance at a fixed view
+of the near side. The eighth phase is dark.
+See tools/spectrum/LunarData.java for the exact conversion and file hashes.
+The source is a visualization product with adjusted colours and filled
+polar regions. This asset is not a calibrated reflectance measurement.
+
+NASA media use guidelines
+https://www.nasa.gov/nasa-brand-center/images-and-media/
+
+Broadband illumination is based on C. E. Cramer, K. R. Lykke,
+J. T. Woodward and A. W. Smith (2013), Precise Measurement of Lunar
+Spectral Irradiance at Visible Wavelengths, NIST Journal of Research
+118, Table 1, https://doi.org/10.6028/jres.118.020
+The wavelength ratios use TSIS-1 HSRS v2. See daylight.txt for the
+data credits and licence. The night exposure and the assumed band
+shape belong to this renderer. No endorsement by NASA, NIST or the
+data contributors is implied.

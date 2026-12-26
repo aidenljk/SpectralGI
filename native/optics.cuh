@@ -6,7 +6,26 @@
 #include "cuda_host.h"      // CPU build of the shared headers (offline renderer workers)
 #define SG static inline
 #endif
+// The live walks benefit from folding optical calls into their callers.
+// Offline PTX shares large routines across eye and light paths. Inlining
+// them duplicates code, particularly in the mutation kernel.
+#if (defined(__CUDACC__) || defined(__CUDACC_RTC__)) && !defined(SPECTRALGI_RGB_WALK) && !defined(SPECTRALGI_PACKET)
+#define SG_OPTICAL static __device__ __noinline__
+#else
+#define SG_OPTICAL SG
+#endif
+// The fixed four-lane kernel is near a register threshold. Keep its
+// waterfall and sun-guide functions separate. The single-lane kernel
+// and the programmable walks save more state by expanding both.
+#if defined(SPECTRALGI_PACKET) && (defined(SG_TRANSMIT) || !defined(SG_FIXED_WALK))
+#define SG_WATER_CALL SG
+#elif defined(__CUDACC__) || defined(__CUDACC_RTC__)
+#define SG_WATER_CALL static __device__ __noinline__
+#else
+#define SG_WATER_CALL static inline
+#endif
 #include "shared.h"
+#include "srgb.h"
 constexpr float PI = 3.14159265358979323846f;
 using V = float3;
 SG V vec(float x,float y,float z) { return make_float3(x,y,z); }
@@ -30,7 +49,6 @@ SG F4 four(V a,float w) { return {a.x,a.y,a.z,w}; }
 SG V read3(const float* f) { return vec(f[0],f[1],f[2]); }
 SG V position(Vertex a) { return vec(a.x,a.y,a.z); }
 SG float luminance(V a) { return dot3(a,vec(.2126f,.7152f,.0722f)); }
-SG float srgbToLinear(float x) { return x*(x*(x*.305306f+.682171f)+.0125229f); }
 SG V linear(V c) { return vec(srgbToLinear(c.x),srgbToLinear(c.y),srgbToLinear(c.z)); }
 SG V rgb24(unsigned c) { return vec((c>>16)&255,(c>>8)&255,c&255)*(1.f/255.f); }
 
@@ -47,22 +65,88 @@ constexpr float LOOK_DARK_HI=.1f, LOOK_DARK_LO=.01f;          // scene mean: no 
 constexpr float LOOK_DIM_LO=.015f, LOOK_DIM_HI=.15f;           // display luminance: full night look below LO, none above HI
 SG V lookNightTint() { return vec(.82f,1.03f,1.28f); }           // luminance ~1
 SG float smooth01(float t) { t=sat(t); return t*t*(3.f-2.f*t); }
+#if !defined(__CUDACC__) && !defined(__CUDACC_RTC__)
+// High-sun camera white, measured on a horizontal 18% card in the
+// built-in atmosphere. The equal-energy observer remains the working
+// space for every path. Scale the display RGB primaries to the card's
+// luminance. Leave authored illuminants and custom sensors untouched.
+inline V daylightGains(const float* c,graphics::Mask stages) {
+    using namespace graphics;
+    constexpr Mask authored=bit(Sky)|bit(Key)|bit(Illuminant)|bit(Sensor)|bit(SkyBands);
+    if(c[C_OPTIONS]!=OPTION_TAG || !(int(c[C_OPTIONS+1]-OPTION_VERSION)&OPT_DAYLIGHT_BALANCE) ||
+       !(unsigned(c[C_FEATURES])&SKY_MODEL) || (stages&authored) || !(c[C_DAYLIGHT]>0.f)) return gray(1.f);
+    const V sun=vec(c[C_SUN],c[C_SUN+1],c[C_SUN+2]);
+    if(!(sun.y>0.f)) return gray(1.f);
+    const float elevation=sun.y/sqrtf(dot3(sun,sun));
+    // From 15 to 40 degrees. Preserve the color of sunset and twilight.
+    const float weight=smooth01((elevation-.258819f)/(.642788f-.258819f))*sat(c[C_DAYLIGHT]);
+    const V card=vec(.879f,1.f,.965f);
+    const float y=luminance(card);
+    return mix3(gray(1.f),vec(y/card.x,y,y/card.z),weight);
+}
+#endif
 // Strength of the night look for a scene of metered mean luminance (radiance units), before the per-pixel part.
 SG float lookNightScene(float mean,float night) {
     if(!(night>0.f) || !(mean>0.f)) return 0.f;
     return night*smooth01((log2f(LOOK_DARK_HI)-log2f(mean))*(1.f/(log2f(LOOK_DARK_HI)-log2f(LOOK_DARK_LO))));
 }
-// d: display-linear colour; scene: lookNightScene.
-SG V lookNight(V d,float scene) {
+// Only the celestial night profiles use radiometric starlight levels.
+// Fade through civil twilight. The input sun direction may be unnormalised.
+SG float nightFoot(const float* c) {
+    if(!(unsigned(c[C_FEATURES])&(LUNAR_PROFILE|STELLAR_SKY)) || !(c[C_SUN+1]<0.f)) return 0.f;
+    const float x=c[C_SUN], y=c[C_SUN+1], z=c[C_SUN+2];
+    return smooth01(-10.f*y/sqrtf(x*x+y*y+z*z));
+}
+// d: display-linear colour. Compress the very bottom of the response
+// before the film curve to retain faint terrain on an 8-bit monitor.
+// Add A*l/(l+b)/(1+l/c), fading out at the lamp threshold. A very
+// small b brings the first few photons up fast, but compresses an
+// unlit storm into a narrow grey band. The adapted curve keeps the
+// middle of that band and reserves more contrast on both sides.
+SG V lookNight(V d,float scene,float foot,float adaptedExposure=0.f) {
     if(!(scene>0.f)) return d;
     const float l=fmaxf(luminance(d),0.f);
     const float t=scene*(1.f-smooth01((l-LOOK_DIM_LO)*(1.f/(LOOK_DIM_HI-LOOK_DIM_LO))));
-    return mix3(d,lookNightTint()*l,t);
+    // The meter can lift moonlit snow clear of the dim display range.
+    // Extend the colour response in scene units, leaving the toe alone.
+    // Taper it for warm sources, high radiance and very bright pixels.
+    float colour=t;
+    if(adaptedExposure>0.f && foot>0.f && l>LOOK_DIM_LO && l<.5f) {
+        const float faint=smooth01((.014f-l/adaptedExposure)/.009f);
+        const float neutral=smooth01((.68f-(d.x-d.z)/l)/.44f);
+        const float shoulder=smooth01((.5f-l)/.34f);
+        colour+=(scene-t)*foot*faint*neutral*shoulder;
+    }
+    V dim=mix3(d,lookNightTint()*l,colour);
+    if(foot>0.f && t>0.f && l>0.f) {
+        const float amount=foot*t;
+        const float gain=adaptedExposure>0.f ?
+            1.f+amount*.060f/((l+.002f)*(1.f+l/.050f)) :
+            1.f+amount*.037f/((l+.00042f)*(1.f+l/.048f));
+        dim=dim*gain;
+    }
+    return dim;
 }
 // The part of a display-linear colour above the bloom threshold (keeps its hue).
-SG V lookExcess(V d,float threshold=LOOK_BLOOM_THRESHOLD) {
+SG V lookExcess(V d,float threshold=LOOK_BLOOM_THRESHOLD,float rolloff=0.f) {
     const float l=luminance(d);
-    return l>threshold?d*(1.f-threshold/l):gray(0.f);
+    if(!(l>threshold)) return gray(0.f);
+    const float e=l-threshold;
+    // Keep highlights out of the neighbouring shadows. The logarithmic response
+    // has unit slope at the threshold. It is applied only to the display image.
+    const float r=rolloff*(1.f/8.f);
+    return d*((r>0.f?log1pf(r*e)/r:e)/l);
+}
+// Precede the original display curve with a smooth shoulder. One shared RGB scale
+// holds hue instead of clipping the channels in sequence. The slope is 1 at white
+// and the tail remains strictly increasing for every finite highlight. No change
+// to exposure, the raw film, the denoiser or the colour sent to a pack.
+SG V filmShoulder(V d,float rolloff) {
+    const float peak=maximum(d);
+    if(rolloff<=0.f || !(peak>1.f)) return d;
+    const float t=log1pf((peak-1.f)*rolloff);
+    const float mapped=1.f+t/(rolloff*(1.f+.25f*t));
+    return d*(mapped/peak);
 }
 // Real time, where vanilla's sky shows (traced alpha 0) the traced sky is not on screen: only what is far above it
 // blooms there (sun, moon: thousands of times display white). The traced sky's bright horizon band crossed the
@@ -75,50 +159,60 @@ SG void lookBloomWeights(float bloom,float* eta) {
     for(int k=0;k<LOOK_LEVELS;++k) { eta[k]=w; sum+=w; w*=LOOK_BLOOM_DECAY; }
     for(int k=0;k<LOOK_LEVELS;++k) eta[k]*=bloom/sum;
 }
-// Histogram helpers (shared by the GPU passes and the CPU photo path): bin of a log2 luminance, a bin's level, and the
-// robust mean of the 45..97th percentile (counts may be centre-weighted). bright: level of the 99th percentile.
-SG int exposureBin(float ev) {
-    const int b=int((ev-EXPOSURE_EV_MIN)*(EXPOSURE_BINS/EXPOSURE_EV_SPAN));
-    return b<0?0:(b>EXPOSURE_BINS-1?EXPOSURE_BINS-1:b);
-}
-SG float exposureLevel(int i) { return EXPOSURE_EV_MIN+(i+.5f)*(EXPOSURE_EV_SPAN/EXPOSURE_BINS); }
-SG bool exposureMean(const unsigned* bins,float& average,float& bright) {
-    float total=0.f;
-    for(int i=0;i<EXPOSURE_BINS;++i) total+=float(bins[i]);
-    if(total<1.f) return false;
-    const float lo=.45f*total,hi=.97f*total,top=.99f*total;
-    float acc=0.f,sum=0.f,weight=0.f;
-    bright=EXPOSURE_EV_MIN;
-    for(int i=0;i<EXPOSURE_BINS;++i) {
-        const float c=float(bins[i]), a=fmaxf(acc,lo), b=fminf(acc+c,hi), level=exposureLevel(i);
-        if(b>a) { sum+=level*(b-a); weight+=b-a; }
-        if(acc<top) bright=level;
-        acc+=c;
-    }
-    if(weight<=0.f) return false;
-    average=sum/weight;
-    return true;
+SG float displayEncode(float film) {
+    return sat(film<=.0031308f?12.92f*film:1.055f*powf(film,1.f/2.4f)-.055f);
 }
 // Filmic shoulder (neutral white point) and sRGB encoding of a display-relative linear value.
 SG float filmEncode(float x) {
     x=fmaxf(0.f,x);
     const float film=sat((x*(2.51f*x+.03f))/(x*(2.43f*x+.59f)+.14f));
-    return sat(film<=.0031308f?12.92f*film:1.055f*powf(film,1.f/2.4f)-.055f);
+    return displayEncode(film);
 }
 SG V rgbaVertex(unsigned c) { return vec(c&255,(c>>8)&255,(c>>16)&255)*(1.f/255.f); }
 SG unsigned hash32(unsigned x) {
     x^=x>>16; x*=0x7feb352dU; x^=x>>15; x*=0x846ca68bU; return x^(x>>16);
 }
-SG float random01(unsigned& state) {
+SG unsigned randomWord(unsigned& state) {
     state=state*747796405u+2891336453u;
     unsigned x=((state>>((state>>28)+4))^state)*277803737u;
-    return ((x^(x>>22))>>8)*(1.f/16777216.f);
+    return x^(x>>22);
+}
+SG float random01(unsigned& state) {
+    return (randomWord(state)>>8)*(1.f/16777216.f);
+}
+// A negative primary-space mutation just below zero can round to
+// exactly one on subtraction. The sample domain is periodic and
+// half-open. Keep every dimension in it, including CDF inputs.
+SG float wrapSample(float v) {
+    const float u=v-floorf(v);
+    return u<1.f?u:0.f;
 }
 SG V cosineDirection(V n,unsigned& seed) {
     float r=sqrtf(random01(seed)),a=2.f*PI*random01(seed),s,c;
     sincosf(a,&s,&c);
     V t=unit(cross3(fabsf(n.y)<.9f?vec(0,1,0):vec(1,0,0),n));
     return t*(r*c)+cross3(n,t)*(r*s)+n*sqrtf(fmaxf(0.f,1.f-r*r));
+}
+// A collision just before a wall can round onto the wall, especially
+// far from the origin. Its next shadow ray then starts on the outside.
+// A surface has the same problem on a shared edge. Keep components
+// tangent to the hit face on the incoming side. Do this on every axis
+// at a phase vertex. Offsets along the normal are handled separately.
+SG float towardsOrigin(float v,float d,float t) {
+#if defined(__CUDACC__) || defined(__CUDACC_RTC__)
+    return d>0.f?__fmaf_rd(d,t,v):__fmaf_ru(d,t,v);
+#else
+    const double x=double(v)+double(d)*t;
+    const float p=float(x);
+    return (double(p)-x)*d>0.?std::nextafter(p,v):p;
+#endif
+}
+SG V onSegment(V o,V d,float t,V n=gray(0.f)) {
+    // The intersection distance may itself have rounded up one ulp.
+    const float inner=__uint_as_float(__float_as_uint(t)-(t>0.f));
+    return vec(n.x!=0.f?o.x+d.x*t:towardsOrigin(o.x,d.x,inner),
+               n.y!=0.f?o.y+d.y*t:towardsOrigin(o.y,d.y,inner),
+               n.z!=0.f?o.z+d.z*t:towardsOrigin(o.z,d.z,inner));
 }
 SG V offsetPoint(V p,V ng,V out) {
     // The sign always follows the outgoing geometric hemisphere, including TIR.
@@ -134,8 +228,12 @@ SG V stepAlong(V p,V ng,V dir) {
 SG unsigned kind(unsigned material) { return material&255u; }
 // Materials.classify("tinted_glass"): the only glass whose texture frame is kept (scene.cuh unpack).
 constexpr unsigned TINTED_GLASS=0x53505e02u;
-// Kinds: 0 opaque, 1 glass, 2 stained glass, 3 water, 4 cutout, 5 emissive, 6 ice, 7 thin film.
-SG bool dielectric(unsigned m) { unsigned k=kind(m); return (k>=1 && k<=3) || k==6; }
+// Kinds: 0 opaque, 1 glass, 2 stained glass, 3 water, 4 cutout, 5 emissive,
+// 6 ice, 7 thin film, 8 horizon, 9 diffusing solid, 10 foam, 11 airborne drop.
+// A liquid drop inherits the refractive index and absorption of water,
+// but has no biome, surface waves, pane contacts or planar sun proposal.
+SG bool waterIndexKind(unsigned m) { return kind(m)==3 || kind(m)==LIQUID_DROP; }
+SG bool dielectric(unsigned m) { unsigned k=kind(m); return (k>=1 && k<=3) || k==6 || k==LIQUID_DROP; }
 // Thin translucent films (slime, honey): Fresnel + colour filter, no refraction or medium.
 SG bool thinFilm(unsigned m) { return kind(m)==7; }
 SG bool transmissive(unsigned m) { return dielectric(m) || thinFilm(m); }
@@ -143,7 +241,7 @@ SG bool transmissive(unsigned m) { return dielectric(m) || thinFilm(m); }
 // Three representative wavelengths (red, green, blue). The water and crown-glass
 // indices are close together deliberately: a parallel slab exits parallel.
 SG float indexOf(unsigned m,int band) {
-    if(kind(m)==3) return band==0?1.3311f:band==2?1.3371f:1.3335f;
+    if(waterIndexKind(m)) return band==0?1.3311f:band==2?1.3371f:1.3335f;
     if(kind(m)==1 || kind(m)==2) return band==0?1.51432f:band==2?1.52238f:1.51852f;
     if(kind(m)==6) return band==0?1.3070f:band==2?1.3135f:1.3098f;
     return 1.f;
@@ -155,7 +253,7 @@ SG V waterAbsorption(unsigned m) {
     unsigned tint=m>>8;
     if(!tint) return a;
     V c=linear(rgb24(tint));
-    const V plains=vec(3.010f,1.704f,.2549f); // -log(linear(0x3F76E4))
+    const V plains=vec(3.00161824f,1.70835123f,.25383189f); // -log(linear(0x3F76E4))
     return vec(a.x*clampf(-logf(fmaxf(c.x,.002f))/plains.x,.35f,4.f),
                a.y*clampf(-logf(fmaxf(c.y,.002f))/plains.y,.35f,4.f),
                a.z*clampf(-logf(fmaxf(c.z,.002f))/plains.z,.35f,4.f));
@@ -164,6 +262,7 @@ SG V waterAbsorption(unsigned m) {
 SG V waterScattering() { return vec(.010f,.014f,.020f); }
 SG V extinction(unsigned m) {
     if(kind(m)==3) return waterAbsorption(m)+waterScattering();
+    if(kind(m)==LIQUID_DROP) return waterAbsorption(0);
     if(kind(m)==1) return vec(.008f,.003f,.005f);
     if(kind(m)==6) return vec(.060f,.025f,.010f);
     if(kind(m)==2) {
@@ -171,11 +270,6 @@ SG V extinction(unsigned m) {
         return vec(-logf(.15f+.845f*c.x),-logf(.15f+.845f*c.y),-logf(.15f+.845f*c.z));
     }
     return gray(0.f);
-}
-SG V beer(unsigned medium,float distance) {
-    if(!dielectric(medium)) return gray(1.f);
-    V a=extinction(medium)*(-distance);
-    return vec(expf(a.x),expf(a.y),expf(a.z));
 }
 struct Media { unsigned current, outer; };
 struct Boundary { unsigned from,to; Media next; };
@@ -212,9 +306,14 @@ SG Boundary boundary(Media m,unsigned material,bool geometricFront,unsigned cont
 // slabTangent returns tan(theta) for a given reach. reach is increasing and concave in tan(theta),
 // so Newton's method from the chord converges monotonically.
 SG float slabTangent(float reach,float air,float thick,float n) {
-    float t=reach/fmaxf(air+thick,1e-6f);
+    // Both expressions bound the root from below. At grazing incidence
+    // the slab can move a ray at most thick / sqrt(n^2-1) sideways. This
+    // bound matters when the layer of air is only a few millimetres.
+    float t=reach/fmaxf(air+thick/n,1e-6f);
+    if(air>1.e-6f && n>1.f)
+        t=fmaxf(t,(reach-thick*rsqrtf(n*n-1.f))/air);
     #pragma unroll 1
-    for(int i=0;i<6;++i) {
+    for(int i=0,steps=air<thick*.02f?10:6;i<steps;++i) {
         float q=n*n+(n*n-1.f)*t*t, r=sqrtf(q);
         t=fmaxf(0.f,t-(air*t+thick*t/r-reach)/(air+thick*n*n/(q*r)));
     }
@@ -226,28 +325,8 @@ SG float slabSpread(float tangent,float air,float thick,float n) {
     float q=n*n+(n*n-1.f)*tangent*tangent, r=sqrtf(q);
     return 1.f/(fmaxf((air+thick/r)*(air+thick*n*n/(q*r)),1e-12f)*(1.f+tangent*tangent));
 }
-// phase: WAVE_PHASES offsets of the floating origin (wavePhases() in shared.h), so the waves are a function of the
-// world position and do not jump when the origin moves; null = origin at 0.
-SG V waterNormal(V n,V p,float time,const float* phase) {
-    if(fabsf(n.y)<.92f || time<0.f) return n;
-    // Directional gravity waves with deep-water dispersion (omega^2 = g k, 1 block = 1 m),
-    // slowed for sheltered pools. Steepness is the slope amplitude A*k of each train.
-    // (Constants shared with wavePhases() in shared.h: keep them in step.)
-    const float dirX[5]={.96f,-.55f,.32f,-.89f,.71f}, dirZ[5]={.28f,.83f,-.95f,-.45f,.70f};
-    const float wavelength[5]={5.3f,3.1f,1.9f,1.17f,.73f};
-    const float steepness[5]={.030f,.026f,.019f,.013f,.008f};
-    // With `phase` the time terms are already in it (wavePhases, double precision on the host); without, the old form.
-    const float pa=phase?phase[0]:.13f*time, pb=phase?phase[1]:-.11f*time;
-    float x=p.x+.35f*sinf(.21f*p.z+pa), z=p.z+.35f*sinf(.19f*p.x+pb);
-    float dx=0.f,dz=0.f;
-    for(int i=0;i<5;++i) {
-        float k=2.f*PI/wavelength[i], omega=.55f*sqrtf(9.8f*k);
-        float s=steepness[i]*cosf(k*(dirX[i]*x+dirZ[i]*z)+1.7f*i+(phase?phase[2+i]:-omega*time));
-        dx+=s*dirX[i]; dz+=s*dirZ[i];
-    }
-    V out=unit(vec(-dx,1.f,-dz));
-    return n.y>0?out:-out;
-}
+#include "waves.cuh"
+
 struct Interface { V reflected,refracted; float fresnel,eta; };
 SG Interface solveInterface(V in,V normal,float ni,float nt) {
     float cosI=clampf(-dot3(in,normal),0.f,1.f),eta=ni/nt;
@@ -259,14 +338,16 @@ SG Interface solveInterface(V in,V normal,float ni,float nt) {
     float rp=(nt*cosI-ni*cosT)/fmaxf(1.e-8f,nt*cosI+ni*cosT);
     return {reflected,in*eta+normal*(eta*cosI-cosT),.5f*(rs*rs+rp*rp),eta};
 }
-SG Interface interfaceAt(V dir,V ng,V point,unsigned material,Boundary b,int band,float time,const float* phase) {
-    V face=dot3(dir,ng)<0.f?ng:-ng;
-    V optical=kind(material)==3?waterNormal(face,point,time,phase):face;
-    float ni=indexOf(b.from,band),nt=indexOf(b.to,band);
-    Interface f=solveInterface(dir,optical,ni,nt);
-    // Bump mapping cannot move a ray across the opposite geometric hemisphere.
-    if(dot3(dir,optical)>-.001f || dot3(f.reflected,face)<=0.f ||
-       (f.fresnel<1.f && dot3(f.refracted,face)>=0.f))
-        f=solveInterface(dir,face,ni,nt);
-    return f;
+#include "transport/wave_frame.cuh"
+SG Interface interfaceAt(V dir,V ng,V point,unsigned material,Boundary b,int band,float time,
+                         const WaveField& waves,bool displaced=false,V* solved=nullptr) {
+    const V face=dot3(dir,ng)<0.f?ng:-ng;
+    const float ni=indexOf(b.from,band),nt=indexOf(b.to,band);
+    if(kind(material)!=3) {
+        if(solved) *solved=face;
+        return solveInterface(dir,face,ni,nt);
+    }
+    const V n=waveFrame::normal(face,waterNormal(slopeBase(face,displaced),point,time,waves));
+    if(solved) *solved=n;
+    return waveFrame::solve(dir,face,n,ni,nt);
 }

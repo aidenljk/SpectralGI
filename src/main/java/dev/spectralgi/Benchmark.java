@@ -112,8 +112,8 @@ final class Benchmark {
         heights[samples] = height;
         sections[samples] = count;
         frames[samples] = frameNumber;
-        exposures[samples] = SpectralClient.lastExposure;
-        lenses[samples] = SpectralClient.lastLens;
+        exposures[samples] = SpectralClient.lastExposure();
+        lenses[samples] = SpectralClient.lastLens();
         if (burst > 0) quads[samples] = Scene.quads();
         // Kept in memory and written after the last frame: writing each PNG at once stalled every burst frame ~500 ms,
         // so animated water advanced half a second per captured frame (not what is seen at play frame rates).

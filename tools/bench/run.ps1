@@ -25,12 +25,11 @@ foreach ($line in $lines) {
     $id = $f[0]; $sec = $f[3]; $w = $f[4]; $h = $f[5]
     $job = Find-Input $f[1] @((Join-Path $PSScriptRoot 'jobs'), (Join-Path $promo 'jobs'))
     $scene = Find-Input $f[2] @($(if ($SgiData) { Join-Path $SgiData 'scenes' }))
-    $saved = @{}
-    if ($f.Count -gt 6 -and $f[6]) { foreach ($kv in $f[6].Split(';')) { $p = $kv.Split('='); $saved[$p[0]] = [Environment]::GetEnvironmentVariable($p[0]); [Environment]::SetEnvironmentVariable($p[0], $p[1]) } }
-    $all = & $SgiJava --enable-native-access=ALL-UNNAMED -cp "$Jar;$promo" "$promo\PromoRender.java" $job $scene $id $sec $w $h 2>&1 | ForEach-Object { "$_" }
+    $all = Invoke-SgiTestCase $f[6] {
+        & $SgiJava --enable-native-access=ALL-UNNAMED -cp "$Jar;$promo" "$promo\PromoRender.java" $job $scene $id $sec $w $h 2>&1 | ForEach-Object { "$_" }
+    }
     [IO.File]::WriteAllLines((Join-Path $Out "logs\$id.log"), [string[]]$all)
     $res = $all | Select-String 'PROMO RENDER|Exception' | ForEach-Object { $_.Line }
-    foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
     $txt = "spectralgi\renders\$id\render.txt"
     $ad = if (Test-Path $txt) { (Select-String -Path $txt -Pattern '^adaptive=' | Select-Object -First 1).Line } else { 'no render.txt' }
     "$(Get-Date -Format HH:mm:ss) [$($f[6])] $res" | Out-File -Append -Encoding utf8 $Results

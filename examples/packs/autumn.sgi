@@ -1,0 +1,5 @@
+spectralgi 1
+# Compare fresh (1) and dry (4) oak under an evening sky.
+# Aim the camera at an oak canopy. Keep every other pigment untouched.
+let oak = 1-step(.5, abs(value-1))
+pigment = mix(value, 4, oak*step(.5, fract(position.x/8)))

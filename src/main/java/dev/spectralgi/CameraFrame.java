@@ -15,13 +15,13 @@ final class CameraFrame {
     private final Vector3f center = new Vector3f(), right = new Vector3f(), up = new Vector3f();
     private final float[] result = new float[32];
     private int calls;
-    private static final float qaTime = Boolean.getBoolean("spectralgi.qa")
+    static final float qaTime = Boolean.getBoolean("spectralgi.qa") || System.getProperty("spectralgi.qaPromo") != null
             ? Settings.number("qaTime", -1, -1, 86400) : -1;
     // Exposure compensation in EV, a fixed exposure multiplier (0 = automatic eye
     // adaptation), the minimum ambient floor and the optional HDRI gain/rotation.
     static float ev = Settings.number("exposure", 0, -8, 8);
     static float manual = Settings.number("manualExposure", 0, 0, 4096);
-    static final float DEFAULT_AMBIENT = Settings.number("ambient", .0008f, 0, .25f);
+    static final float DEFAULT_AMBIENT = Settings.number("ambient", .00016f, 0, .25f);
     static volatile float ambient = DEFAULT_AMBIENT;
     // Light look (Look, post.cu): bloom of strong light and the night look of weak light, a display post-process.
     static volatile boolean lightLook = Settings.flag("lightLook", true);
@@ -35,17 +35,28 @@ final class CameraFrame {
     static float haze = Settings.number("haze", 0, 0, .05f);
     // Distance tiers: beyond Scene.NEAR sections paths keep at most this many scattering vertices.
     static volatile int farBounces = Settings.integer("farBounces", 3, 1, 12);
-    private float frozenTime = -1;
+
+    static LiveDisplay display(float daylight, LiveDisplay.Fog fog) {
+        return new LiveDisplay(lightLook ? lookBloom : 0, lightLook ? lookNight : 0, daylight, fog);
+    }
+
+    static SceneSnapshot.LiveTiers liveTiers() {
+        return new SceneSnapshot.LiveTiers(Scene.tierDistance(), farBounces,
+                Scene.coverageBand(), Math.max(48, Scene.lightRange()));
+    }
+
     private double originX, originZ;
     double originX() { return originX; }
     double originZ() { return originZ; }
     private boolean originSet;
-    private float[] frozenSky;
+    private final WeatherState weather = new WeatherState();
     private Vec3d sky = new Vec3d(.4, .6, .95);
+
+    boolean waterEntry(net.minecraft.entity.Entity body) { return weather.waterEntry(body); }
 
     static void lockExposure() {
         if (manual > 0) manual = 0;
-        else if (SpectralClient.lastExposure > 0) manual = SpectralClient.lastExposure;
+        else if (SpectralClient.lastExposure() > 0) manual = SpectralClient.lastExposure();
         Settings.put("manualExposure", manual);
     }
 
@@ -62,14 +73,25 @@ final class CameraFrame {
     }
 
     float[] read(Camera cam, ClientWorld world, Matrix4f view, Matrix4f projection, float tick) {
+        // The first world-load pass can have a singular projection before the FOV is known.
+        // Leave that single frame to vanilla. Never move the origin, freeze or publish an invalid lens.
         inverse.set(projection).mul(view).invert();
+        if (!inverse.isFinite()) return null;
         eye.set(0, 0, 1, 0).mul(inverse);
+        if (Math.abs(eye.w) < 1e-9f) return null;
         eye.div(eye.w);
         inverse.transformProject(center.set(0, 0, -1));
         inverse.transformProject(right.set(1, 0, -1)).sub(center);
         inverse.transformProject(up.set(0, 1, -1)).sub(center);
         center.sub(eye.x, eye.y, eye.z);
         float vlen = up.length(), flen = center.length();
+        if (!eye.isFinite() || !center.isFinite() || !up.isFinite() || !right.isFinite()
+                || !(vlen > 1e-7f && flen > 1e-7f && right.lengthSquared() > 1e-14f)) return null;
+        long now = world.getTime();
+        if (weather.enter(world, now)) {
+            calls = 0; // refresh the dimension's sky colour on this very frame
+            originSet = false;
+        }
         Vec3d pos = cam.getPos();
         // Floating origin: positions go to the GPU relative to a 1024-block-aligned origin near the
         // camera (re-centred past 1536 blocks), so far worlds keep float precision and ray offsets.
@@ -99,33 +121,19 @@ final class CameraFrame {
         result[26] = ev;
         result[27] = manual;
         result[28] = ambient;
-        NativeBridge.look(lightLook ? lookBloom : 0, lightLook ? lookNight : 0);
         result[29] = hdriGain;
         result[30] = hdriTurn;
         result[31] = haze;
-        result[18] = (world.getTime() % 1_728_000L + tick) * .05f;
+        result[18] = (now % 1_728_000L + tick) * .05f;
         if (qaTime >= 0) result[18] = qaTime;
-        // Reference accumulation averages one frozen scene: the snapshot (wave phase, sky) is taken
-        // when reference mode is switched on (also from F7) and released when it is switched off.
-        boolean reference = SpectralClient.reference;
-        if (!reference) { frozenTime = -1; frozenSky = null; }
-        if (reference) result[18] = frozenTime < 0 ? (frozenTime = result[18]) : frozenTime;
         result[19] = cam.getSubmersionType() == CameraSubmersionType.WATER ? 1 : 0;
         if ((calls++ & 7) == 0) sky = world.getSkyColor(pos, tick);
         result[20] = linear(sky.x); result[21] = linear(sky.y); result[22] = linear(sky.z);
         result[23] = Scene.coverageRadius();
-        NativeBridge.tiers(Scene.tierDistance(), farBounces, Scene.coverageBand(), Scene.lightRange());
-        // Reference accumulation also needs a static sky: freeze sun, daylight, sky colour,
-        // moon and weather at the first frame (the day cycle would otherwise reset it every tick).
-        if (reference) {
-            int[] frozen = {14, 15, 16, 17, 20, 21, 22, 24, 25};
-            if (frozenSky == null) {
-                frozenSky = new float[frozen.length];
-                for (int i = 0; i < frozen.length; ++i) frozenSky[i] = result[frozen[i]];
-            }
-            for (int i = 0; i < frozen.length; ++i) result[frozen[i]] = frozenSky[i];
-        }
-        return result;
+        liveTiers().apply();
+        float[] extended = weather.apply(result, cam, world, tick, originX, originZ, SpectralClient.reference);
+        Scene.horizon.camera(extended);
+        return extended;
     }
 
     /** Sun path tilt in degrees (config sunTilt, -Dspectralgi.sunTilt; 0 = vanilla's path through the zenith). */

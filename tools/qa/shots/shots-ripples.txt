@@ -1,0 +1,5 @@
+# For a throw-away copy of the coast QA world only. Capture with -Full.
+still|1600|tp @s 1060.5 63.1 824.5 278 16|10
+wake|1600|tp @s 1060.5 63.1 824.5 278 16|2|0|summon minecraft:boat 1064 63 823 {Motion:[0.05d,0.0d,0.32d],Tags:["sg_wake_qa"]}
+cross|1600|kill @e[tag=sg_wake_qa];tp @s 1060.5 63.1 824.5 278 16|3|0|summon minecraft:boat 1065 63 827 {Motion:[-0.15d,0.0d,-0.42d],Tags:["sg_wake_qa"]}
+calm|1600|kill @e[tag=sg_wake_qa];tp @s 1060.5 63.1 824.5 278 16|3

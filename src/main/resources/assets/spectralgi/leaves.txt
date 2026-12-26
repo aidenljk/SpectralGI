@@ -1,0 +1,26 @@
+SpectralGI leaf reflectance and transmittance references
+
+Hovi, Aarne and Rautiainen, Miina (2022). Leaf and needle spectra for
+25 boreal tree species. Mendeley Data, V1. https://doi.org/10.17632/nvgjcn5nsx.1
+Licensed under CC BY 4.0. https://creativecommons.org/licenses/by/4.0/
+Hovi, A., Raitio, P. and Rautiainen, M. (2017). A spectral analysis of 25
+boreal tree species. Silva Fennica 51(4), 7753. https://doi.org/10.14214/sf.7753
+
+Derived using tools/materials/leaves.py. The filtered spectra are restricted
+to 400-830 nm. Broad leaves use 29 June to August 2016. Conifers use June
+and September, omitting the different needle carriers used in July-August.
+Each sample is an equal average of both sides where available (spruce only
+has side A). Per-wavelength medians are clamped to passive values, then
+quantized to 16 bits. The ratio T/R modulates the diffuse transmission of
+each tinted texel. The game material is an approximation. The source does
+not measure its angular distribution or its appearance in a biome.
+The RGB preview integrates against the equal-energy standard observer.
+See observer.txt for the CIE attribution and CC BY-SA 4.0 terms for those
+derived RGB coefficients.
+
+Code  Symbol   Sample    Count  Species
+   1  OAK      QUEROB      12  Quercus robur
+   2  SPRUCE   PICABI      48  Picea abies
+   3  BIRCH    BETPEN      54  Betula pendula
+   4  PINE     PINSYL      48  Pinus sylvestris
+   5  ASPEN    POPTRE      54  Populus tremula

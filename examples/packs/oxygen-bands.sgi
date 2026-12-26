@@ -1,0 +1,13 @@
+spectralgi 1
+# Broadened oxygen lines. The foreground lights and moon keep their spectra.
+# See docs/extensions.md for the wavelength sources and modelling limits.
+let dark = smoothstep(-.04,-.22,sun.y)
+let high = smoothstep(.16,.75,dir.y)
+let fold = noise(dir*vec3(5,1,5)+time*.026)
+let arc = exp(-abs(dir.y-.18-.39*fold)*14)
+let mask = dark * smoothstep(.08,.26,dir.y)
+sky = value + mask * arc * (.004+.018*noise(32*dir+time*.089))
+let green = exp(-pow((lambda-557.7)/4,2))
+let red = exp(-pow((lambda-630)/4,2))
+illuminant = mix(value,mix(14*green,28*red,high),arc*mask*source.y)
+wavelength = green + .72*red

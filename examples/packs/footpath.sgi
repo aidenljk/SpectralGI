@@ -1,0 +1,9 @@
+spectralgi 1
+# Keep a swept path 1.4 blocks wide along Z. The path repeats across
+# the world's 4096-block material period. Move it with the centre X.
+let centre = 12.5
+let edge = abs(position.x - centre) + .18 * (noise(position * 3) - .5)
+let drift = smoothstep(.5, .9, edge)
+# Loosen fresh powder at the edges. Keep old, large grains smoother.
+let age = smoothstep(80, 440, source.y)
+snow = vec3(value.x * drift, mix(.82, .62, age), value.z * mix(1.4, .7, age))

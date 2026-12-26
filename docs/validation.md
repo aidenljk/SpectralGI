@@ -2,7 +2,7 @@
 
 12 December 2026, Windows, RTX 5060 Laptop GPU. The baseline is v0.1.0. The final v0.2 test build
 (`f0fb975b43ce5a40196362fa011df442e923c9a2e6cd483ce1723286137c4f7e`) predates the version bump.
-Comparing uncompressed jar entries with `spectralgi-0.2.0.jar`
+Comparing uncompressed jar entries with the historical `spectralgi-0.2.0.jar`
 (`e083d66d3f5866d377e0a50422970944ea635298b090d5cd9a38c21ddf420c94`) found one change:
 the version in `fabric.mod.json`. All 97 classes and 13 native binaries match. Both hashes are SHA-256
 identifiers for specific builds. The water tables are separate timed runs with the corrected surface kernel.
@@ -112,12 +112,48 @@ See [noon.csv](https://github.com/aidenljk/PRISM/blob/main/bench/results/noon.cs
 
 ## Checks and limits
 
-The GPU's non-merging Adaptive mode now draws a fresh shared wavelength packet for each BPT pass,
-including measurements. A single shift of a regular sequence gave the right marginal distribution
-but made future packets predictable from past ones. Merging retains the shifted sequence. Only
-conditionally unbiased estimates averaged over a fixed number of image iterations inherit the
-unbiasedness result. A time or noise stop is not such a count; a finite kernel is not such an estimate.
+The GPU's non-merging Adaptive mode draws a fresh packet **per connected
+pair**. Both endpoints use the index of the paired light subpath, including
+when several camera paths reuse it. Light tracing develops its own splats
+in RGB. A pass-wide draw used to make all pairs fluctuate together.
+The iteration key remains independent of the previous packets seen by the
+tile selector. This applies to measuring iterations too. Conditional
+unbiasedness relies on a fixed number of image iterations. A time stop,
+a noise stop or a finite merge kernel falls outside that argument.
 The production allocator uses fixed-point updates with hysteresis, not an exact optimization.
+
+The merging passes of VCM, PPM, SPPM and Adaptive share one wavelength packet
+across the image. A dispersive interface can leave only the hero wavelength.
+A sequence that covers the original alias slots evenly can still leave the
+whole image with a cast. The host [orders the tickets](../native/transport/photon_packets.h)
+by 4 nm hero band, then by the signed RGB sum for a unit spectrum in alternating
+directions. This order covers dispersive jobs and custom wavelength proposals.
+With both dispersion switches off and the standard proposal, all lanes survive.
+Use a [second permutation](../native/transport/photon_order.h) of 4096 groups
+whose responses complement each other. This accounts for narrow lines and
+the measured solar irradiance at 0.025 nm spacing. Rebuild the table with
+`python tools/spectrum/pair.py --photon` and NumPy. An independent integer
+permutation inside each group preserves the 24-bit ticket domain.
+
+A shifted base-2 radical inverse selects a ticket. The raw alias interval,
+jitter, lane and probability of every ticket are preserved. CPU and GPU
+use separate shifts. Resume indexes each sequence by its own pass counter.
+
+The [host regression](../tests/native/photon_packets.cpp) exhausts the 24-bit
+domain for both the default proposal and a 532 nm proposal. It also compares
+512 shifts at three stopping points against the former raw-slot rotation.
+For a unit spectrum, the hero RGB RMSE at 128 passes fell from 0.11223 to
+0.00814. Summed variance across thirteen Gaussian lights between 420 nm and
+660 nm fell to 0.709 of the baseline at a 1 nm standard deviation and 0.414
+at 10 nm. These numbers isolate wavelength selection. Geometry, visibility,
+medium transport and merge error are outside this measurement.
+
+With intact packets, the test additionally compares the new order to
+the hero order over 1,024 shifts. At 128 passes the summed RGB variances
+are 0.310× under the measured solar spectrum, 0.491× across the narrow
+lamps and 0.213× across broad lamps. At 512 passes a constant unit
+spectrum has 1.08× the old mean squared error, with RGB RMSE near 0.00026.
+The solar and lamp variance ratios remain below 0.65 at that count.
 
 Cold automatic Adaptive first measures 4 bidirectional and 16 path-traced passes. The queue keeps
 the stream index separate from the image count, including at zero. A one-iteration photo used to
@@ -223,6 +259,40 @@ cavern of the short film (1280 x 720, 90 s each, no denoiser, a video encode loa
 estimates were 0.0350 for path tracing alone and 0.0457 for consistent Adaptive, which chose no bidirectional tile
 at that size and time. For a consistent estimator the estimate leaves out the merging bias. This is one pair
 without a reference, not a ranking. The film shows the tile decisions of the 2560 x 1440 still instead.
+
+## Water regions and cost
+
+The following v0.5 development experiment compares reconnection **on / off**.
+It keeps the number of passes fixed. It is separate from the timed reef runs
+above. Use a scene with water dispersion and force the path tracing arm of
+Adaptive, one sample per pass, 64 passes at 480 × 270. Pair the 12 seed
+values between arms and keep signed linear sensor RGB, before any display
+or firefly processing. Device was a GeForce RTX 5060 Laptop GPU.
+
+| View | Median GPU time | Whole frame | Water [95% bootstrap] | Dry | Water chroma |
+|---|---:|---:|---:|---:|---:|
+| Coast | 1.580 | 0.207 | 0.205 [0.122, 0.765] | 1.514 | 0.145 |
+| Lake | 1.192 | 1.179 | 0.801 [0.662, 0.906] | 1.191 | 0.331 |
+| Oblique | 1.329 | 0.794 | 0.750 [0.702, 0.798] | 1.328 | 0.691 |
+| Ramp | 1.441 | 1.065 | 1.060 [0.935, 1.143] | 1.432 | 1.043 |
+| Sea | 1.251 | 1.253 | 1.254 [1.204, 1.295] | 1.253 | 1.215 |
+
+For each pixel and each channel compute the sample variance over seeds.
+Take the weighted sum with weights (0.2126, 0.7152, 0.0722) and divide
+by `(max(0, Yref) + 0.04)^2` using an independent PATH reference.
+For chroma subtract the sample's luminance from each channel first.
+Sum over the region and multiply by the median GPU time for **all** the
+tiles, including pilots and excluding compilation. Compare these products.
+An independent primary geometry mask on the CPU ignores wave displacement
+and lens blur, so the region label is approximate near the shoreline.
+Resample whole seed pairs, preserving each pair's frame timings.
+
+The coast is sensitive to rare hot samples. Its paired permutation test
+on water gives p = 0.306 despite the bootstrap interval. For the ramp
+p = 0.794. A lower work estimate on one crop cannot establish correctness
+or justify switching the entire frame. Check means against an independent
+reference and test occluded foreground, reverse support, and film deposits
+separately. These results are specific to spectral offline rendering.
 
 ## Films
 

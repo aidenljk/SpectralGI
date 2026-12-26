@@ -1,0 +1,6 @@
+spectralgi 1
+# A ring of deep convection around the map origin.
+# The chart repeats in world space and travels with the configured wind.
+let radial = sin(3.14159265 * uv)
+let eye = smoothstep(.28,.56,length(radial))
+cloud = vec3(eye * (.71 + .26*value.x), .91, .82)

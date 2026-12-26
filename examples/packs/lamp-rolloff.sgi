@@ -1,0 +1,7 @@
+spectralgi 1
+# Preserve colour differences inside luminous blocks. Above the knee,
+# log compression has unit slope at the join and a positive derivative.
+# The same multiplier on all channels also keeps negative components.
+let peak = max(0.8, max(value.r, max(value.g, value.b)))
+let mapped = 0.8 + 0.75 * log(1 + (peak - 0.8) / 0.75)
+post = value * (mapped / peak)
