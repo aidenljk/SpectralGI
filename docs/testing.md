@@ -1274,14 +1274,19 @@ world. Leave the camera and lighting controls unchanged between runs.
 $jar = (Resolve-Path build/libs/spectralgi-0.6.0.jar).Path
 $out = (New-Item -ItemType Directory build/detail-depth).FullName
 foreach ($id in @('off', 'on')) {
-    $vm = @('-Dspectralgi.detailPoolMiB=48', '-Dspectralgi.qaDepth=true',
-            '-Dspectralgi.qaCaptureRadius=3', "-Dspectralgi.detailDepth=$($id -eq 'on')")
+    $vm = @('-Dspectralgi.detailPoolMiB=48', '-Dspectralgi.qaDepth=true', '-Dspectralgi.qaLinear=true',
+            '-Dspectralgi.qaCaptureRadius=3', '-Dspectralgi.dlssQuality=0', '-Dspectralgi.bounces=5',
+            '-Dspectralgi.maxWidth=1280', '-Dspectralgi.neuralCache=false', "-Dspectralgi.detailDepth=$($id -eq 'on')")
     & tools/qa/shots.ps1 -Jar $jar -World coast -FreshWorld -Full -Shots shots-detail-depth.txt `
-        -Out $out -Runs $id -Width 1600 -Height 900 -JvmOption $vm
+        -Out $out -Runs "edge-$id" -Width 1600 -Height 900 -JvmOption $vm
 }
 javac -encoding UTF-8 -proc:none --release 21 -cp $jar -d $out tools/qa/DetailDepthCheck.java
-java -Xmx256m -cp "$out;$jar" dev.spectralgi.DetailDepthCheck "$out/off" "$out/on"
+java -Xmx256m -cp "$out;$jar" dev.spectralgi.DetailDepthCheck "$out/edge-off" "$out/edge-on"
 ```
+
+Use the same lighting preset for both launches. A run ID beginning with
+`off` also disables the lighting look in `shots.ps1`. The `edge-` prefix
+keeps that setting fixed. Enable both depth and linear EXR capture.
 
 The test reads the camera from every snapshot before comparing pixels.
 Leave the camera alone during capture. If a rotation or translation
@@ -1517,3 +1522,32 @@ roughly one device sample per second are sufficient for the baseline
 here. Keep the full trace and the interval from the first saved frame
 to the last. The printed GPU time at each camera is a single frame.
 For frame timing use the headless replay suite.
+
+### Track the game's GPU allocation on Windows
+
+The device total includes applications running outside the game.
+Start the JVM in a private instance and follow the same process ID
+through all four captures. For a Windows driver with WDDM counters,
+read the following properties about once per second. Record the
+actual timestamp after each query as well as its latency.
+
+```powershell
+$memory = Get-CimInstance Win32_PerfRawData_GPUPerformanceCounters_GPUProcessMemory -Filter "Name LIKE 'pid_$($gamePid)_luid%'"
+$memory | Select-Object Name, DedicatedUsage, SharedUsage, LocalUsage, NonLocalUsage, TotalCommitted
+```
+
+Use the JVM process ID for `$gamePid`. Confirm the adapter LUID
+and physical device index used by CUDA. On a hybrid laptop, another
+row can belong to the integrated GPU. Read dedicated and shared
+usage separately, in bytes. The local, non-local and committed
+counters describe overlapping allocations. Sampled peaks can miss
+short spikes. Report the longest interval between readings and keep
+the process peak working set, private commit and board usage in
+separate columns.
+
+For the in-world median use the interval starting one second after
+the first screenshot timestamp and ending before the last one.
+The game log gives time to the nearest whole second. For each
+metric average the two A values and the two B values separately,
+then compute the percentage change from A to B. Inspect both pairs,
+including a run that goes against the average.

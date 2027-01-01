@@ -180,7 +180,7 @@ negative timestamp has no video row, so the audit only loads that scene.
 Use a camera rail with view bobbing off to check positions.
 
 ```powershell
-$jar = "build/libs/spectralgi-0.5.0.jar"
+$jar = "build/libs/spectralgi-0.6.0.jar"
 javac --release 21 -proc:none -cp $jar -d build/shot-tests tests/DirectedCaptureTest.java
 java -Dfps=24 -Dtransport=1037 -cp "build/shot-tests;$jar" dev.spectralgi.DirectedCaptureTest $completedScript
 ```

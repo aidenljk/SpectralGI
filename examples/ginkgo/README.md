@@ -200,3 +200,39 @@ bare petioles. That channel exists only in the study.
 The viewer stores the model and textures in one file. It uses a simple
 directional light and a shadow map to inspect the geometry. Use the
 original scene for spectral lighting, depth of field and final colour.
+
+## Give a leaf its own silhouette
+
+Photograph a full sprig from about one block away. The same two painted
+cards are used at the four supported resolutions. [LeafStudy.java](LeafStudy.java)
+identifies them in the captured atlas, follows their UVs back to the stem
+and replaces up to 96 nearby cards. Each replacement has nine individually
+tilted, folded blades. The midrib, petiole and main shoot meet in 3D.
+A small set of textures is shared across the blades. Other blocks and
+the camera stay in place. This is an offline close-up for this particular
+tree. The live pack keeps its lighter card model.
+
+Run from `examples/ginkgo` with a JDK 21 or later. Supply the name of your
+own close-up in place of `fan-flat.sgscene`. Choose an unused output name.
+
+```powershell
+$jar = (Resolve-Path '../../build/libs/spectralgi-0.6.0.jar').Path
+java --enable-native-access=ALL-UNNAMED -cp $jar LeafStudy.java fan-flat.sgscene fan.sgscene 1.45 0.65
+python verify_study.py $jar fan-flat.sgscene fan.sgscene
+foreach ($view in 'fan-flat','fan') {
+    java --enable-native-access=ALL-UNNAMED -cp $jar dev.spectralgi.Headless photo "$view.sgscene" $view --size 1440x810 --integrator path --samples 160 --denoiser oidn --focus 1.106 --f-stop 1.6 --sensor-width 36 --look on --exposure captured
+}
+```
+
+The two optional numbers after the filename control the search radius in
+blocks (greater than zero and at most three) and the strength of the fold
+(from zero to two). Focus is in blocks. Change it to suit your capture and
+keep it fixed across the pair. The verifier requires NumPy, Pillow and SciPy.
+It reads both files back through the mod. It checks winding, attachment, blade area,
+the original UV masks and the faces outside the edit.
+
+In the sample shot the camera sees 33 eligible cards within 1.45 blocks.
+They become 297 blades and 858 closed stem segments. This adds 45,606
+triangles and 2,555,904 bytes of map data. The other 556,287 faces stay
+unchanged. Limit the radius for larger scenes. For the effect of vertex
+normals alone, see the [Kiln](../kiln/README.md) pair.

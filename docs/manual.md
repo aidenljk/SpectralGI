@@ -140,8 +140,8 @@ save. One block represents one metre. Changes affect play and new captures. A ph
   framing (about 17 pixels), or 0.52° for the view from Earth (7 pixels).
   Recordings retain their original angles.
   Changing the angle spreads the same direct moonlight across the disc. Larger settings
-  soften shadows and broaden reflections on water. The [projection calculator](moon.zh-CN.html)
-  (Chinese, works offline) compares angle in the scene, projected area and angle at the eye.
+  soften shadows and broaden reflections on water. The [projection calculator](moon.html)
+  (works offline) compares angle in the scene, projected area and angle at the eye.
   On a full-screen 27-inch 16:9 monitor viewed from 60 cm at 70° vertical field of view,
   the 3.2° disc covers 13.4 mm in the centre and subtends 1.28° at the eye. The 0.52° option
   gives 2.18 mm and 0.208° on the same screen.

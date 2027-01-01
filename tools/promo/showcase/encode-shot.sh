@@ -5,7 +5,7 @@
 set -u
 shot=$1; out=$2; w=${3:-2560}; h=${4:-1440}; fps=24
 SGI=${SGI:-/opt/sgi}
-jar=${SGI_JAR:-$SGI/src/spectralgi-0.5.0.jar}
+jar=${SGI_JAR:-$SGI/src/spectralgi-0.6.0.jar}
 [ -f "$jar" ] || { echo "Missing SpectralGI jar: $jar" >&2; exit 1; }
 export LD_LIBRARY_PATH=$SGI/native${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}     # OIDN core / device libraries
 java="$SGI/jdk/bin/java -Xss16m --enable-native-access=ALL-UNNAMED -Dspectralgi.nativeDir=$SGI/native"

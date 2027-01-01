@@ -33,6 +33,10 @@ material detail, vertex normals or a larger lunar diameter.
 * [Inspect a pack](tools/materials/README.md#inspect-a-resource-pack-before-loading-a-world)
   to estimate texture storage and check custom leaf models before starting the game.
 
+See [measurements and limitations](docs/validation.md#spectralgi-060),
+[interactive examples](https://spectralgi.logicneko.com/wiki/examples/) and
+[upgrade instructions](https://spectralgi.logicneko.com/wiki/release/).
+
 # SpectralGI 0.5.0
 
 [Download](https://spectralgi.logicneko.com/#download) · [Player manual](docs/manual.md) · [中文手册](docs/manual.zh-CN.md)

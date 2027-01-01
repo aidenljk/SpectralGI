@@ -5,7 +5,7 @@
 # between rented hosts (~1 Mbit/s) is far too slow for 250 MB dumps.
 # Usage: rrfinal.sh <shot> <first> <count> <part dir under $SGI/out>...
 shot=$1; first=$2; count=$3; shift 3; SGI=${SGI:-/opt/sgi}
-jar=${SGI_JAR:-$SGI/src/spectralgi-0.5.0.jar}
+jar=${SGI_JAR:-$SGI/src/spectralgi-0.6.0.jar}
 [ -f "$jar" ] || { echo "Missing SpectralGI jar: $jar" >&2; exit 1; }
 for p in "$@"; do while [ ! -f "$SGI/out/$p/DONE" ]; do sleep 300; done; done
 dst=$SGI/out/$shot/spectralgi/renders/$shot; mkdir -p "$dst"

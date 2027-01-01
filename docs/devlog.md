@@ -4218,3 +4218,50 @@ room for two complete 1024 px squares in a 24 MiB row. An animated
 4096 px sheet with 1024 px frames kept its timeline, beside nine
 static candidates and eight 1024 px slots in a 96 MiB pool. These byte
 counts concern the three extra planes before GPU page sharing.
+
+## 2027-01-01 • SpectralGI 0.6.0 release checks
+
+Built the Windows release from Git tree
+`2696999480744330bd90dae54146f18a4faba4877f0c2313fb27c5984cc69b28`.
+The clean device build compiled 35 programs. A host toolchain path
+needed correction after that step. On resumption the device build
+found all 35 cached. Checked all 11 cache entries against the libraries
+and modules in the JAR. The release contains 404 classes. Its SHA-256 is
+`37900f43160efdac4059fb9cd3007bb2eda348d4136852216830d661dc53ebc0`
+(136,163,400 bytes).
+
+All 404 classes matched the last development build, as did the offline
+module. The live module, post-processing program, host and DLSS libraries
+differed. Repeated validation using the sealed archive. The full native
+and JVM suite passed 337 of 337 checks with all modes and Ray
+Reconstruction, using bough, bay, window, frond and shelf captures.
+The separate bridge probe passed, as did all five checks in a targeted
+GPU run covering material uploads, detail, sprite emitters and reference
+updates. Those checks overlap the larger suite. The Python tests passed
+64 of 64. An isolated installation of 0.5.0 followed by two installations
+of 0.6.0 left exactly one active renderer and a byte-identical backup
+of the 0.5.0 JAR.
+
+Converted the 3840 × 2160 signed linear outputs from an older render.
+The original beauty pass had 2,209,239 pixels with negative red and
+the denoised pass had 1,601,979. In the additional RGB export no pixel
+had a negative component. The largest channel values were 35.727 and
+35.093, respectively. The maximum absolute error relative to nonnegative
+input luminance was below 1.4e-6. EXR, PFM and NumPy arrays gave the
+same float values after accounting for storage order. Keep signed film
+for accumulation, reconstruction and compositing.
+
+The [release measurements](validation.md#spectralgi-060) separate
+process memory, replay time and offline error at equal time.
+
+### Final scope of the 0.6.0 measurements
+
+The release record includes 20 independent game launches for memory,
+22 RGB replay comparisons and five same-build panel switches. Two
+game launches also checked the three uploaded 1024 px maps against
+the selected glaze. The fixed pier and dense canopy pairs changed sign
+with run order. The table in [validation](validation.md#live-water-leaves-and-panel-reuse)
+keeps those results. A separate spectral series was stopped partway.
+Earlier offline transport studies retain the build labels recorded
+with those studies. The Skantos photographs and Gaussian scenes use the
+film production renderer and have separate credits.

@@ -1,5 +1,7 @@
 # Forests, Adaptive rendering and underwater validation
 
+[Jump to the SpectralGI 0.6.0 measurements](#spectralgi-060) for game memory, water, foliage and offline photographs.
+
 12 December 2026, Windows, RTX 5060 Laptop GPU. The baseline is v0.1.0. The final v0.2 test build
 (`f0fb975b43ce5a40196362fa011df442e923c9a2e6cd483ce1723286137c4f7e`) predates the version bump.
 Comparing uncompressed jar entries with the historical `spectralgi-0.2.0.jar`
@@ -413,3 +415,117 @@ python "$repo/tools/promo/showcase/covers.py" $clips $out $fonts
 
 The launch titles also use `simsun.ttc`. For the covers, `$fonts` contains the variable fonts `Archivo.ttf`
 and `NotoSansSC.ttf`. The covers combine the two sides of the waterline for a poster, not a test image.
+
+## SpectralGI 0.6.0
+
+These tests ran on a single GeForce RTX 5060 Laptop GPU with 8 GiB
+of dedicated memory on Windows. The NVIDIA driver reported 621.47.
+All percentages compare B with A. A decrease in time means the renderer
+finished the same task sooner. Treat small changes cautiously, especially
+when reversing the test order changes the sign.
+
+| Release | SHA-256 of the Windows Fabric JAR |
+| --- | --- |
+| 0.5.0 | `2cc27a17b9120e7a569bd146cb1c8f22e98a45bcea0eb465682eaf268cca3966` |
+| 0.6.0 | `37900f43160efdac4059fb9cd3007bb2eda348d4136852216830d661dc53ebc0` |
+
+The [development log](devlog.md) also covers earlier prototypes. Each
+test below specifies whether the comparison changes the JAR, a memory
+budget, or a rendering option. The capture set includes synthetic pack
+stress tests. No particular commercial resource pack is required.
+
+### High-resolution material sets in a running game
+
+Each launch rendered four views of the same world copy, including
+modified leaf geometry and close-ups of reflective blocks. All 20
+launches used five bounces, an 800 × 450 internal view, a 1600 × 900
+output and DLSS Ray Reconstruction. For each row the order was A, B,
+B, A. Take each statistic per launch, then average the two A and two
+B values. All sizes in the last four columns are MiB. See the
+[Windows measurement procedure](testing.md#track-the-games-gpu-allocation-on-windows).
+
+| Material sets × pixels | A → B | Peak working set | Private commit peak | Dedicated GPU peak | In-world dedicated GPU median |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 10 × 128 | 0.5.0 → 0.6.0 | 2,733 → 2,542 (-7.0%) | 4,483 → 4,372 (-2.5%) | 1,313 → 1,379 (+5.0%) | 1,308 → 1,344 (+2.8%) |
+| 10 × 512 | 0.5.0 → 0.6.0 | 2,927 → 2,585 (-11.7%) | 4,752 → 4,526 (-4.8%) | 1,415 → 1,411 (-0.3%) | 1,410 → 1,375 (-2.5%) |
+| 10 × 1024 | 0.5.0 → 0.6.0 | 3,965 → 3,071 (-22.5%) | 6,281 → 5,166 (-17.8%) | 1,864 → 1,556 (-16.5%) | 1,828 → 1,504 (-17.7%) |
+| 40 × 1024 | off → auto | 3,961 → 2,759 (-30.4%) | 6,391 → 4,780 (-25.2%) | 1,907 → 1,545 (-19.0%) | 1,871 → 1,540 (-17.7%) |
+| 300 × 1024 | 48 MiB → auto | 3,260 → 2,894 (-11.2%) | 5,333 → 4,970 (-6.8%) | 1,545 → 1,609 (+4.1%) | 1,541 → 1,603 (+4.0%) |
+
+The process working set uses the Windows high-water mark. Private
+commit and dedicated GPU peaks are sampled. There were 1,515 usable
+GPU readings across the 20 launches, filtered by the game process and
+CUDA adapter. One WMI query took about five seconds in the first
+300-set automatic run, leaving a 6.16 s gap. Both automatic runs
+reached 1,609 MiB. A short peak between readings can still be missed.
+
+The ten-set tests are below the automatic streaming threshold. The
+changes include the cost of the renderer itself and the handling of
+normal and specular maps. At 128 px, dedicated GPU memory increased
+in both orders. At 512 px, one pair saved 1.52% and the other cost
+0.88%. At 1024 px, both pairs saved 16.53%. The two new 1024 px
+working sets differed by about 774 MiB. Avoid using a single launch
+to predict the memory cost of another pack.
+
+The last two rows hold 0.6.0 fixed. The 40-set pack had 39 eligible
+sprites. Disabling the detail pool required an 8192 × 8192 base
+atlas. Automatic selection used a 2048 × 1024 base with 20 full-size
+slots. The 300-set pack had 299 eligible sprites and a 4096 × 2048
+base. Raising the extra row budget from 48 MiB to 240 MiB raised
+capacity from four to twenty 1024 px tiles and measured dedicated
+memory by 64 MiB. The capacity covers extra atlas rows. Actual memory
+depends on active colour, normal and specular pages. A scene can
+retain some tiles at base resolution.
+
+### Live water, leaves and panel reuse
+
+The [paired replay tool](../tools/bench/paired_live.py) presented the same
+captured scenes to both releases. Each run used 960 × 540 internal
+resolution, 1920 × 1080 output, DLSS Ray Reconstruction, RGB transport and
+five bounces. The scene clock runs in both views. The second view also
+moves the camera. Each test recorded 258 calls, with the first 86 used
+for warmup. The table gives the arithmetic mean of two GPU frame-time
+medians per version, in A B B A order. A was 0.5.0 and B was 0.6.0.
+The second pair reversed the order of the scenes. Game ticks, display
+refresh and window composition are outside the timed call.
+
+| Capture | Fixed p50 (ms) A → B | Change | Moving p50 (ms) A → B | Change |
+| --- | ---: | ---: | ---: | ---: |
+| shelf | 24.35 → 21.04 | −13.6% | 23.00 → 19.87 | −13.6% |
+| above | 23.75 → 17.98 | −24.3% | 24.69 → 18.04 | −27.0% |
+| pane | 30.47 → 24.85 | −18.5% | 31.65 → 25.28 | −20.1% |
+| pier | 17.93 → 16.08 | −10.3% | 16.57 → 15.05 | −9.2% |
+| harbour | 15.85 → 15.00 | −5.3% | 15.71 → 14.87 | −5.4% |
+| cabin | 26.63 → 21.18 | −20.5% | 24.83 → 22.89 | −7.8% |
+| shade | 21.88 → 21.49 | −1.8% | 22.71 → 22.78 | +0.3% |
+| bough | 21.07 → 18.93 | −10.1% | 20.71 → 18.78 | −9.3% |
+| crown | 18.73 → 16.41 | −12.4% | 17.58 → 17.10 | −2.7% |
+| frond | 14.72 → 13.66 | −7.2% | 14.55 → 13.09 | −10.0% |
+| canopy | 23.11 → 23.35 | +1.0% | 23.00 → 23.53 | +2.3% |
+
+The individual pier pairs changed by +0.7% and −19.9% with the camera
+fixed. The canopy pairs changed by +7.5% and −4.8% fixed, and +9.4%
+and −4.1% moving. The sign changed in each of these cases. Treat the
+means as observations on this machine. The separate spectral mode
+series stopped before completion and is excluded. These measurements
+do not establish the relative noise of offline photos.
+
+The next comparison uses the same 0.6.0 binary on both sides. Only
+panel instancing changes. The byte counts cover retained geometry
+buffers and acceleration structures. Textures, temporary build
+storage and the rest of the process are separate.
+
+| Capture | Instances | Shared faces | Templates | Geometry MiB off → on | GPU p50 change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| L1 | 2,680 | 93,800 | 157 | 73.82 → 62.79 | +1.2% |
+| Nlo | 2,680 | 93,800 | 157 | 73.82 → 62.79 | +2.5% |
+| N8 | 2,653 | 92,855 | 48 | 72.81 → 61.28 | −9.7% |
+| N6 | 2,653 | 92,855 | 48 | 72.81 → 61.28 | −0.1% |
+| frond | 892 | 7,136 | 2 | 28.53 → 27.85 | −6.2% |
+
+Across two launches with different [Kiln glazes](../examples/kiln/README.md),
+the captured colour, normal and specular textures matched all 3,145,728
+RGBA words of the corresponding 1024 px resource pack per launch.
+The second launch also enabled the Celadon extension. These checks
+cover data transfer into the game. Use the fixed-light glaze study
+for visual comparisons.

@@ -83,7 +83,7 @@ The viewer JAR contains only classes in `dev.spectralgi.desk`. Launch with the
 matching renderer on the same class path. Both paths are required.
 
 ```powershell
-java -Xmx3g --enable-native-access=ALL-UNNAMED -cp ".\build\film-desk.jar;.\build\libs\spectralgi-0.5.0.jar" dev.spectralgi.desk.FilmDesk
+java -Xmx3g --enable-native-access=ALL-UNNAMED -cp ".\build\film-desk.jar;.\build\libs\spectralgi-0.6.0.jar" dev.spectralgi.desk.FilmDesk
 ```
 
 The UI follows the JVM language by default. Use `-Dspectralgi.desk.lang=zh`
