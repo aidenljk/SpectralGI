@@ -75,8 +75,15 @@ public final class NativeBoundaryTest {
         bad[127] = 0; bad[52] = 100_000;
         reject(() -> NativeBridge.offlineBegin(W,H,SETTINGS,bad,null,true),"horizon distance");
         reject(() -> NativeBridge.offlineRead(tiny,null,null,null,null),"too small");
+        float[] budget=java.util.Arrays.copyOf(SETTINGS,38);
+        budget[36]=-1;
+        reject(() -> NativeBridge.offlineBegin(W,H,budget,camera(),null,true),"invalid offline budget");
+        budget[36]=1;
+        budget[37]=Float.POSITIVE_INFINITY;
+        reject(() -> NativeBridge.offlineBegin(W,H,budget,camera(),null,true),"non-finite offline setting");
         reject(() -> NativeBridge.offlineRead(null,null,null,null,ByteBuffer.allocate(BYTES)),"too small");
         reject(() -> NativeBridge.offlineResume(tiny,null,null,null,0,0),"too small");
+        reject(() -> NativeBridge.offlineResumeFilm(null,null,null,null,tiny,0,0),"too small");
         reject(() -> NativeBridge.offlineReadSpecular(tiny),"too small");
         reject(() -> NativeBridge.offlineAtlas(-1,0,tiny),"atlas dimensions");
         reject(() -> NativeBridge.offlineRender(1,1,0,W,H),"tile outside film");

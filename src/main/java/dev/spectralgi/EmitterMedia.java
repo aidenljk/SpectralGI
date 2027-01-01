@@ -39,7 +39,11 @@ final class EmitterMedia {
             int base = q * SectionMesh.QUAD_BYTES;
             int kind = quads.getInt(base + 96) & 255;
             if (kind != 5) {
-                if (colors != null) TerrainCodec.restoreTint(quads, base, kind, colors);
+                if (colors != null) {
+                    int cell = kind == 4 ? colors.classifyCutout(quads,base) :
+                            kind == 0 && TerrainProvider.COMPACT ? colors.classifySolid(quads,base) : -1;
+                    TerrainCodec.restoreTint(quads, base, kind, colors, cell);
+                }
                 continue;
             }
             if (p == null) p = new float[12];
@@ -61,22 +65,90 @@ final class EmitterMedia {
                 word = 3 | (BiomeColors.getWaterColor(world, pos) & 0xFFFFFF) << 8;
             for (int v = 0; v < 4; ++v) quads.put(base + 24 * v + 23, (byte)(word >>> 8 * v));
         }
+        if (colors != null && colors.runs != null) colors.runs.gather(quads);
     }
 
     // Only use the game's tint provider on terrain that actually has
     // a single vanilla biome tint. Leave custom layers, emitters and
     // entity geometry alone. Consecutive faces often share an owner.
-    private static final class TerrainColors implements TerrainCodec.Tint {
+    private static final class TerrainColors implements TerrainCodec.Tint, CanopyFaces.Cells {
         private final ClientWorld world;
         private final MinecraftClient client;
         private final int ox, oy, oz;
         private final BlockPos.Mutable pos = new BlockPos.Mutable();
         private int last = -1, rgb;
+        private int lastOwner = -1, lastModel = -1;
+        private TerrainCodec.ModelRuns runs;
+        private Object leafBlock;
+        private CanopyFaces models;
+        private final float[] corners = new float[12];
 
         TerrainColors(MinecraftClient client, ClientWorld world, int sx, int sy, int sz) {
             this.client = client;
             this.world = world;
             ox = sx << 4; oy = sy << 4; oz = sz << 4;
+        }
+
+        @Override public Object leafBlock(int cell) {
+            if (cell != lastOwner) {
+                lastOwner = cell;
+                pos.set(ox+(cell&15),oy+((cell>>4)&15),oz+(cell>>8));
+                var state = world.getBlockState(pos);
+                leafBlock = state.isIn(BlockTags.LEAVES) ? state.getBlock() : null;
+            }
+            return leafBlock;
+        }
+
+        private void label(ByteBuffer quads, int at, int owner, int role) {
+            int cell = owner & 4095;
+            if (TerrainProvider.COMPACT) {
+                if (runs == null) runs = new TerrainCodec.ModelRuns(quads.limit() / TerrainCodec.QUAD_BYTES);
+                runs.add(at / TerrainCodec.QUAD_BYTES,cell,
+                        (role & 255) == 0 ? owner >>> CanopyFaces.ORDER_SHIFT : 0);
+            } else if (lastModel != cell) role |= BlockMaterial.MODEL_START;
+            quads.putInt(at+96,role);
+            lastModel = cell;
+        }
+
+        int classifySolid(ByteBuffer quads, int at) {
+            int material = quads.getInt(at+96);
+            if ((material & 0xffffff) != 0) return -1;
+            if (models == null && SpectralClient.materials != null)
+                models = SpectralClient.materials.leafModels(client);
+            if (models == null || !models.maybeSupport(quads,at)) return -1;
+            int owner = models.find(quads,at,this);
+            if (owner < 0 || (owner & CanopyFaces.SUPPORT) == 0) return -1;
+            int cell = owner & 4095;
+            label(quads,at,owner,material | BlockMaterial.LEAF_MESH);
+            return cell;
+        }
+
+        int classifyCutout(ByteBuffer quads, int at) {
+            int material = quads.getInt(at+96);
+            boolean plain = (material & 0xffffff) == 4;
+            if (!plain && (!BlockMaterial.panel(material) || (quads.getInt(at+20) & 0xffffff) == 0xffffff))
+                return -1;
+            if (models == null && SpectralClient.materials != null)
+                models = SpectralClient.materials.leafModels(client);
+            int owner = models == null ? -1 : models.find(quads,at,this);
+            if (owner >= 0) {
+                int cell = owner & 4095;
+                if (plain) {
+                    int role = (owner & CanopyFaces.SUPPORT) != 0
+                            ? material | BlockMaterial.LEAF_MESH : BlockMaterial.leafCutout(material,true);
+                    label(quads,at,owner,role);
+                }
+                return cell;
+            }
+            if (!plain) return -1;
+            // Untagged or dynamic models can still use an arbitrary
+            // sprite. The owning block is the last available hint.
+            int cell = TerrainCodec.ownerCell(quads,at);
+            if (cell < 0 || leafBlock(cell) == null) return cell;
+            for (int i = 0; i < 4; ++i) for (int j = 0; j < 3; ++j)
+                corners[3*i+j] = quads.getFloat(at+24*i+4*j);
+            quads.putInt(at+96,BlockMaterial.leafCutout(material,!TerrainCodec.unitFace(corners)));
+            return cell;
         }
 
         @Override public int rgb(int x, int y, int z, boolean water) {

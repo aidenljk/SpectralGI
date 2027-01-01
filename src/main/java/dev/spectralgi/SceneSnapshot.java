@@ -142,12 +142,11 @@ public final class SceneSnapshot {
         var view = SpectralClient.lastPresented;
         if (view == null) throw new IllegalStateException("no traced frame yet");
         SceneSnapshot s = view.snapshot(width, height);
+        boolean maps;
         synchronized (SpectralClient.class) {
-            if (SpectralClient.atlasCopy == null) throw new IllegalStateException("block atlas not available yet");
-            s.atlasW = SpectralClient.atlasCopyW; s.atlasH = SpectralClient.atlasCopyH; s.atlas = copy(SpectralClient.atlasCopy);
-            if (SpectralClient.specCopy != null) {
-                s.pbrW = s.atlasW; s.pbrH = s.atlasH; s.spec = copy(SpectralClient.specCopy); s.normal = copy(SpectralClient.normalCopy);
-            }
+            s.atlasW = SpectralClient.tracedAtlasWidth; s.atlasH = SpectralClient.tracedAtlasHeight;
+            if (s.atlasW == 0 || s.atlasH == 0) throw new IllegalStateException("block atlas not available yet");
+            maps = SpectralClient.materialMaps;
         }
         s.sections.addAll(Scene.snapshot(radius));
         if (reserveRows == 0) {
@@ -164,8 +163,25 @@ public final class SceneSnapshot {
         } catch (RuntimeException | UnsatisfiedLinkError e) {
             SpectralClient.LOG.warn("Snapshot without the HDRI", e);
         }
-        s.entities = EntityCapture.addTo(s, reserveRows);
+        s.entities = EntityCapture.addTo(s, reserveRows, maps);
         return s;
+    }
+
+    /** Allocate each plane once after measuring the entity shelf. The live
+     * and captured shelves can have different heights. */
+    void readAtlas(int rows, boolean maps) {
+        int w = atlasW, h = atlasH;
+        atlas = EntityAtlas.plane(w, h, rows, 0);
+        NativeBridge.copyAlbedo(w, h, 0, 0, w, h, 1, atlas);
+        if (maps) {
+            spec = EntityAtlas.plane(w, h, rows, 0x00000a28);
+            normal = EntityAtlas.plane(w, h, rows, 0xffff8080);
+            NativeBridge.copyPbr(w, h, spec, normal);
+            pbrW = w;
+            pbrH = h + rows;
+        }
+        atlasUvRows = rows > 0 ? h : 0;
+        atlasH = h + rows;
     }
 
     /** Update the camera's directional ranges after changing the eye or cropping terrain.
@@ -181,12 +197,6 @@ public final class SceneSnapshot {
         return distances != null;
     }
 
-    private static ByteBuffer copy(ByteBuffer b) {
-        ByteBuffer d = ByteBuffer.allocateDirect(b.capacity()).order(ByteOrder.nativeOrder());
-        ByteBuffer src = b.duplicate(); src.clear(); d.put(src); d.flip();
-        return d;
-    }
-
     public void save(Path file) throws IOException {
         validateFrame(camera, originX, originZ, exposure);
         RenderIO.bytes(width, height, 16);
@@ -200,7 +210,10 @@ public final class SceneSnapshot {
         if (tiers == null) throw new IOException("Missing live distance settings");
         LiveDisplay display = liveDisplay;
         int version = display != null ? VERSION : !tiers.equals(LiveTiers.DEFAULT) ? 5 : camera.length > BASE_CAMERA ? 4 : 3;
-        RenderIO.replace(file, out -> {
+        // High-resolution maps can occupy hundreds of MiB. Independent gzip
+        // members keep the same uncompressed fingerprint and bounded staging.
+        long mapBytes = (long)atlasW * atlasH * (spec != null ? 12 : 4);
+        RenderIO.checkpoint(file, mapBytes, out -> {
             out.writeInt(MAGIC);
             out.writeInt(version);
             out.writeDouble(originX); out.writeDouble(originZ); out.writeFloat(exposure);

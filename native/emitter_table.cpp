@@ -123,8 +123,8 @@ void Renderer::selectLights(const CameraBlock& camera) {
     std::vector<Emitter> list;
     list.reserve(found.size());
     const int rows=atlasUvRows>0?atlasUvRows:atlasHeight;
-    const bool pbr=pbrWidth==atlasWidth && pbrHeight==atlasHeight && !emissionAlpha.empty();
-    const lightProfile::Atlas map{atlasWidth,atlasHeight,rows,cpuAtlas.data(),pbr?emissionAlpha.data():nullptr};
+    const bool pbr=pbrWidth==atlasWidth && pbrHeight==atlasHeight && materials;
+    const lightProfile::Atlas map{atlasWidth,atlasHeight,rows,cpuAtlas.data(),nullptr,pbr?&materials->spec:nullptr};
     lightProfile::Cache cache;
     static const bool restrictFaces=[] {
         const auto* flag=std::getenv("SPECTRALGI_EMITTER_CROP");
@@ -179,13 +179,14 @@ void Renderer::selectLights(const CameraBlock& camera) {
     upload(emitterTable,list.data(),list.size()*sizeof(Emitter));
     if (allEmitters || spectralActive || groupedLights) {
         float power=0.f;
-        const auto cdf=emitterDistribution(list,&power);
+        auto cdf=emitterDistribution(list,&power);
         if (!cdf.empty()) {
-            upload(emitterCdf,cdf.data(),cdf.size()*sizeof(unsigned));
             if (groupedLights) {
                 tree.setMass(cdf,allEmitters?1.f:power);
                 upload(lightNodes,tree.nodes.data(),tree.nodes.size()*sizeof(LightNode));
+                indexLightDistribution(cdf);
             }
+            upload(emitterCdf,cdf.data(),cdf.size()*sizeof(unsigned));
         }
     }
     // Direct camera images must find their paired proposal even in

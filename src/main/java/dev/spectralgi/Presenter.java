@@ -1,6 +1,9 @@
 package dev.spectralgi;
 
 import java.nio.ByteBuffer;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.render.Camera;
+import org.joml.Matrix4f;
 import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 import static org.lwjgl.opengl.GL33C.*;
@@ -84,7 +87,7 @@ final class Presenter {
             uniform mat4 invViewProj;
             in vec2 uv;
             out vec4 result;
-            """ + ATMOSPHERE + """
+            """ + ATMOSPHERE + DetailDepth.GLSL + """
             float fogAmount(vec3 p) {
                 float d = fogShape == 0 ? length(p) : max(length(p.xz), abs(p.y));
                 if (d <= fogRange.x) return 0.0;
@@ -117,6 +120,10 @@ final class Presenter {
                     }
                     if (useDepth == 0) depth = 0.0;
                 }
+                if (useDepth == 2) {
+                    float front = texelFetch(rasterDepth,ivec2(gl_FragCoord.xy),0).r;
+                    if (depth > front && (color.a < 0.999 || !promoted(front))) discard;
+                }
                 gl_FragDepth = depth;
                 result = vec4(daylightLook(color.rgb, color.a), color.a);
             }
@@ -127,6 +134,7 @@ final class Presenter {
     private static final int GLOW_W = PLATE_W / 2, GLOW_H = PLATE_H / 2;
     private static final int EXTRA_BYTES = PLATE_BYTES + VOLUME_BYTES + 8 * GLOW_W * GLOW_H;
     private int program, vao, texture, depthTexture, pbo, w, h, skyTexture;
+    private final DetailDepth detailDepth = new DetailDepth();
     private int cloudTexture, glowTexture;
     private boolean skyActive, cloudActive, glowActive;
     private int depthTermsUniform, useDepthUniform, fogOnUniform, fogShapeUniform, fogColorUniform, fogRangeUniform, invViewProjUniform;
@@ -151,6 +159,7 @@ final class Presenter {
         glUniform1i(glGetUniformLocation(program, "traced"), 0);
         glUniform1i(glGetUniformLocation(program, "tracedDepth"), 1);
         glUniform1i(glGetUniformLocation(program, "plate"), 2);
+        detailDepth.initialize(program);
         glUseProgram(0);
         depthTermsUniform = glGetUniformLocation(program, "depthTerms");
         useDepthUniform = glGetUniformLocation(program, "useDepth");
@@ -255,8 +264,10 @@ final class Presenter {
     int tracedDepth() { return depthTested ? depthTexture : 0; }
 
     /** depthM22/M32: vanilla projection terms (view z -> clip z) for the depth-tested composite. */
-    void composite(float depthM22, float depthM32, Fog fog, float daylight) {
-        try (GlState state = new GlState(3, 1)) {
+    void composite(MinecraftClient client, Camera camera, Matrix4f projection, Matrix4f view, Fog fog, float daylight) {
+        float depthM22=projection.m22(), depthM32=projection.m32();
+        boolean cutouts=depthTested && detailDepth.prepare(client,camera);
+        try (GlState state = new GlState(cutouts ? 5 : 3, 1)) {
             glActiveTexture(GL_TEXTURE0);
             glBindTexture(GL_TEXTURE_2D, texture);
             glActiveTexture(GL_TEXTURE1);
@@ -265,7 +276,7 @@ final class Presenter {
             boolean useDepth = depthTested;
             if (useDepth) {
                 glEnable(GL_DEPTH_TEST);
-                glDepthFunc(GL_LEQUAL);
+                glDepthFunc(cutouts ? GL_ALWAYS : GL_LEQUAL);
             } else glDisable(GL_DEPTH_TEST);
             // Traced surfaces (water and glass included) write their depth, so vanilla particles drawn
             // later behind a traced water surface are hidden instead of painted over it.
@@ -276,7 +287,7 @@ final class Presenter {
             glDisable(GL_SCISSOR_TEST);
             glUseProgram(program);
             glUniform2f(depthTermsUniform, depthM22, depthM32);
-            glUniform1i(useDepthUniform, useDepth ? 1 : 0);
+            glUniform1i(useDepthUniform, cutouts ? 2 : useDepth ? 1 : 0);
             glUniform1i(glGetUniformLocation(program, "usePlate"), skyActive ? 1 : 0);
             if (skyActive) {
                 glActiveTexture(GL_TEXTURE2);
@@ -293,12 +304,15 @@ final class Presenter {
                 glUniform4f(fogColorUniform, fade.red(), fade.green(), fade.blue(), fade.alpha());
                 glUniform2f(fogRangeUniform, fade.start(), fade.end());
                 glUniform1i(fogShapeUniform, fade.sphere() ? 0 : 1);
-                try (var stack = org.lwjgl.system.MemoryStack.stackPush()) {
-                    glUniformMatrix4fv(invViewProjUniform, false, fog.invViewProj().get(stack.mallocFloat(16)));
-                }
             }
+            if (fogged || cutouts) try (var stack = MemoryStack.stackPush()) {
+                var inverse = fogged ? fog.invViewProj() : new Matrix4f(projection).mul(view).invert();
+                glUniformMatrix4fv(invViewProjUniform, false, inverse.get(stack.mallocFloat(16)));
+            }
+            if (cutouts) detailDepth.bind();
             glBindVertexArray(vao);
             glDrawArrays(GL_TRIANGLES, 0, 3);
+            if (cutouts) detailDepth.finish();
         }
     }
 
@@ -366,6 +380,7 @@ final class Presenter {
         if (readback != null) { MemoryUtil.memFree(readback); readback = null; }
     }
     void close() {
+        detailDepth.close();
         clearTarget();
         if (vao != 0) glDeleteVertexArrays(vao);
         if (program != 0) glDeleteProgram(program);

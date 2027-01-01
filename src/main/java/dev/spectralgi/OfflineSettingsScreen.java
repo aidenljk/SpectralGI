@@ -146,6 +146,8 @@ final class OfflineSettingsScreen extends GameOptionsScreen {
             if (s.adaptive) {
                 integ.add(option("adaptive_estimator", e -> l(e.adaptiveMerging ? "spectralgi.adaptive.consistent" : "spectralgi.adaptive.unbiased"),
                         e -> e.adaptiveMerging = !e.adaptiveMerging, true));
+                integ.add(option("adaptive_water", e -> on(e.adaptiveWater), e -> e.adaptiveWater = !e.adaptiveWater));
+                integ.add(option("adaptive_canopy", e -> on(e.adaptiveCanopy), e -> e.adaptiveCanopy = !e.adaptiveCanopy));
             } else {
                 integ.add(option("integrator", e -> l("spectralgi.integrator." + e.integrator.name()),
                         e -> e.integrator = OfflineSettings.Integrator.values()[(e.integrator.ordinal() + 1) % OfflineSettings.Integrator.values().length], true));
@@ -212,6 +214,8 @@ final class OfflineSettingsScreen extends GameOptionsScreen {
             else if (e.png) { e.png = false; e.exr = true; }
             else { e.exr = true; e.png = true; }
         }, true));
+        if (!cinema && s.exr) out.add(option("color_exr", e -> on(e.colorExr), e -> e.colorExr = !e.colorExr));
+        if (cinema && s.exr) out.add(option("movie_rgb", e -> on(e.cinemaColorExr), e -> e.cinemaColorExr = !e.cinemaColorExr));
         if (s.png) {
             out.add(option("look", e -> on(e.look), e -> e.look = !e.look));
             out.add(option("shader_pack", e -> packLabel(e.shaderPack), e -> e.shaderPack = nextPack(e.shaderPack)));

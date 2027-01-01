@@ -3,6 +3,7 @@ package dev.spectralgi;
 import dev.spectralgi.FilmScript.Action;
 import dev.spectralgi.FilmScript.Key;
 import dev.spectralgi.FilmScript.Spec;
+import dev.spectralgi.api.Environment;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -57,7 +58,7 @@ import static org.lwjgl.opengl.GL33C.*;
  *                        snowCoating (off or mm,radius), bubbles (off or falls,wake),
  *                        bubbleVolumes (underwater, same syntax as fogVolumes),
  *                        heightFog (off or density,baseY,falloff,g), fogVolumes (off or worldX,y,worldZ,rx,ry,rz,density),
- *                        suntilt, moonDiameter (0.1..4 degrees), aerial, cloudIce (off or 0..1), farbounces, entities, blockmodels, modellimit (0..4096), traced (none | boats | player | all), fov (degrees,
+ *                        suntilt, moonDiameter (0.1..6.5 degrees), aerial, cloudIce (off or 0..1), farbounces, entities, blockmodels, modellimit (0..4096), traced (none | boats | player | all), fov (degrees,
  *                        0 = the game's), distance
  *   time TICKS           time of day (the day cycle stops)
  *   weather clear|rain|thunder   (clear unless the script says otherwise; the weather cycle stops)
@@ -347,7 +348,7 @@ final class Film {
             case "ambient" -> CameraFrame.ambient = Float.parseFloat(v);
             case "suntilt" -> CameraFrame.sunTilt = Float.parseFloat(v);
             case "moondiameter" -> {
-                WeatherState.moonDiameter = SceneEdits.number("moon-diameter", v, .1f, 4);
+                WeatherState.moonDiameter = SceneEdits.number("moon-diameter", v, .1f, Environment.MAX_MOON_DIAMETER);
                 WeatherState.settingsChanged();
             }
             case "aerial" -> CameraFrame.aerialStrength = Float.parseFloat(v);

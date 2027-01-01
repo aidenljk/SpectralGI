@@ -21,11 +21,12 @@ static void check(int count,bool coincident) {
     }
     sgi::LightTree tree(lights,true);
     assert(tree.nodes.size()==size_t(count*2-1));
-    const auto cdf=sgi::emitterDistribution(lights);
+    auto cdf=sgi::emitterDistribution(lights);
     tree.setMass(cdf);
     assert(tree.nodes.front().power==1.f);
     LightSlot cut[LIGHT_SLOTS];
-    params.groupedLights=1;
+    sgi::indexLightDistribution(cdf);
+    params.groupedLights=count>=LIGHT_INDEX_MIN?LIGHT_INDEXED:1;
     params.emitterCdf=cdf.data();
     params.emitterCount=count;
     params.lightCells=cut;
@@ -77,10 +78,21 @@ static void support(int count) {
     std::vector<Emitter> lights(count);
     lights.front().info.w=1;
     if(count>1) lights.back().info.w=4;
-    const auto cdf=sgi::emitterDistribution(lights);
+    auto cdf=sgi::emitterDistribution(lights);
+    assert(cdf.back()==~0u);
+    sgi::indexLightDistribution(cdf);
+    params.groupedLights=count>=LIGHT_INDEX_MIN?LIGHT_INDEXED:1;
     params.emitterCdf=cdf.data();
     params.emitterCount=count;
-    assert(cdf.back()==~0u);
+    assert(cdf.size()==count+(count>=LIGHT_INDEX_MIN?LIGHT_BUCKETS+1u:0u));
+    for(unsigned j=0;j<LIGHT_BUCKETS;++j) {
+        const unsigned word=j<<LIGHT_INDEX_SHIFT;
+        for(unsigned w:{word-1,word,word+1}) {
+            const auto i=int(std::lower_bound(cdf.begin(),cdf.begin()+count,w)-cdf.begin());
+            assert(globalEmitter(w)==i);
+            assert(emitterAt(w,std::max(0,i-5),std::min(count,i+4))==i);
+        }
+    }
     int empty=0;
     double total=0,ideal=0;
     float previous=0;
@@ -249,10 +261,88 @@ static void lightFamilies() {
     assert(empty.pEmitters==0.f && empty.pEnv==.5f && empty.pSun==.5f);
 }
 
+// Verify the intervals after a new emission table is installed in the
+// same tree. This also catches a stale leaf power after a dark frame.
+static unsigned checkMass(const std::vector<LightNode>& nodes,unsigned at,
+                          const std::vector<unsigned>& cdf,float scale) {
+    const auto& node=nodes[at];
+    unsigned end=node.first+1;
+    if(node.child) {
+        assert(nodes[node.child].first==node.first);
+        const auto mid=checkMass(nodes,node.child,cdf,scale);
+        assert(nodes[node.child+1].first==mid);
+        end=checkMass(nodes,node.child+1,cdf,scale);
+    }
+    const auto from=node.first?cdf[node.first-1]+1ull:0ull;
+    const auto to=cdf[end-1]+1ull;
+    assert(node.power==float(to-from)*0x1p-32f*scale);
+    return end;
+}
+
+static void boxDistances() {
+    static_assert(sizeof(LightNode)==32);
+    LightNode n{};
+    n.center.w=1023.f*1023.f;
+    n.extent=1u|(4u<<10)|(18u<<20);
+    assert(LightCut::boxDistance2(n,vec(-1,4,0))<1.e-8f);
+    assert(std::abs(LightCut::boxDistance2(n,vec(4,0,-22))-25.f)<1.e-4f);
+    n.center.w=0.f;
+    assert(LightCut::boxDistance2(n,vec(2,3,6))==49.f);
+}
+
+// Keep a nearby fixture resolvable when the same world contains long
+// horizontal emitters far below the receiver. The cut must still be a
+// complete partition, including the dimmest lamp at the far end.
+static void seam() {
+    std::vector<Emitter> faces;
+    auto add=[&](float x,float y,float z,float power) {
+        Emitter light{};
+        light.ident.y=float(faces.size());
+        light.corner={x,y,z,1.f};
+        light.info.w=power;
+        faces.push_back(light);
+    };
+    for(int j=0;j<23;++j) for(int i=0;i<193;++i)
+        add(float(i-96)*1.75f,-60.f+3.f*(j%5),14.f*(j-11),.75f+.2f*(i%4));
+    for(int i=0;i<36;++i)
+        add(15.f+(i%6),1.f+.14f*(i%5),float(i/6)-6.f,1.2f);
+    add(0.f,1.f,0.f,.25f);
+    auto nearId=faces.back().ident.y;
+    sgi::LightTree tree(faces,true);
+    const auto cdf=sgi::emitterDistribution(faces);
+    tree.setMass(cdf);
+    LightSlot cut[LIGHT_SLOTS];
+    params.groupedLights=1;
+    params.emitterCdf=cdf.data();
+    params.emitterCount=int(faces.size());
+    params.lightCells=cut;
+    LightCut::build(tree.nodes.data(),vec(1.f,2.f,1.f),4.f,cut);
+    double total=0,nearMass=0;
+    for(int i=0;i<params.emitterCount;++i) {
+        const float p=localEmitterProbability(0,i);
+        assert(p>0.f);
+        total+=p;
+        if(faces[i].ident.y==nearId) nearMass=p;
+    }
+    std::printf("seam fixture proposal %g, total %.9f\n",nearMass,total);
+    assert(std::abs(total-1.)<1.e-6 && nearMass>.1);
+    assert(checkMass(tree.nodes,0,cdf,1.f)==faces.size());
+    for(auto& e:faces) e.info.w=0;
+    tree.setMass(sgi::emitterDistribution(faces),0.f);
+    for(const auto& n:tree.nodes) assert(n.power==0.f);
+    for(size_t i=0;i<faces.size();++i) faces[i].info.w=i%101==0?5.f:.002f;
+    const auto changed=sgi::emitterDistribution(faces);
+    tree.setMass(changed,3.125f);
+    assert(checkMass(tree.nodes,0,changed,3.125f)==faces.size());
+}
+
 int main() {
+    boxDistances();
+    seam();
     lightFamilies();
     deck();
-    for(int n:{1,2,521,65536,1000002}) support(n);
+    for(int n:{1,2,255,256,521,65536,1000002}) support(n);
+    params.groupedLights=0;
     ranges();
     smallCells();
     for(int n:{17,32,257,1200,8192,32769}) check(n,false);

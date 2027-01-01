@@ -356,12 +356,12 @@ public final class RenderQueue {
         }
         scene.uploadOffline();
         NativeBridge.offlineWarmAdaptive(0);                // a photo always starts cold (a cinema job may have stopped mid-way)
-        NativeBridge.offlineBegin(w, h, s.toNative(scene.cameraMedium), scene.camera, null, true);
+        NativeBridge.offlineBegin(w, h, s.withBudget(s.toNative(scene.cameraMedium)), scene.camera, null, true);
         int medium = NativeBridge.frameMedium(true);
         job.previewCamera = scene.camera.clone();
         job.previewCamera[19] = (medium & 255) == 3 ? 1 : 0;
         if (cp.sum != null) {
-            NativeBridge.offlineResume(cp.sum, cp.sq, cp.alb, cp.nor, cp.gpuPasses, cp.iteration);
+            NativeBridge.offlineResumeFilm(cp.sum, cp.sq, cp.alb, cp.nor, cp.motion, cp.gpuPasses, cp.iteration);
             System.out.printf(java.util.Locale.ROOT, "[SpectralGI] render %s: resumed at %d samples, %.0f s%n", job.id, cp.pass, cp.seconds);
         }
         Accumulation acc = progressive(job, w, h, s, cp, pause);
@@ -640,8 +640,18 @@ public final class RenderQueue {
     }
 
     static float[] displayLinear(float[] rgb, int w, int h, float exposure, boolean look, float[] camera, float[] water) {
+        return displayLinear(rgb, w, h, exposure, look, camera, water, null);
+    }
+
+    static float[] displayLinear(float[] rgb, int w, int h, float exposure, boolean look, float[] camera, float[] water,
+                                 byte[] surfaces) {
+        return displayLinear(rgb,w,h,exposure,look,camera,water,surfaces,0);
+    }
+
+    static float[] displayLinear(float[] rgb, int w, int h, float exposure, boolean look, float[] camera, float[] water,
+                                 byte[] surfaces,float spread) {
         if (look || Environment.hasPerceptualDisplay(camera)) {
-            float[] developed = Look.image(rgb, w, h, exposure, camera, look, water);
+            float[] developed = Look.image(rgb, w, h, exposure, camera, look, water, surfaces,spread);
             if (developed != null) return developed;
         }
         float[] out = new float[3 * w * h];

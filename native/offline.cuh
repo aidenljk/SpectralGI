@@ -301,8 +301,12 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
             const MediumSpec ms=mediumSpectral(s.media.current,s.w);
             // Reuse the walk's primary hit, including its cutout decision
             // and incident medium. A light-only diagnostic gives NEE full weight.
-            if(camSegment && !bsdfOnly && !lightOnly)
+            if(camSegment && !bsdfOnly && !lightOnly) {
                 rgb=equiCamera(tracer,s.o,s.d,s.media,ms,s.w,sceneLights,nl,key,h,seed,eqCam);
+#ifdef SG_AUDIT_PATH
+                pathAudit::report(rgb,pathAudit::EquiAngular,OFF.pass,&s);
+#endif
+            }
             // Long beam, before sampling a collision. Null boundaries can split the
             // straight camera path into segments. beta already accounts for earlier ones.
             const bool waterPhotons=causticOwned && OFF.mediumHead && OFF.volumes &&
@@ -313,6 +317,9 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
             const bool beam=waterEstimate==waterBeam::Segment;
             if (beam) {
                 const V b=cm->beam(s.o,s.d,hit?h.t:openWaterEnd(s.o,s.d),s.beta,ms,s.w,seed);
+#ifdef SG_AUDIT_PATH
+                pathAudit::report(b,pathAudit::Beam,OFF.pass,&s,laneWavelength(s.w,s.band));
+#endif
                 rgb=rgb+b;
                 cm->note(b);
             }
@@ -543,9 +550,17 @@ SG V offlineSample(const T& tracer,V o,V d,Media media,unsigned& seed,OfflineAov
                 // (reconnected samples: per-lane BSDF at the reconnection vertex, results into the lane accumulators)
                 const LaneWo* lwp=laneHere?&cm->mem->lw:nullptr;
                 SP* lanes=reconLanes?&cm->mem->acc:nullptr;
-                if(!vertex.medium && !(OFF.ptcOff&4)) photons=photons+cm->merge(p,vertex,s.beta,s.w,s.depth,foot,alone,lwp,lanes);
-                if(!(OFF.ptcOff&2) && !alone) photons=photons+cm->connect(tracer,p,vertex,s.beta,s.w,s.media,seed,foot,lwp,lanes);
-                if(volOwned) photons=photons+cm->mergeVolume(p,vertex,s.beta,s.w,s.media,lwp,lanes);
+                auto addPhoton=[&](V term,int source) {
+#ifdef SG_AUDIT_PATH
+                    pathAudit::report(term,source,OFF.pass,&s,laneWavelength(s.w,s.band));
+#else
+                    (void)source;
+#endif
+                    photons=photons+term;
+                };
+                if(!vertex.medium && !(OFF.ptcOff&4)) addPhoton(cm->merge(p,vertex,s.beta,s.w,s.depth,foot,alone,lwp,lanes),pathAudit::SurfaceMerge);
+                if(!(OFF.ptcOff&2) && !alone) addPhoton(cm->connect(tracer,p,vertex,s.beta,s.w,s.media,seed,foot,lwp,lanes),pathAudit::PhotonConnection);
+                if(volOwned) addPhoton(cm->mergeVolume(p,vertex,s.beta,s.w,s.media,lwp,lanes),pathAudit::VolumeMerge);
                 if(reconLanes) reconLum+=luminance(photons); else rgb=rgb+photons;
                 cm->note(photons);
             }

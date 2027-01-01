@@ -1,0 +1,6 @@
+arrival|3100|tp @s 958.5 155 842.5 180 12;weather clear 20000;gamerule randomTickSpeed 0|6
+court|3400|fill 945 148 819 972 164 843 air;fill 948 150 820 968 150 840 polished_deepslate;fill 953 150 825 963 150 838 quartz_block;fill 955 150 826 961 150 836 copper_block;fill 956 150 827 960 150 835 water;fill 949 151 821 967 155 821 oxidized_copper;fill 951 151 823 953 153 836 oak_leaves[persistent=true];fill 963 151 823 965 153 836 oak_leaves[persistent=true];fill 954 151 823 962 154 824 oak_leaves[persistent=true];fill 956 151 829 956 153 829 copper_block;fill 956 151 829 956 154 829 diamond_block;fill 958 151 829 958 154 829 gold_block;fill 960 151 829 960 152 829 iron_block;fill 959 151 832 959 151 832 sea_lantern;tp @s 958.5 152.4 838.5 180 12|4
+leaves|2100|tp @s 955.36 151.35 835.9 123 8|4
+metal|8600|tp @s 957.72 151.67 831.6 174 8|4
+metal2|8600|tp @s 957.72 151.67 831.6 174 8|5
+metal3|8600|tp @s 957.72 151.67 831.6 174 8|5

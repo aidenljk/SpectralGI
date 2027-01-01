@@ -327,14 +327,19 @@ final class EntityCapture {
         return new SceneSnapshot.Section(kx, ky + keyOffset, kz, mesh.count(), out);
     }
 
-    /** Photo / recording base: entities into the snapshot, the atlas grown by the region (reserveRows: fixed size). */
-    static EntityAtlas addTo(SceneSnapshot s, int reserveRows) {
-        EntityAtlas region = new EntityAtlas(s.atlasW, s.atlasH, reserveRows > 0 ? reserveRows : 4096);
+    /** Measure the shelf before copying the texture planes. Recorded patches
+     * keep the same coordinates, including a partially filled last row. */
+    static EntityAtlas addTo(SceneSnapshot s, int reserveRows, boolean maps) {
+        int requested = reserveRows > 0 ? reserveRows : 4096;
+        int room = Math.min(requested, EntityAtlas.availableRows(s.atlasW, s.atlasH));
+        if (room < requested) SpectralClient.LOG.warn("Block atlas leaves {} rows for entity textures", room);
+        EntityAtlas region = new EntityAtlas(s.atlasW, s.atlasH, room);
         Frame f = capture(region);
-        int rows = reserveRows > 0 ? reserveRows : region.rows;
-        if (rows > 0 && (f != null && f.section() != null || reserveRows > 0)) {
-            rows = (rows + 3) & ~3;
-            grow(s, rows);
+        int rows = reserveRows > 0 ? room : f != null && f.section() != null ? region.rows : 0;
+        int aligned = (rows + 3) & ~3;
+        if (DetailAtlas.live != null) DetailAtlas.live.capture(s,aligned,maps,reserveRows>0);
+        else s.readAtlas(aligned, maps);
+        if (rows > 0) {
             EntityAtlas.apply(s.atlas, s.atlasW, s.atlasUvRows, region.patches);
             region.patches.clear();
         }
@@ -342,15 +347,4 @@ final class EntityCapture {
         return region;
     }
 
-    /** Appends `rows` rows below the block atlas (and default PBR rows: rough dielectric, flat normal, no AO). */
-    private static void grow(SceneSnapshot s, int rows) {
-        int w = s.atlasW, h = s.atlasH;
-        s.atlas = EntityAtlas.append(s.atlas, w, h, rows, 0);
-        if (s.spec != null && s.normal != null && s.pbrW == w && s.pbrH == h) {
-            s.spec = EntityAtlas.append(s.spec, w, h, rows, 0x00000a28);
-            s.normal = EntityAtlas.append(s.normal, w, h, rows, 0xffff8080);
-            s.pbrH = h + rows;
-        }
-        s.atlasUvRows = h; s.atlasH = h + rows;
-    }
 }

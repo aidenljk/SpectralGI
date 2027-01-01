@@ -17,6 +17,74 @@ spectrum by default. Older captures use their stored model. Turn off the spectru
 the analytic wave trains for a cheaper comparison. Disabling wind waves also disables their
 displacement, impact field and whitewater.
 
+## Choosing a photo estimator
+
+Adaptive photos have a **Water paths** switch for both accuracy modes.
+For a GPU job with a time or sample budget, the renderer checks the
+camera medium and traces a 96 × 54 pinhole view of water, including water
+behind glass. It decides how to trace the frame before linking the
+optional modules. The survey reads geometry and material labels only. The film uses the selected aperture,
+focus, shutter, wavelength distribution and full output resolution.
+
+* Underwater, or with at least 2% water in that view, the default is
+  guided camera paths. The very first iteration contributes to the film.
+  Each pixel gets one path per iteration. A path still refracts,
+  scatters in water and can reach a light after a caustic chain. No
+  photons are merged. For a pool lit through a small gap, compare with
+  the full tile selector, which can reach a rare caustic from the light.
+  Turn off **Water paths** or pass `--adaptive-water off` to
+  `Headless photo` for that comparison.
+* Wavelength reconnection can share the work of a smooth dispersive
+  crossing from air. It costs additional compilation, memory and time
+  per sample. With water dispersion on, the automatic plan tries it for
+  an air camera with at least 20% guide coverage. Water displacement
+  rules it out. A small coverage disables that strategy only. The rays
+  still use wavelength-dependent refraction. Turning off **Water
+  paths** does not force reconnection.
+
+Manual integrators, forced techniques and direct unbudgeted calls retain
+their selection. The fraction of useful light paths varies between shots.
+Inspect the film's adaptive report for the plan that actually ran. The
+`adaptive_water` and `adaptive_canopy` fields record the requested options.
+
+### Daylight under a canopy
+
+The **Canopy paths** switch reuses those 5,184 rays. A dry air camera
+in daylight can start with guided camera paths when at least 10% of
+first hits are labelled leaves and at least 0.5% of rays have an open
+line to the sky above the horizon. The survey allows less than 2%
+water, less than 2% clear or stained glass and ice combined, and no
+more than 1% direct emitters. Each label costs one byte. A cutout
+without a leaf label does not qualify. These thresholds describe a
+heuristic for selecting an estimator, not a restriction on what the
+film can see.
+
+The plan is fixed before tracing the image. It uses the same camera
+sampler as a water view. A patch of foliage in front of an unusual
+caustic or a tiny, bright window can still benefit from the light pass.
+Use `--adaptive-canopy off` with `Headless photo` to compare. In the
+native budget array the optional 40th float enables this choice.
+The 39th float still controls water. Older arrays retain their behaviour.
+
+The single-sample strict camera path uses scrambled nets when there are
+no reconnection, hero control or separate disc image passes. A proposal
+trained on one camera sample cannot be applied midway through the same
+net. The first blocks have lengths 1, 1, 2, 4, 8 and so on. A guide
+update publishes after each complete block through sample 256. Each
+publication starts a new scramble. Subsequent samples use the frozen
+guide. Restoring a checkpoint preserves the film and the absolute pass
+and retrains the guide. It need not reproduce an uninterrupted render
+bit for bit.
+
+For controlled measurements, set an environment variable in the
+renderer's process before launch. Use `SPECTRALGI_CAMERA_NET=0` for the
+independent stream, `SPECTRALGI_WATER_CAMERA=0` for the regular tile
+selector and `SPECTRALGI_RECONNECT=0` to disable reconnection. The
+coverage thresholds are fractions in `SPECTRALGI_WATER_COVERAGE` and
+`SPECTRALGI_RECON_COVERAGE`. Compare several seeds against an
+independent reference at the same wall time, then report cold linking
+separately. Count image iterations and paths, since they can differ.
+
 ## Water optics
 
 **Water optics** is enabled in new game captures. It works independently of waves and
@@ -148,6 +216,18 @@ unresolved slope variance to GGX width by matching the median squared radius. Th
 approximation for coarse terrain. Reference and photo paths evaluate the continuous spline
 at each sample. The far landscape still represents water by a single shaded surface.
 Use full terrain detail for underwater subjects and close-ups.
+
+### Updating water in a live scene
+
+A newly loaded scene uses a static top-level acceleration structure.
+A subsequent change to the water surface with the same topology allows
+the renderer to build an updatable instance structure. While only the
+water vertices move, the water mesh and its enclosing bounds can be
+refitted in sequence. A new window, changed instance list, compacted
+child, different handle or terrain edit requires a full build. A frozen
+view reuses its existing structure. Offline frames keep the original
+construction path. Use `SPECTRALGI_WATER_IAS=0` for a full top-level
+build on each wave change and compare the depth with `WaterGeometryTest`.
 
 ## Grazing views
 
@@ -687,7 +767,7 @@ a CUDA driver and the packaged device module.
 python tools/qa/validate.py native --only ocean --only waves --only whitecaps --only wave_frame --only showers --only hull --only ripples
 python tools/qa/validate.py java --only dev.spectralgi.WaterPatchTest
 python tools/qa/validate.py gpu --only WaterGeometryTest --only WhitecapTest --only GrazingWaterTest
-python tests/reference/sea_transform.py build/libs/spectralgi-0.5.0.jar
+python tests/reference/sea_transform.py build/libs/spectralgi-0.6.0.jar
 ```
 
 - [hull.cpp](../tests/native/hull.cpp) compares every Neumann mode of

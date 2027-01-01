@@ -65,6 +65,11 @@ negative red value after signed denoising. In the shallows the fraction
 was 32.1%. All of these pixels had positive luminance. Clipping the red
 channel at this point loses the differences between many of those hues.
 
+For interchange, [export nonnegative linear RGB](reconstruction.md#export-nonnegative-linear-rgb)
+from the finished composite. New photos with EXRs include this as `color.exr`.
+That layer preserves positive luminance in linear light. The PNG also
+uses the chosen display response described below.
+
 [film.cuh](../native/film.cuh) applies a display transform designed for these
 colours. It uses the 2021 [Oklab matrices](https://bottosson.github.io/posts/oklab/)
 and the idea of a [constant-hue projection](https://bottosson.github.io/posts/gamutclipping/).

@@ -6,10 +6,11 @@
 #include "spectrum.cuh"
 #include "transport/photon_packets.h"
 #include "reflectance_fit.h"
-#include "phase_profiles.h"
+#include "atmosphere/cloud_source.h"
 #include "atmosphere/daylight.h"
 #include "graphics_eval.cuh"
 #include "film.cuh"
+#include "atmosphere/lunar_print.h"
 #include <vector>
 #include <array>
 #include <cmath>
@@ -34,8 +35,13 @@ template<class Tables> static const Tables& cloudTables() {
     return storage.data;
 }
 
-void cloudProfile(CloudProfile& profile,float phase) {
-    if(phase<0.f) {
+void cloudProfile(CloudProfile& profile,float phase,float aperture,
+                  std::shared_ptr<cloudDrops::Aperture>& kernel) {
+    if (aperture>0.f) {
+        if (!kernel || !kernel->matches(aperture,phase<0.f))
+            kernel=std::make_shared<cloudDrops::Aperture>(aperture,phase<0.f);
+        kernel->evaluate(phase,profile);
+    } else if (phase<0.f) {
         const auto& ice=cloudTables<cloudDrops::IceTables>();
         cloudDrops::blend(ice[0],ice[1],ICE_PROFILE-phase,profile);
     } else cloudDrops::interpolate(cloudTables<cloudDrops::Tables>(),phase,profile);
@@ -510,7 +516,11 @@ void cpuStart(CpuScene&& scene,int threads) {
     if (!cpu.diffusionFaces.empty())
         params.diffusion={cpu.diffusionFaces.data(),cpu.diffusionSlots.data(),unsigned(cpu.diffusionSlots.size()-1)};
     params.atlas=cpu.atlas.data(); params.atlasWidth=cpu.atlasW; params.atlasHeight=cpu.atlasH;
-    params.specAtlas=cpu.spec.empty()?nullptr:cpu.spec.data(); params.normalAtlas=cpu.normal.empty()?nullptr:cpu.normal.data();
+    if (cpu.materials) {
+        params.specAtlas=cpu.materials->spec.words.data();
+        params.normalAtlas=cpu.materials->normal.words.data();
+        params.materialLayout=cpu.materials->layout();
+    }
     params.emitters=cpu.emitters.data(); params.emitterCount=int(cpu.emitters.size());
     params.lightPower=cpu.lightPower.empty()?nullptr:cpu.lightPower.data();
     params.lightCells=cpu.cells.empty()?nullptr:cpu.cells.data();
@@ -614,7 +624,7 @@ void lookBloomWeightsHost(float bloom,float* eta) { lookBloomWeights(bloom,eta);
 // rgb: w x h linear radiance (3 floats per pixel). out: display-relative linear colour at `exposure` with the light look
 // of the real-time display (post.cu): night look of dim pixels, bloom of the light above the threshold (same pyramid).
 void lookImage(const float* rgb,int w,int h,float exposure,float bloom,float night,float* out,const graphics::View& program,
-               const float* camera,const float* water) {
+               const float* camera,const float* water,const signed char* surfaces,float spread) {
     const bool perceptual=(unsigned(camera[C_FEATURES])&PERCEPTUAL_DISPLAY)!=0;
     const float rolloff=std::clamp(camera[C_ROLLOFF],0.f,1.f);
     const float foot=nightFoot(camera);
@@ -649,21 +659,31 @@ void lookImage(const float* rgb,int w,int h,float exposure,float bloom,float nig
     }
     float average=0, bright=0;
     const float scene=exposureMean(bins,average,bright) ? lookNightScene(std::exp2(average),night) : 0.f;
-    for (size_t i=0;i<n;++i) {
+    const auto moon=lunar::frame(camera,w,h,program.mask,spread);
+    // The unbounded linear film already contains the real lunar signal,
+    // including lens blur and clouds. Only shorten its exposure. Never
+    // project a texture onto the film, a silhouette or a reflection.
+    auto exposed=[&](size_t i,bool glow) {
         const float* p=rgb+3*i;
-        d[i]=lookNight(vec(expose(p[0]),expose(p[1]),expose(p[2])),scene,foot,adapted);
+        const V c=vec(expose(p[0]),expose(p[1]),expose(p[2]));
+        if(!moon.x1 || !(moon.reference*exposure>moon.target) || !(luminance(c)>.065f)) return c;
+        const int x=int(i%w),y=int(i/w);
+        if(!lunar::inFrame(moon,x,y) || (surfaces && (surfaces[i/8]&(1<<(i%8))))) return c;
+        const V ray=rayDirectionSized(camera,x+.5f,y+.5f,w,h);
+        const float mask=lunar::weight(moon,ray);
+        if(!(mask>0.f)) return c;
+        return lunar::bracket(moon,c*(1.f/exposure),exposure,rolloff,1.f,glow,mask)*exposure;
+    };
+    for (size_t i=0;i<n;++i) {
+        d[i]=lookNight(exposed(i,false),scene,foot,adapted);
     }
     if (bloom>0) {
-        // Bloom pyramid (post.cu bloomSource / bloomDown / bloomUp); the source is the unmodified exposed colour.
+        // Bloom pyramid (post.cu bloomSource / bloomDown / bloomUp), before the night look.
         auto bilinear=[](const std::vector<V>& img,int iw,int ih,float fx,float fy) {
             fx=clampf(fx,0.f,iw-1.f); fy=clampf(fy,0.f,ih-1.f);
             const int x0=int(fx), y0=int(fy), x1=std::min(x0+1,iw-1), y1=std::min(y0+1,ih-1);
             const float ax=fx-x0, ay=fy-y0;
             return mix3(mix3(img[size_t(y0)*iw+x0],img[size_t(y0)*iw+x1],ax),mix3(img[size_t(y1)*iw+x0],img[size_t(y1)*iw+x1],ax),ay);
-        };
-        auto exposed=[&](int x,int y) {
-            const float* p=rgb+3*(size_t(y)*w+x);
-            return vec(expose(p[0]),expose(p[1]),expose(p[2]));
         };
         std::vector<V> level[LOOK_LEVELS], sum[LOOK_LEVELS];
         int dw[LOOK_LEVELS], dh[LOOK_LEVELS];
@@ -673,7 +693,10 @@ void lookImage(const float* rgb,int w,int h,float exposure,float bloom,float nig
         }
         for (int y=0;y<dh[0];++y) for (int x=0;x<dw[0];++x) {
             V s=gray(0.f);
-            for (int k=0;k<4;++k) s=s+lookExcess(exposed(std::min(w-1,2*x+(k&1)),std::min(h-1,2*y+(k>>1))),LOOK_BLOOM_THRESHOLD,rolloff);
+            for (int k=0;k<4;++k) {
+                const size_t i=size_t(std::min(h-1,2*y+(k>>1)))*w+std::min(w-1,2*x+(k&1));
+                s=s+lookExcess(exposed(i,true),LOOK_BLOOM_THRESHOLD,rolloff);
+            }
             level[0][size_t(y)*dw[0]+x]=s*.25f;
         }
         for (int k=1;k<LOOK_LEVELS;++k)

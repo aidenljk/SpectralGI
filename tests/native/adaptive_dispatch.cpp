@@ -68,6 +68,20 @@ static void halo(const Bytes& src,int cols) {
 }
 
 int main() {
+    for(unsigned start:{0u,1u,13u,512u,65535u,1000001u}) {
+        unsigned next=start,builds=0;
+        for(unsigned i=0;i<70000;++i) {
+            auto block=AdaptiveDispatch::cameraBlock(start,i);
+            assert(block.id==next+1 && block.id<=start+i+1);
+            assert(block.train==(i<256));
+            if(block.publish) {
+                assert(i<256 && i+1==(1u<<builds));
+                next=start+i+1;
+                ++builds;
+            }
+        }
+        assert(builds==9);
+    }
     for(int x=1;x<=4;++x) for(int y=1;y<=4;++y) {
         Bytes mask(x*y);
         for(unsigned bits=0;bits<(1u<<(x*y));++bits) {

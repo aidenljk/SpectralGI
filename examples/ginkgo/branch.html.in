@@ -1,0 +1,537 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>灯下银杏 · SpectralGI</title>
+<style>
+:root{--base:#111816;--edge:#3c463e;--main:#f4efdc;--ink:#bdc5b6;--gold:#f3cb82;--mono:Consolas,ui-monospace,monospace;--song:"Songti SC",STSong,"Noto Serif CJK SC",SimSun,serif}
+*{box-sizing:border-box}
+body{margin:0;background:var(--base);color:var(--main);font:15px/1.8 system-ui,"Microsoft YaHei",sans-serif}
+button,input{font:inherit;color:inherit;cursor:pointer}
+button{border:0;background:none;min-height:44px;padding:6px 10px;touch-action:manipulation}
+button:hover{color:var(--gold)}
+button:focus-visible,input:focus-visible,canvas:focus-visible{outline:2px solid var(--gold);outline-offset:-3px}
+main{width:min(1500px,92%);margin:auto}
+header,nav,.flex,footer{display:flex;align-items:center}
+header{justify-content:space-between;min-height:82px;gap:8px}
+.brand{display:flex;align-items:center;gap:12px}
+.brand strong{font-weight:500;font-size:20px;letter-spacing:.03em}
+header span,small,.index{font:13px var(--mono);color:var(--ink);letter-spacing:.08em}
+.brand span{border-left:1px solid var(--edge);padding:3px 0 3px 15px;font:14px system-ui,"Microsoft YaHei",sans-serif}
+svg{display:block}
+.frame{border-block:1px solid var(--edge);display:grid;grid-template-columns:minmax(0,1fr) clamp(300px,27vw,374px)}
+#paper{position:relative;background:radial-gradient(ellipse at 42% 40%,#3e503f 0%,#27392f 37%,#182722 71%,#141f1c);isolation:isolate}
+#paper:after{content:"";position:absolute;inset:0;pointer-events:none;box-shadow:inset 0 0 0 1px #d9dbad0c;z-index:3}
+canvas{display:block;width:100%;height:clamp(530px,calc(100svh - 174px),940px);min-height:100%;touch-action:none;cursor:grab}
+canvas:active{cursor:grabbing}
+#loading{position:absolute;inset:24% 10% auto;font-size:15px;color:var(--gold);text-align:center}
+#loading[hidden]{display:none}
+#notes{position:absolute;inset:0;pointer-events:none;overflow:hidden}
+#notes b{position:absolute;left:0;top:0;width:12px;height:12px;margin:-6px 0 0 -6px;background:#ffe8a1;border-radius:50%;box-shadow:0 0 0 2px #192e2c,0 0 0 3px #fff9c1,0 0 15px #332714}
+#notes b span{position:absolute;top:-10px;left:22px;background:#0b1514ee;color:#f5d290;min-width:30px;height:30px;text-align:center;font:15px/30px var(--mono);border-radius:50%}
+#notes b span:before{content:"";position:absolute;top:15px;left:-7px;width:7px;height:1px;background:#fff0b9}
+#notes b.flip span{left:auto;right:22px}
+#notes b.flip span:before{left:auto;right:-7px}
+.viewbar{position:absolute;left:20px;right:20px;bottom:14px;display:flex;align-items:center;justify-content:space-between;pointer-events:none}
+.viewbar>*{pointer-events:auto}
+.viewbar button{display:flex;align-items:center;gap:6px;text-shadow:0 1px 3px #0e1613;font-size:14px}
+.tilt{display:flex;align-items:center;gap:4px;background:#101d18d9;border-radius:90px;padding-inline:4px}
+.tilt button{border-radius:50%;padding:0;min-width:44px;justify-content:center}
+#flip{padding-inline:15px;border-radius:90px;background:#101d18d9}
+aside{display:flex;flex-direction:column;gap:24px;padding:clamp(22px,2.65vw,42px) 0 clamp(20px,2.6vw,42px) clamp(26px,3.1vw,54px);align-self:center}
+nav{gap:12px;justify-content:space-between;border-bottom:1px solid var(--edge)}
+nav button{padding:0 2px 9px;font-size:16px;letter-spacing:.1em;color:var(--ink);position:relative}
+nav button[aria-pressed=true]{color:var(--gold)}
+nav button[aria-pressed=true]:after{content:"";height:2px;background:var(--gold);width:100%;position:absolute;bottom:-1px;left:0}
+.index{color:var(--gold);letter-spacing:.2em;font-size:12px}
+h1{font:400 clamp(31px,3.2vw,52px)/1.28 var(--song);margin:12px 0 14px;letter-spacing:.08em}
+p{margin:0;color:var(--ink)}
+#text{min-height:5.4em}
+.flex{justify-content:space-between;gap:8px}
+.group{border-block:1px solid var(--edge);padding:21px 0 17px}
+#amount{accent-color:var(--gold);margin:2px 0;width:100%;height:34px}
+output{font:16px var(--mono);color:var(--gold)}
+#mark{margin-top:4px;display:flex;padding-inline:0;align-items:center;gap:10px}
+#mark:before{content:"";border:1px solid #79877a;width:13px;height:13px;display:block;border-radius:50%}
+#mark[aria-pressed=true]:before{background:var(--gold);box-shadow:inset 0 0 0 3px var(--base);border-color:var(--gold)}
+#mark[aria-pressed=true]{color:var(--gold)}
+#detail{font-size:13px}
+.number{color:var(--main);font-family:var(--mono);font-variant-numeric:tabular-nums}
+footer{justify-content:space-between;gap:15px;padding:20px 0 28px;font-size:13px;color:var(--ink)}
+footer p:last-child{color:#a6b5a2}
+@media(max-width:1050px){
+ main{width:95%}aside{padding-left:24px;gap:19px}
+ canvas{height:clamp(560px,73svh,780px)}
+}
+@media(max-width:800px){
+ main{width:100%}header,footer{margin-inline:5%}header{min-height:65px}.brand strong{font-size:17px}
+ .frame{display:flex;flex-direction:column}canvas{height:clamp(330px,94vw,64svh)}
+ .viewbar{inset:auto 12px 10px}aside{display:grid;grid-template-columns:1fr 1fr;align-items:start;gap:20px 26px;width:90%;padding:13px 0 21px}
+ nav{grid-column:1/-1;justify-content:space-around}.group{border:0;padding:0}
+ #text{min-height:0}.index{display:none}h1{margin:0 0 8px;font-size:27px}
+ #detail{grid-column:1/-1}footer{flex-direction:column;align-items:flex-start;gap:6px}
+}
+@media(max-width:560px){
+ .brand span{font-size:13px}.brand{gap:9px}.brand strong{font-size:16px}
+ header>span{font-size:11px;letter-spacing:.03em}
+ aside{display:flex;gap:13px}aside>*{width:100%}#text{font-size:14px}
+ #detail{border-top:1px solid var(--edge);padding-top:12px}
+ .viewbar button{font-size:13px}#mark{margin-top:-5px}#amount{height:40px}.tilt{gap:0}
+}
+@media(max-width:367px){header>span{display:none}}
+@media(orientation:landscape) and (max-height:520px) and (min-width:560px){
+ main{width:96%}header,footer{margin-inline:0}header{min-height:44px}
+ .brand strong{font-size:16px}.brand svg{height:27px}
+ .frame{display:grid;grid-template-columns:minmax(0,1fr) clamp(246px,35vw,312px)}
+ #paper{align-self:start;height:max(238px,calc(100svh - 48px));position:sticky;top:0}
+ canvas{height:100%;min-height:0}
+ aside{display:flex;align-items:stretch;gap:7px;padding:4px 0 4px 18px;width:100%}
+ .index{display:none}h1{margin:0 0 4px;font-size:23px}
+ #text,#detail{font-size:13px;min-height:0}
+ nav{justify-content:space-between;gap:3px}nav button{padding-bottom:3px;font-size:15px}
+ .group{border:none;padding:0}#amount{height:32px;margin:0}#mark{margin-top:-5px}
+ #detail{padding-top:0}.viewbar{inset:auto 6px 5px}.tilt{gap:0}#flip{padding:0 9px}
+ button{font-size:14px}footer{padding:10px 0;flex-direction:row;gap:20px}
+}
+</style>
+</head>
+<body><main>
+<header>
+<div class="brand">
+<svg width="31" height="34" viewBox="0 0 32 35" fill="none" stroke="var(--gold)" stroke-width="1.4" aria-hidden="true">
+<path d="M16 23Q9 22 2 12L4 9 6 8 7 5 11 5 13 3 15 11 18 3 22 4 24 7 27 7 30 12Q26 18 16 23Q17 29 14 33"/>
+<path d="M6 8Q9 16 16 23Q22 16 25 7M15 11L16 23" stroke-width=".8"/>
+</svg>
+<strong>SpectralGI</strong><span>银杏水庭</span>
+</div><span>GINKGO / 01</span></header>
+<div class="frame">
+<section id="paper" aria-label="银杏三维模型">
+<canvas id="view" tabindex="0" aria-label="用方向键旋转，加减号缩放。按零键还原视角。"></canvas>
+<p id="loading" role="status">正在读取枝叶…</p>
+<div id="notes" aria-hidden="true" hidden></div>
+<div class="viewbar">
+<button id="flip"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 12a9 4 0 1 1 9 4H5m4-4-4 4 4 4M12 4v8"/></svg>看背面</button>
+<div class="tilt">
+<button id="less" aria-label="缩小"><svg width="20" height="20" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 10h12"/></svg></button>
+<button id="more" aria-label="放大"><svg width="20" height="20" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M4 10h12M10 4v12"/></svg></button>
+<button id="home" aria-label="还原视角"><svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 3v6h6M3.5 9a7 7 0 1 1 1 5"/></svg></button>
+</div>
+</div>
+</section>
+<aside>
+<nav aria-label="选择观察范围">
+<button data-range="3" aria-pressed="false">叶柄</button><button data-range="0" aria-pressed="true">枝梢</button><button data-range="1" aria-pressed="false">沿枝</button><button data-range="2" aria-pressed="false">整树</button>
+</nav>
+<div aria-live="polite" aria-atomic="true"><div class="index" id="index">02 / 04</div>
+<h1 id="name">灯下一簇</h1><p id="text">十一簇叶子分四处接在小枝上。把叶面收至零，看看每根叶柄从哪里长出来。选择「叶柄」放大其中一簇。</p></div>
+<div class="group"><label class="flex" for="amount">保留叶面<output id="percent">100%</output></label>
+<input id="amount" type="range" min="0" max="100" step="1" value="100">
+<button id="mark" aria-pressed="false">标出四处接点</button>
+</div>
+<p id="detail" aria-live="polite"></p>
+</aside>
+</div>
+<footer><p>拖动旋转，滚轮或双指缩放。方向键和加减键也能调整视角。</p>
+<p>取自《枝下月》游戏快照　·　网页预览采用简化光照</p></footer>
+</main>
+<script id="model" type="application/json">__MODEL__</script>
+<script id="vtx" type="x-shader/x-vertex">#version 300 es
+layout(location=0) in vec3 point;
+layout(location=1) in vec3 st;
+uniform mat3 frame;
+uniform vec2 shift;
+uniform vec3 target;
+out vec3 uv;
+out vec3 pos;
+void main(){
+    pos=point;
+    uv=st;
+    gl_Position=vec4(frame*(point-target),1.);
+    gl_Position.xy+=shift;
+}
+</script>
+<script id="frag" type="x-shader/x-fragment">#version 300 es
+precision highp float;
+precision highp sampler2DShadow;
+in vec3 uv;
+in vec3 pos;
+uniform sampler2D wood,woodN,gold,goldN,amber,amberN,twigGold,twigAmber;
+uniform sampler2DShadow shadow;
+uniform vec3 sun,viewer,target;
+uniform mat3 light;
+uniform float coverage;
+uniform bool depthOnly;
+out vec4 outColour;
+float shade(vec3 p,float cosine){
+    vec3 loc=(light*(p-target))*.5+.5;
+    loc.z-=.00045+.00085*(1.-abs(cosine));
+    float hit=0.;
+    for(int i=-1;i<=1;i++)for(int j=-1;j<=1;j++)
+        hit+=texture(shadow,loc+vec3(float(i),float(j),0.)*.00065);
+    return hit/9.;
+}
+void main(){
+    // Layer is constant across both triangles. Derivatives are taken before alpha rejection.
+    vec4 base,normal;
+    if(uv.z<.5){
+        base=texture(wood,uv.xy);
+        normal=texture(woodN,uv.xy);
+    }else if(uv.z<1.5){
+        base=texture(gold,uv.xy);
+        normal=texture(goldN,uv.xy);
+    }else{
+        base=texture(amber,uv.xy);
+        normal=texture(amberN,uv.xy);
+    }
+    vec3 dx=dFdx(pos),dy=dFdy(pos);
+    vec2 tx=dFdx(uv.xy),ty=dFdy(uv.xy);
+    bool leaf=uv.z>.5;
+    if(leaf){
+        // Transparent texels in this pack are black. Remove the dark fringe
+        // from ordinary averaged mips. An alpha of 0.5 in the game's gamma
+        // filter corresponds to roughly 0.218 in this linear coverage map.
+        base.rgb/=max(.001,base.a);
+        if(coverage<1.){
+            vec3 stem=uv.z<1.5?texture(twigGold,uv.xy).rgb:texture(twigAmber,uv.xy).rgb;
+            if(coverage<=0. || stem.b>coverage){
+                base.a=stem.r;
+                base.rgb=mix(vec3(119.,64.,21.),vec3(177.,112.,46.),clamp(stem.g/max(.001,stem.r),0.,1.))/255.;
+                normal=vec4(.5,.5,1.,.5);
+            }
+        }
+    }
+    if(base.a<.218) discard;
+    if(depthOnly){outColour=vec4(1.);return;}
+    vec3 g=normalize(cross(dx,dy));
+    float det=sign(tx.x*ty.y-tx.y*ty.x);
+    vec3 tangent=normalize(dx*ty.y-dy*tx.y)*det;
+    vec3 bitangent=normalize(dy*tx.x-dx*ty.x)*det;
+    vec2 slope=(normal.xy*2.-1.)*(leaf?.78:.66);
+    vec3 N=normalize(g*sqrt(max(0.,1.-dot(slope,slope)))+tangent*slope.x-bitangent*slope.y);
+    float incidence=dot(sun,N);
+    float visibility=shade(pos,dot(g,sun));
+    float direct=max(incidence,0.)+(leaf?.62:0.)*max(-incidence,0.);
+    vec3 sky=mix(vec3(.29,.24,.155),vec3(.49,.57,.54),N.y*.5+.5);
+    float ao=mix(.64,1.,normal.z);
+    vec3 sunny=vec3(1.,.91,.73)*visibility*(1.05*direct+.17);
+    vec3 halfV=normalize(sun+viewer);
+    float sparkle=pow(max(dot(N,halfV),0.),leaf?21.:8.);
+    float edge=pow(1.-max(0.,dot(N,viewer)),3.);
+    vec3 lambert=pow(base.rgb,vec3(2.2));
+    vec3 c=lambert*((sky+(leaf?.105:0.))*ao+sunny)
+         +vec3(1.,.90,.70)*(visibility*sparkle*(leaf?.13:.034)+edge*(leaf?.032:.008));
+    c=c*(1.+c*.16)/(1.+c*.34);
+    outColour=vec4(pow(max(c,vec3(0.)),vec3(.454545)),1.);
+}
+</script>
+<script>
+"use strict";
+const by=id=>document.getElementById(id);
+const model=JSON.parse(by("model").textContent);
+const scope=[...document.querySelectorAll("nav button")].sort((a,b)=>a.dataset.range-b.dataset.range);
+const scopes=["twig","arm","tree","fans"];
+const canvas=by("view"), paper=by("paper");
+const gl=canvas.getContext("webgl2",{alpha:true,antialias:true,depth:true,powerPreference:"low-power"});
+const presets=[
+  {yaw:-1.07,pitch:.01,name:"灯下枝梢",text:by("text").textContent},
+  {yaw:1.0,pitch:.15,name:"循枝向下",text:"从灯笼旁的一簇叶子回溯，沿途保留同一枝上的侧梢。把叶片收尽，可以看见细枝如何汇入逐级加粗的主干。"},
+  {yaw:.6,pitch:.20,name:"银杏全貌",text:"近处的小枝也在这棵树上。换到背面，看看枝冠的疏密和树脚的收放。地面以下的实心基础不在画面内。"},
+  {yaw:0,pitch:0,name:"扇叶九枚",text:"这一簇画在一个双面四边形上。九枚叶片各有一根叶柄，向下接到同一根嫩枝。侧转到边缘时，薄面会暂时隐去。"}
+];
+model.layers.push(model.card);
+const fmt=n=>n.toLocaleString("en-US");
+const eye=(a,b)=>[Math.sin(a)*Math.cos(b),Math.sin(b),Math.cos(a)*Math.cos(b)];
+const dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2];
+const sub=(a,b)=>a.map((x,i)=>x-b[i]);
+const clamp=(x,l,h)=>Math.max(l,Math.min(h,x));
+function frame(a,b,span,aspect=1,depth=span) {
+    const x=[Math.cos(a),0,-Math.sin(a)];
+    const y=[-Math.sin(b)*Math.sin(a),Math.cos(b),-Math.sin(b)*Math.cos(a)];
+    const z=eye(a,b);
+    const k=Math.min(1,aspect)/span;
+    const mat=x.flatMap((v,i)=>[v*k/aspect,y[i]*k,-z[i]*.9/depth]);
+    if(scopeId!==3)return mat;
+    const basis=model.card.basis;
+    return mat.map((_,i)=>{
+        const col=Math.floor(i/3),row=i%3;
+        return mat[row]*basis[col]+mat[row+3]*basis[col+3]+mat[row+6]*basis[col+6];
+    });
+}
+function worldVector(v){
+    if(scopeId!==3)return v;
+    const b=model.card.basis;
+    return v.map((_,i)=>dot(v,[b[i],b[i+3],b[i+6]]));
+}
+let scopeId=0, yaw, pitch, zoom, panX=0,panY=0,dirty=true, draw=()=>{}, lightFrame;
+const pins=model.pins.map((p,i)=>{
+    const el=document.createElement("b");
+    const span=document.createElement("span");
+    span.textContent=model.multiplicity[i];
+    el.append(span);
+    by("notes").append(el);
+    return el;
+});
+function description(){
+    const l=model.layers[scopeId];
+    by("mark").textContent=scopeId===3?"标出固定点":"标出四处接点";
+    by("detail").textContent=by("notes").hidden
+        ?fmt(l.cards)+" 个叶簇面　/　"+fmt(9*l.cards)+" 枚扇叶"
+        :scopeId===3?"圆点是这个面与木质小枝的固定点。"
+        :scopeId===0?"数字是每处接点上的叶簇数。标记太近时仅保留圆点。"
+        :"圆点标出灯笼旁的那段枝梢。相邻标记会合并，放大后可以分辨各处接点。";
+}
+function reset(){
+    yaw=presets[scopeId].yaw; pitch=presets[scopeId].pitch;
+    zoom=1; panX=panY=0; draw();
+}
+function select(index){
+    scopeId=index;
+    scope.forEach((el,i)=>el.setAttribute("aria-pressed",i===index));
+    by("name").textContent=presets[index].name;
+    by("text").textContent=presets[index].text;
+    by("index").textContent="0"+((index+1)%4+1)+" / 04";
+    description();
+    dirty=true;reset();
+}
+function compile(type,source){
+    const sh=gl.createShader(type);
+    gl.shaderSource(sh,source);
+    gl.compileShader(sh);
+    if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS))throw Error(gl.getShaderInfoLog(sh));
+    return sh;
+}
+async function create(){
+    if(!gl)throw Error("WebGL 2");
+    const program=gl.createProgram();
+    gl.attachShader(program,compile(gl.VERTEX_SHADER,by("vtx").textContent));
+    gl.attachShader(program,compile(gl.FRAGMENT_SHADER,by("frag").textContent));
+    gl.linkProgram(program);
+    if(!gl.getProgramParameter(program,gl.LINK_STATUS))throw Error(gl.getProgramInfoLog(program));
+    gl.useProgram(program);
+    const u=Object.fromEntries(["frame","shift","target","sun","viewer","coverage","light","depthOnly"].map(name=>[name,gl.getUniformLocation(program,name)]));
+    const raw=Uint8Array.from(atob(model.quads),s=>s.charCodeAt(0));
+    const n=raw.byteLength/96;
+    if(n!==model.layers[2].count)throw Error("Unexpected geometry length");
+    const vao=gl.createVertexArray();
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER,raw,gl.STATIC_DRAW);
+    for(let i=0;i<2;i++){
+        gl.enableVertexAttribArray(i);
+        gl.vertexAttribPointer(i,3,gl.FLOAT,false,24,12*i);
+    }
+    const indices=new Uint32Array(n*6);
+    for(let i=0;i<n;i++){
+        const j=i*4;
+        indices.set([j,j+1,j+2,j+2,j+3,j],i*6);
+    }
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,gl.createBuffer());
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,indices,gl.STATIC_DRAW);
+    const labels=["wood","woodN","gold","goldN","amber","amberN","twigGold","twigAmber","shadow"];
+    const textures=labels.map((name,i)=>{
+        gl.uniform1i(gl.getUniformLocation(program,name),i);
+        return gl.createTexture();
+    });
+    function bind(i,tex){
+        gl.activeTexture(gl.TEXTURE0+i);
+        gl.bindTexture(gl.TEXTURE_2D,tex);
+    }
+    function set(key,v){gl.texParameteri(gl.TEXTURE_2D,key,v)}
+    function edges(){
+        set(gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE);set(gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+        set(gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+    }
+    const aniso=gl.getExtension("EXT_texture_filter_anisotropic");
+    const taps=aniso?Math.min(8,gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)):1;
+    await Promise.all(model.images.flat().map(async (data,i)=>{
+        const img=new Image();
+        img.src="data:image/png;base64,"+data;
+        await img.decode();
+        bind(i,textures[i]);edges();
+        gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL,gl.NONE);
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);
+        set(gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
+        // Broad isotropic footprints on an edge-on card can make a
+        // whole row of empty space opaque. Retain its transverse detail.
+        if(aniso)gl.texParameterf(gl.TEXTURE_2D,aniso.TEXTURE_MAX_ANISOTROPY_EXT,taps);
+        if(i>=2)set(gl.TEXTURE_MAX_LEVEL,Math.max(0,Math.log2(img.width/32)));
+        gl.generateMipmap(gl.TEXTURE_2D);
+    }));
+    const shadow=gl.createFramebuffer(), resolution=1536;
+    gl.bindFramebuffer(gl.FRAMEBUFFER,shadow);
+    bind(8,textures[8]);edges();
+    set(gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+    set(gl.TEXTURE_COMPARE_MODE,gl.COMPARE_REF_TO_TEXTURE);
+    set(gl.TEXTURE_COMPARE_FUNC,gl.LEQUAL);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.DEPTH_COMPONENT24,resolution,resolution,0,gl.DEPTH_COMPONENT,gl.UNSIGNED_INT,null);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_2D,textures[8],0);
+    gl.drawBuffers([gl.NONE]);gl.readBuffer(gl.NONE);
+    if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)throw Error("Depth target");
+    // Separate one-texel comparison texture avoids sampling a live depth target.
+    const dummy=gl.createTexture();
+    bind(8,dummy);edges();set(gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+    set(gl.TEXTURE_COMPARE_MODE,gl.COMPARE_REF_TO_TEXTURE);
+    gl.texImage2D(gl.TEXTURE_2D,0,gl.DEPTH_COMPONENT24,1,1,0,gl.DEPTH_COMPONENT,gl.UNSIGNED_INT,null);
+    gl.enable(gl.DEPTH_TEST);
+
+    let pending=false;
+    draw=()=>{
+        if(pending)return;
+        pending=true;
+        requestAnimationFrame(()=>{
+            pending=false;
+            const layer=model.layers[scopeId];
+            const w=canvas.clientWidth,h=canvas.clientHeight;
+            if(!w || !h)return;
+            const scale=Math.min(devicePixelRatio,2,Math.sqrt(2420000/(w*h)));
+            if(canvas.width!==Math.round(w*scale) || canvas.height!==Math.round(h*scale)){
+                canvas.width=Math.round(w*scale);canvas.height=Math.round(h*scale);
+            }
+            gl.uniform1f(u.coverage,by("amount").valueAsNumber/100);
+            gl.uniform3fv(u.target,layer.center);
+            gl.uniform3fv(u.viewer,worldVector(eye(yaw,pitch)));
+            gl.uniform3fv(u.sun,worldVector(eye(-.53,.88)));
+            const render=()=>gl.drawElements(gl.TRIANGLES,6*layer.count,gl.UNSIGNED_INT,(layer.offset||0)*24);
+            if(dirty){
+                dirty=false;
+                lightFrame=frame(-.53,.88,layer.radius*1.02);
+                gl.bindFramebuffer(gl.FRAMEBUFFER,shadow);
+                gl.viewport(0,0,resolution,resolution);
+                bind(8,dummy);
+                gl.colorMask(false,false,false,false);
+                gl.uniform1i(u.depthOnly,1);
+                gl.uniformMatrix3fv(u.frame,false,lightFrame);
+                gl.uniformMatrix3fv(u.light,false,lightFrame);
+                gl.uniform2f(u.shift,0,0);
+                gl.clear(gl.DEPTH_BUFFER_BIT);
+                render();
+            }
+            gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+            gl.viewport(0,0,canvas.width,canvas.height);
+            gl.colorMask(true,true,true,true);
+            gl.uniform1i(u.depthOnly,0);
+            bind(8,textures[8]);
+            const transform=frame(yaw,pitch,layer.radius*[.95,1.14,1.07,.97][scopeId]/zoom,w/h,layer.radius);
+            const adjust=.045;
+            gl.uniformMatrix3fv(u.frame,false,transform);
+            gl.uniform2f(u.shift,panX,panY+adjust);
+            gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+            render();
+            if(gl.getError()!==gl.NO_ERROR){unavailable(new Error("Frame submission"));return;}
+            const points=(scopeId===3?[model.card.origin]:model.pins).map(p=>{
+                const q=sub(p,layer.center);
+                const coords=i=>q[0]*transform[i]+q[1]*transform[3+i]+q[2]*transform[6+i];
+                return [(1+panX+coords(0))*w/2,(1-panY-adjust-coords(1))*h/2];
+            });
+            const close=points.some(([x,y],i)=>points.slice(i+1).some(([a,b])=>Math.hypot(x-a,y-b)<37));
+            if(scopeId>0&&points.length===4 && points.some(([x,y],i)=>points.slice(i+1).some(([a,b])=>Math.hypot(x-a,y-b)<17))){
+                const average=[0,1].map(k=>points.reduce((s,p)=>s+p[k],0)/4);
+                points.splice(0,4,average);
+            }
+            for(let i=0;i<4;i++){
+                const pin=pins[i];
+                pin.hidden=i>=points.length;
+                if(pin.hidden)continue;
+                const [x,y]=points[i];
+                pin.style.transform="translate("+x+"px,"+y+"px)";
+                pin.classList.toggle("flip",x>w-56 || i===3 && x<w/2 && x>55);
+                pin.firstChild.hidden=close||scopeId===3;
+            }
+            by("loading").hidden=true;
+            paper.dataset.ready="true";
+            paper.dataset.angle=yaw.toFixed(4);
+            paper.dataset.zoom=zoom.toFixed(4);
+        });
+    };
+    new ResizeObserver(draw).observe(canvas);
+    select(Math.max(0,scopes.indexOf(location.hash.slice(1))));
+}
+function move(dx,dy){yaw-=dx;pitch=clamp(pitch+dy,-1.553,1.553);draw()}
+function dolly(factor,x=0,y=0){
+    const next=clamp(zoom*factor,.66,7);
+    panX=clamp(x+(panX-x)*next/zoom,-next,next);
+    panY=clamp(y+(panY-y)*next/zoom,-next,next);
+    zoom=next;draw();
+}
+function pan(dx,dy){
+    panX=clamp(panX+2*dx/canvas.clientWidth,-zoom,zoom);
+    panY=clamp(panY-2*dy/canvas.clientHeight,-zoom,zoom);
+    draw();
+}
+const pointers=new Map();
+canvas.addEventListener("pointerdown",e=>{
+    if(e.button!==0 || pointers.size>=2)return;
+    pointers.set(e.pointerId,[e.clientX,e.clientY]);
+    canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove",e=>{
+    const prev=pointers.get(e.pointerId);
+    if(!prev)return;
+    const dx=e.clientX-prev[0],dy=e.clientY-prev[1];
+    if(pointers.size===2){
+        const [x,y]=[...pointers.values()].find(p=>p!==prev);
+        const before=Math.hypot(prev[0]-x,prev[1]-y);
+        if(before>5)dolly(Math.hypot(e.clientX-x,e.clientY-y)/before);
+        pan(dx*.5,dy*.5);
+    }else if(e.shiftKey)pan(dx,dy);
+    else move(dx*.008,dy*.008);
+    pointers.set(e.pointerId,[e.clientX,e.clientY]);
+});
+for(const type of ["pointerup","pointercancel","lostpointercapture"])
+    canvas.addEventListener(type,e=>pointers.delete(e.pointerId));
+canvas.addEventListener("wheel",e=>{
+    e.preventDefault();
+    const rect=canvas.getBoundingClientRect();
+    dolly(Math.exp(-clamp(e.deltaY*(e.deltaMode===0?.0015:.05),-.5,.5)),2*(e.clientX-rect.left)/rect.width-1,1-2*(e.clientY-rect.top)/rect.height-.045);
+},{passive:false});
+canvas.addEventListener("keydown",e=>{
+    switch(e.key){
+        case "ArrowLeft":move(-.12,0);break;
+        case "ArrowRight":move(.12,0);break;
+        case "ArrowUp":move(0,.11);break;
+        case "ArrowDown":move(0,-.11);break;
+        case "=":case "+":dolly(1.2);break;
+        case "-":dolly(1/1.2);break;
+        case "0":case "Home":reset();break;
+        default:return;
+    }
+    e.preventDefault();
+});
+by("amount").addEventListener("input",e=>{
+    by("percent").value=e.target.value+"%";
+    dirty=true;draw();
+});
+by("mark").addEventListener("click",()=>{
+    by("notes").hidden=!by("notes").hidden;
+    by("mark").setAttribute("aria-pressed",!by("notes").hidden);
+    description();draw();
+});
+by("flip").addEventListener("click",()=>{yaw+=Math.PI;pitch=-pitch;panX=-panX;draw()});
+by("home").addEventListener("click",reset);
+// The browser can suppress its compatibility click immediately after
+// a two-finger pinch. The reset action is idempotent and still accepts
+// native clicks from the keyboard and assistive devices.
+by("home").addEventListener("pointerup",e=>{
+    if(e.pointerType==="touch" && e.isPrimary && e.currentTarget.contains(document.elementFromPoint(e.clientX,e.clientY)))reset();
+});
+by("more").addEventListener("click",()=>dolly(1.3));
+by("less").addEventListener("click",()=>dolly(1/1.3));
+scope.forEach((el,i)=>el.addEventListener("click",()=>{
+    select(i);
+    if(history.replaceState)history.replaceState(null,"","#"+scopes[i]);
+}));
+window.addEventListener("hashchange",()=>select(Math.max(0,scopes.indexOf(location.hash.slice(1)))));
+function unavailable(error){
+    console.error(error);
+    by("loading").textContent="需要 WebGL 2 才能查看枝叶。请检查浏览器的硬件加速设置，或从影集查看同一棵树的离线画面。";
+    by("loading").hidden=false;
+    delete paper.dataset.ready;
+}
+canvas.addEventListener("webglcontextlost",e=>{e.preventDefault();unavailable("WebGL context lost")});
+canvas.addEventListener("webglcontextrestored",()=>location.reload());
+create().catch(unavailable);
+</script>
+</body>
+</html>

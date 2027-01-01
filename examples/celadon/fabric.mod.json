@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "celadon_example",
+  "version": "1.0.0",
+  "name": "Celadon",
+  "description": "Three fired glazes made from one material graph.",
+  "environment": "client",
+  "entrypoints": {
+    "spectralgi": [
+      "example.Celadon"
+    ]
+  },
+  "depends": {
+    "spectralgi": ">=0.6.0",
+    "java": ">=21"
+  }
+}

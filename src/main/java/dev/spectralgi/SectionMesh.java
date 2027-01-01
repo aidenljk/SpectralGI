@@ -15,6 +15,8 @@ public final class SectionMesh {
     int quadCount;
     // Used only on the render thread to decide whether to draw vanilla translucency.
     boolean resident;
+    int uploadedQuads;
+    int[] promotedCutouts;
 
     public interface Owner {
         SectionMesh spectralgi$mesh();
@@ -29,13 +31,15 @@ public final class SectionMesh {
         int count = data.vertexCount() / 4;
         if (count == 0) return;
         int color = format.has(VertexFormatElement.COLOR) ? format.getOffset(VertexFormatElement.COLOR) : -1;
+        int normal = format.has(VertexFormatElement.NORMAL) ? format.getOffset(VertexFormatElement.NORMAL) : -1;
         append(TerrainCodec.vanilla(buffer.getBuffer(), count, format.getVertexSizeByte(),
                 format.getOffset(VertexFormatElement.POSITION), format.getOffset(VertexFormatElement.UV_0),
-                color, layer == RenderLayer.getSolid() ? 0 : 4, atlas::at, atlas.torches));
+                color, normal, layer == RenderLayer.getSolid() ? 0 : 4, atlas::at, atlas.torches));
     }
 
     void append(byte[] bytes) {
         if (bytes.length == 0) return;
+        if (!TerrainCodec.KEEP_BACKS) bytes = TerrainCodec.singleSheets(bytes);
         layers.add(bytes);
         quadCount += bytes.length / QUAD_BYTES;
     }

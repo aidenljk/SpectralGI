@@ -4,7 +4,10 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 
 /** Repeated observation of a stationary luminous edge. Compare only linear
  * frames, without lens motion, a temporal denoiser or image processing. */
@@ -44,6 +47,17 @@ public final class AdaptiveMovieTest {
     private static float[] plane(RenderQueue.Job job, int f) throws Exception {
         return FilmImage.rgb(job.output().resolve(CinemaIndex.stem(f)+".exr")).pixels();
     }
+    private static void color(RenderQueue.Job job, int f) throws Exception {
+        Path out=job.output();
+        String stem=CinemaIndex.stem(f);
+        var expected=FilmImage.rgb(out.resolve(stem+".exr")).nonnegativeRgb();
+        var actual=FilmImage.rgb(out.resolve(stem+"-color.exr"));
+        if(actual.width()!=expected.width() || actual.height()!=expected.height()
+                || !Arrays.equals(expected.pixels(),actual.pixels()))
+            throw new AssertionError("wrong color plane for "+stem);
+        for(float value:actual.pixels()) if(!(value>=0 && Float.isFinite(value)))
+            throw new AssertionError("invalid color channel "+value);
+    }
     public static void main(String[] args) throws Exception {
         var job=new RenderQueue.Job();
         job.type="cinema";
@@ -60,12 +74,16 @@ public final class AdaptiveMovieTest {
         s.dispersion=s.waterDispersion=false;
         s.devices=OfflineSettings.Devices.GPU;
         s.filterRadius=.5f;
-        var plan=new CinemaPlan(0,6,true,false,false,true,null,null,null);
+        if(s.cinemaColorExr) throw new AssertionError("extra frames must be opt-in");
+        var options=new HashMap<>(Map.of("output","exr","end-frame","6","resume","on","color-exr","on"));
+        var plan=CinemaPlan.take(s,options);
+        if(!s.cinemaColorExr || !options.isEmpty()) throw new AssertionError("color switch");
         job.id="fixed-"+System.nanoTime();
         NativeBridge.loadOffline();
         try {
             Cinema.render(job,()->false,SceneEdits.CameraEdit.IDENTITY,plan);
             if(job.progress!=1) throw new AssertionError("incomplete sequence");
+            for(int i=0;i<6;++i) color(job,i);
             double sum=0,change=0,weight=0;
             // Compare pairs after guide training. The first frame has a
             // different iteration count because of the measuring passes.
@@ -86,6 +104,14 @@ public final class AdaptiveMovieTest {
             if(!(weight>0 && sum/weight>.15 && sum/weight<.85))
                 throw new AssertionError("edge coverage "+sum/weight);
             if(!(change/weight>.005)) throw new AssertionError("repeated warm stream "+change/weight);
+            Path first=job.output().resolve(CinemaIndex.stem(0)+".exr");
+            var timestamp=Files.getLastModifiedTime(first);
+            Files.delete(job.output().resolve(CinemaIndex.stem(4)+"-color.exr"));
+            Cinema.render(job,()->false,SceneEdits.CameraEdit.IDENTITY,plan);
+            color(job,4);
+            if(!Files.getLastModifiedTime(first).equals(timestamp))
+                throw new AssertionError("resume rewrote an intact frame");
+            System.out.println("PASS linear color sequence and missing-plane recovery");
             System.out.println("PASS distinct warm exposures at a stationary edge");
         } finally {NativeBridge.offlineClose();}
     }

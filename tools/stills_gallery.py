@@ -55,7 +55,8 @@ def write(root: Path, state: dict, report):
     }
     files = {
         "final.png": tr("Full resolution", "原尺寸 PNG"),
-        "beauty.exr": tr("Linear EXR", "原始 EXR"),
+        "color.exr": tr("Nonnegative linear RGB", "非负线性 RGB"),
+        "beauty.exr": tr("Signed linear EXR", "原始有符号 EXR"),
         "denoised.exr": tr("Denoised EXR", "降噪 EXR"),
         "weather.exr": tr("Weather layer", "降水图层"),
         "composite.exr": tr("Composite EXR", "合成 EXR"),

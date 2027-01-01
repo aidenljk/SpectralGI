@@ -92,6 +92,61 @@ static void mixedImages(SolarGuide g) {
     }
 }
 
+// Each of the four reflected directions has unit Jacobian. Test the
+// actual draw and density together against independent uniform directions.
+// Use asymmetric images, overlapping images and the coincident limit.
+static void liveImages(const SurfaceGrid& grid) {
+    using namespace solarPool;
+    auto saved=params.waves;
+    params.camera[C_TIME]=1.f;
+    params.camera[C_SWELL]=1.1f;
+    params.camera[C_SPEED]=5.f;
+    params.waves.surface=grid;
+    constexpr int n=1<<20;
+    const float base=.25f/PI;
+    for(V axis:{unit(vec(.82f,.198f,-.52f)),sourceDirection,unit(vec(.001f,.27f,-.93f))}) {
+        KeyLight sun{axis,gray(1.f),{},SUN_COS,2.f*PI*SUN_1MC,true,SUN_1MC};
+        auto g=surface(sun,p,gray(0.f),.15f);
+        assert(share(g)>.1f && share(g)<.5f);
+        const auto image=lobe(axis);
+        double mass[4]={},uniform=0.,sky=0.;
+        unsigned hits=0,state=5167883;
+        for(int i=0;i<n;++i) {
+            V wi{};
+            if(draw(g,hash32(unsigned(i)+93173),wi)) hits++;
+            else {
+                const float y=2.f*random01(state)-1.f;
+                const float r=sqrtf(fmaxf(0.f,1.f-y*y)),t=2.f*PI*random01(state);
+                wi=vec(r*cosf(t),y,r*sinf(t));
+            }
+            const float pdf=surfacePdf(g,wi,base);
+            assert(pdf>0.f && std::isfinite(pdf));
+            const double inv=1./(n*pdf);
+            uniform+=base*inv;
+            sky+=fmaxf(wi.y,0.f)*inv/PI;
+            for(int j=0;j<4;++j) {
+                const V reflected=vec(j&1?-wi.x:wi.x,wi.y,j&2?-wi.z:wi.z);
+                mass[j]+=shore::density(image,reflected)*inv;
+            }
+        }
+        std::printf("live fraction %.5g uniform %.6f sky %.6f images %.6f %.6f %.6f %.6f\n",
+                    double(hits)/n,uniform,sky,mass[0],mass[1],mass[2],mass[3]);
+        assert(std::abs(double(hits)/n-share(g))<.002);
+        assert(std::abs(uniform-1.)<.004 && std::abs(sky-1.)<.009);
+        for(auto value:mass) assert(std::abs(value-1.)<.035);
+        sun.sun=false;
+        auto moon=surface(sun,p,gray(0.f),1.f);
+        V d{};
+        assert(share(moon)==0.f && !draw(moon,0,d) && surfacePdf(moon,up,base)==base);
+        sun.sun=true;
+        assert(share(surface(sun,p,up,1.f))==0.f);
+        params.waves.surface={};
+        assert(share(surface(sun,p,gray(0.f),1.f))==0.f);
+        params.waves.surface=grid;
+    }
+    params.waves=saved;
+}
+
 static void integrate(float wind,float time,const SurfaceGrid& grid) {
     params.camera[C_TIME]=time;
     params.camera[C_FEATURES]=wind>=0?WATER_WAVES:0;
@@ -486,6 +541,7 @@ int main() {
         }
         params.waves=old;
     }
+    liveImages(grid);
     integrate(-1,2.5f,grid);
     integrate(2,13.25f,grid);
     integrate(14,2.5f,grid);

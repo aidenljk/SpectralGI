@@ -28,7 +28,7 @@ final class CinemaIndex {
     enum Plane {
         RAW(".exr"), PNG(".png"), AOV(".aov"), DENOISED("-denoised.exr"),
         WEATHER("-weather.exr"), COMPOSITE("-composite.exr"), STARS(".sgstars"), POST("-post.png"),
-        WATER_PATH("-water-path.exr");
+        WATER_PATH("-water-path.exr"), COLOR("-color.exr");
         final String suffix;
         Plane(String suffix) { this.suffix = suffix; }
         int bit() { return 1 << ordinal(); }
@@ -42,9 +42,10 @@ final class CinemaIndex {
 
     private final int required;
 
-    private CinemaIndex(Path dir, CinemaPlan plan, FilmPost post) {
+    private CinemaIndex(Path dir, CinemaPlan plan, FilmPost post, boolean color) {
         this.dir = dir;
         required = (plan.exr() ? Plane.RAW.bit() : 0) | (plan.png() ? Plane.PNG.bit() : 0)
+                | (plan.exr() && color ? Plane.COLOR.bit() : 0)
                 | (plan.aov() ? Plane.AOV.bit() : 0) | (post.enabled() ? Plane.POST.bit() : 0);
     }
 
@@ -84,7 +85,7 @@ final class CinemaIndex {
 
     static CinemaIndex open(Path source, Path out, CinemaPlan plan, OfflineSettings settings,
                             SceneSnapshot base, int width, int height, int count, FrameStream.Summary summary, FilmPost post) throws IOException {
-        CinemaIndex result = new CinemaIndex(out, plan, post);
+        CinemaIndex result = new CinemaIndex(out, plan, post, settings.cinemaColorExr);
         Path file = out.resolve(FILE);
         String header = "SGI2 " + signature(source, plan, settings, base, width, height, count, summary, post);
         if (Files.isRegularFile(file)) {

@@ -39,6 +39,14 @@ public record Lens(float focus, float fNumber, float sensorWidth, int blades,
         return 1 / (2 * tanHalfVerticalFov * aspect / sensorWidth + .001 / focus);
     }
 
+    /** Maximum tangent-plane displacement of an infinitely distant source.
+     * Includes anamorphic squeeze. This is a radius, independent of resolution. */
+    public double infinityRadius(double tanHalfVerticalFov, double aspect) {
+        if (!enabled()) return 0;
+        return .0005 * focalLength(tanHalfVerticalFov, aspect)
+                * Math.sqrt(Math.max(squeeze,1.0/squeeze)) / (fNumber * (double)focus);
+    }
+
     /** The ray starts on the sampled aperture, in the coordinates of the scene. */
     public record Ray(Vec3 origin, Vec3 direction) {}
 

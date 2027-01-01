@@ -90,6 +90,17 @@ SG bool cover(unsigned contact,Boundary b,V face) {
 // Every other path simply integrates over the auxiliary direction s.
 namespace forwardWater {
 constexpr float share=.10f;
+SG V rates(V sigma,V sun,V dir,float reach) {
+    if(!(sun.y>0.f && reach>.0005f)) return sigma;
+    const V d=dir-sun;
+    // Use a shorter exponential only in the angular core of the next
+    // particle's phase function. An extra optical thickness of at most
+    // 0.48 bounds the weight of a surviving segment by exp(0.48).
+    const float focus=fmaxf(0.f,1.f-110.f*dot3(d,d));
+    const float tilt=.48f*focus*focus;
+    const float optical=reach*maximum(sigma);
+    return sigma*(1.f+fminf(32.f,tilt/fmaxf(optical,1.e-20f)));
+}
 SG float density(V sunDir,V wi,float bsdf) {
     if(!(sunDir.y>0.f)) return bsdf;
     const float particle=aquatic::particleDensity(sat(.25f*dot3(sunDir-wi,sunDir-wi)));

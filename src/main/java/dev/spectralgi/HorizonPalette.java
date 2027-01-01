@@ -41,20 +41,23 @@ final class HorizonPalette {
 
     void clear() { faces.clear(); sides.clear(); blocks.clear(); biomes.clear(); }
 
+    // floor(maxSide / 32) can leave up to 63 samples along either axis.
+    private final ByteBuffer image = ByteBuffer.allocateDirect(64 * 64 * 4);
+
     /** Alpha-tested mean in linear light. Limit work for large HD packs. */
-    private static int average(Sprite sprite, boolean leaves) {
+    private int average(Sprite sprite, boolean leaves) {
         if (sprite == null) return -1;
         int x = sprite.getX(), y = sprite.getY();
         int w = sprite.getContents().getWidth(), h = sprite.getContents().getHeight();
-        ByteBuffer image = SpectralClient.atlasCopy;
-        int stride = SpectralClient.atlasCopyW;
-        if (image == null || w <= 0 || h <= 0 || x < 0 || y < 0 || x > stride - w || y > SpectralClient.atlasCopyH - h)
+        int width = SpectralClient.tracedAtlasWidth, height = SpectralClient.tracedAtlasHeight;
+        if (w <= 0 || h <= 0 || x < 0 || y < 0 || x > width - w || y > height - h)
             return -1;
         double r = 0, g = 0, b = 0;
         int count = 0, samples = 0;
         int step = Math.max(1, Math.max(w,h) / 32);
+        NativeBridge.copyAlbedo(width, height, x, y, w, h, step, image);
         for (int v = 0; v < h; v += step) for (int u = 0; u < w; u += step) {
-            int p = ((y + v) * stride + x + u) * 4;
+            int p = samples * 4;
             ++samples;
             if ((image.get(p+3) & 255) < 96) continue;
             r += linear(image.get(p));

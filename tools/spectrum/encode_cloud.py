@@ -36,10 +36,15 @@ def compare(label, test, reference):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
-    parser.add_argument("--output", type=Path,
-                        default=Path(__file__).resolve().parents[2] / "native/cloud_phase_data.h")
-    parser.add_argument("--rank", default=20, type=int, choices=range(4, 65))
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--point", action="store_true", help="input uses cloud.cpp with zero angular diameter")
+    parser.add_argument("--rank", type=int, choices=range(4, 65))
     args = parser.parse_args()
+    name = "cloud_source_data" if args.point else "cloud_phase_data"
+    if args.rank is None:
+        args.rank = 24 if args.point else 20
+    if args.output is None:
+        args.output = Path(__file__).resolve().parents[2] / "native" / (name + ".h")
     samples = np.fromfile(args.input, "<f8").reshape(-1, PROFILES, ANGLES)
     if len(samples) not in (WAVELENGTHS, 2*WAVELENGTHS-1):
         parser.error("expected 360 to 830 nm sampled every 2.5 or 5 nm")
@@ -57,7 +62,7 @@ def main():
     if len(samples) > WAVELENGTHS:
         train = fitted.reshape(WAVELENGTHS, PROFILES, ANGLES)
         compare("held-out wavelengths", .5 * (train[:-1] + train[1:]), normalize(samples[1::2]))
-    export(args.output, "cloud_phase_data", "encode_cloud.py", weights, basis, scales)
+    export(args.output, name, "encode_cloud.py", weights, basis, scales)
 
 
 if __name__ == "__main__":

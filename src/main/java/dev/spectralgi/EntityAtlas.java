@@ -99,14 +99,27 @@ final class EntityAtlas {
         return at;
     }
 
-    static ByteBuffer append(ByteBuffer original, int w, int h, int rows, int fill) {
+    // The native renderer and the scene format bound each image to 2^28 texels.
+    static int blockRgbaBytes(int w, int h) {
+        if (w <= 0 || h <= 0 || w > 32768 || h > 32768 || (long)w*h > (1L << 28))
+            throw new IllegalArgumentException("Unsupported block atlas " + w + "x" + h
+                    + " (limit 32768 per side, 268435456 texels). Use a positive spectralgi.detailPoolMiB "
+                    + "for static square block sprites or reduce pack resolution.");
+        return 4*w*h;
+    }
+
+    static int availableRows(int w, int h) {
+        blockRgbaBytes(w,h);
+        return (Math.min(32768, (1 << 28) / w) - h) & ~3;
+    }
+
+    static ByteBuffer plane(int w, int h, int rows, int fill) {
+        if (rows < 0 || rows > availableRows(w,h)) throw new IllegalArgumentException("Invalid entity row count");
         int stride = Math.multiplyExact(w, 4);
         int size = Math.multiplyExact(stride, Math.addExact(h, rows));
         ByteBuffer out = ByteBuffer.allocateDirect(size).order(ByteOrder.nativeOrder());
-        out.put(original.duplicate().clear().limit(Math.multiplyExact(stride, h)));
-        if (fill == 0) out.position(size);
-        else while (out.hasRemaining()) out.putInt(fill);
-        return out.flip();
+        if (fill != 0) for (int at = stride*h; at < size; at += 4) out.putInt(at, fill);
+        return out;
     }
 
     static void apply(ByteBuffer atlas, int width, int top, List<Patch> patches) {

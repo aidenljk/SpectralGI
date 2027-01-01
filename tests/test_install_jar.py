@@ -12,6 +12,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "instance
 import install_jar
 
 
+ROOT = Path(__file__).resolve().parents[1]
+VERSION = json.loads((ROOT / "src/main/resources/fabric.mod.json").read_text(encoding="utf-8"))["version"]
+
+
 class InstallJarTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -21,10 +25,10 @@ class InstallJarTest(unittest.TestCase):
         self.mods = self.game / "mods"
         self.mods.mkdir(parents=True)
         self.jar = self.make(self.root / "input.jar", b"new")
-        self.target = self.mods / "spectralgi-0.5.0.jar"
+        self.target = self.mods / f"spectralgi-{VERSION}.jar"
 
     @staticmethod
-    def make(path, data, version="0.5.0", mod_id="spectralgi"):
+    def make(path, data, version=VERSION, mod_id="spectralgi"):
         with ZipFile(path, "w") as jar:
             jar.writestr("fabric.mod.json", json.dumps(dict(id=mod_id, version=version)))
             jar.writestr("payload", data)
@@ -33,7 +37,8 @@ class InstallJarTest(unittest.TestCase):
     def test_rollback_keeps_previous_jar_with_same_version(self):
         previous = [self.make(self.mods / "spectralgi.jar", b"local"),
                     self.make(self.target, b"prior"),
-                    self.make(self.mods / "spectralgi-0.2.0.jar", b"previous release", version="0.2.0"),
+                    self.make(self.mods / "spectralgi-0.5.0.jar", b"previous release", version="0.5.0"),
+                    self.make(self.mods / "spectralgi-0.2.0.jar", b"legacy", version="0.2.0"),
                     self.make(self.mods / "spectralgi-0.1.0.jar", b"old", version="0.1.0")]
         contents = {p.name: p.read_bytes() for p in previous}
         other = self.make(self.mods / "spectralgi-extra.jar", b"api", mod_id="extension")

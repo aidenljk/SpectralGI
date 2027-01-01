@@ -9,6 +9,21 @@
 #include <vector>
 
 namespace sgi {
+// Append a 64 KiB directory once per uploaded tree. Endpoints remain
+// inclusive. The first face of the next bucket is a safe upper bound
+// even when a bright face covers thousands of consecutive buckets.
+inline void indexLightDistribution(std::vector<unsigned>& cdf) {
+    const auto n=cdf.size();
+    if(n<LIGHT_INDEX_MIN) return;
+    cdf.resize(n+LIGHT_BUCKETS+1);
+    unsigned i=0;
+    for(unsigned j=0;j<LIGHT_BUCKETS;++j) {
+        while(cdf[i]<(j<<LIGHT_INDEX_SHIFT)) ++i;
+        cdf[n+j]=i;
+    }
+    cdf.back()=unsigned(n)-1;
+}
+
 // Sample the whole 32-bit generator. Each inclusive upper endpoint is
 // chosen on that same grid. A non-empty float interval alone need not
 // contain a value returned by random01, particularly for a dim emitter
@@ -61,7 +76,7 @@ class LightTree {
             if(hi.p[j]-lo.p[j]>hi.p[wide]-lo.p[wide]) wide=j;
         auto& node=nodes[at];
         node.first=first;
-        node.end=end;
+        node.extent=0;
         if(end-first==1) {
             node.center={lo.p[0],lo.p[1],lo.p[2],0};
             return;
@@ -90,10 +105,32 @@ class LightTree {
         const auto radius=[](float a,float b) { return .25f*(a-b)*(a-b); };
         node.center={.5f*(lo.p[0]+hi.p[0]),.5f*(lo.p[1]+hi.p[1]),.5f*(lo.p[2]+hi.p[2]),
                 radius(lo.p[0],hi.p[0])+radius(lo.p[1],hi.p[1])+radius(lo.p[2],hi.p[2])};
+        // Three 10-bit half-widths, relative to the radius that is
+        // already stored for the cluster. Round up for the distance
+        // estimate. Only the choice of a cut uses the quantized box.
+        if(node.center.w>0.f) {
+            const double scale=1023./std::sqrt(double(node.center.w));
+            for(int axis=0;axis<3;++axis) {
+                const double half=.5*(double(hi.p[axis])-lo.p[axis]);
+                const auto code=unsigned(std::min(1023.,std::ceil(half*scale)));
+                node.extent|=code<<(10*axis);
+            }
+        }
         node.child=next;
         next+=2;
         partition(node.child,first,mid);
         partition(node.child+1,mid,end);
+    }
+    void subtreeMass(const std::vector<unsigned>& cdf,float scale,unsigned i,unsigned end) {
+        auto& node=nodes[i];
+        const auto from=node.first?cdf[node.first-1]+1u:0u;
+        const auto edge=cdf[end-1]+1ull;
+        node.power=(float(edge-from)*(1.f/4294967296.f))*scale;
+        if(node.child) {
+            // The two children are consecutive, as are their ranges.
+            subtreeMass(cdf,scale,node.child,nodes[node.child+1].first);
+            subtreeMass(cdf,scale,node.child+1,end);
+        }
     }
     unsigned next=1;
 public:
@@ -108,11 +145,7 @@ public:
     // Absolute power is needed only for the live estimate of the light
     // reaching a cell. All conditional probabilities come from the CDF.
     void setMass(const std::vector<unsigned>& cdf,float scale=1.f) {
-        for(auto& node:nodes) {
-            const auto from=node.first?cdf[node.first-1]+1u:0u;
-            const auto end=cdf[node.end-1]+1ull;
-            node.power=(float(end-from)*(1.f/4294967296.f))*scale;
-        }
+        if(!nodes.empty()) subtreeMass(cdf,scale,0,unsigned(cdf.size()));
     }
 };
 } // namespace sgi

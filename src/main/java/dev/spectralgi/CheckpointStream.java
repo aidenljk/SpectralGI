@@ -13,8 +13,8 @@ import java.util.concurrent.Future;
 import java.util.zip.GZIPOutputStream;
 
 /**
- * Compress a large film in independent gzip members. The reader sees
- * the same byte stream as for a small, single-member checkpoint.
+ * Compress a large film or scene in independent gzip members. The
+ * reader sees the same byte stream as for a single-member file.
  * Only the caller writes to the file, in submission order.
  */
 final class CheckpointStream extends OutputStream {
@@ -45,7 +45,7 @@ final class CheckpointStream extends OutputStream {
         this.out = Objects.requireNonNull(out);
         limit = parallelism + 2;
         workers = Executors.newFixedThreadPool(parallelism,
-                Thread.ofPlatform().daemon(true).name("SpectralGI film writer ", 1).factory());
+                Thread.ofPlatform().daemon(true).name("SpectralGI gzip ", 1).factory());
     }
 
     private Member drain() throws IOException {
@@ -56,10 +56,10 @@ final class CheckpointStream extends OutputStream {
         } catch (InterruptedException e) {
             failed = true;
             Thread.currentThread().interrupt();
-            throw new InterruptedIOException("Interrupted while writing film");
+            throw new InterruptedIOException("Interrupted while compressing data");
         } catch (ExecutionException e) {
             failed = true;
-            throw new IOException("Could not compress film", e.getCause());
+            throw new IOException("Could not compress data", e.getCause());
         } catch (IOException e) {
             failed = true;
             throw e;
@@ -74,7 +74,7 @@ final class CheckpointStream extends OutputStream {
     }
 
     private void checkOpen() throws IOException {
-        if (closed || failed) throw new IOException("Closed film writer");
+        if (closed || failed) throw new IOException("Closed compressor");
     }
 
     @Override public void write(int b) throws IOException {

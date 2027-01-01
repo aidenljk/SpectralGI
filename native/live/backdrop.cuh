@@ -15,6 +15,25 @@ SG bool open(const DomeDisplay& a,int x,int y) {
     return a.depth[min(a.height-1,max(0,y))*a.width+min(a.width-1,max(0,x))]>=raster::skyThreshold;
 }
 
+// A near-horizon cone can cover multiple cloud texels in a single
+// pixel. Integrating only the lunar relief leaves scan lines on the
+// brighter crest of a cloud. Share the very same quadrature with the
+// exposure recovery in post.cu to keep the ratio stable.
+struct MoonBeam {
+    V eye;
+    float center;
+    bool resample;
+    __device__ __forceinline__ float eval(const CloudShadow& s,const LunarDisc& m,V d) const {
+        const float t=resample?cloud::transmission(s,eye,d):center;
+        return t*lunar::profile(m,d);
+    }
+};
+SG MoonBeam moonBeam(const CloudShadow& shadow,V eye,V d,float footprint) {
+    const bool refine=shadow.samples && fabsf(shadow.base-eye.y)*shadow.scale*
+                shadow.width*footprint>.25f*d.y*d.y;
+    return {eye,shadow.samples && !refine?cloud::transmission(shadow,eye,d):1.f,refine};
+}
+
 // A distant sun or moon can be only two pixels across. Integrate the
 // projected aperture on the rim without relying on DLSS temporal jitter.
 SG V disc(const DomeDisplay& a,V d,int x,int y,float limit) {
@@ -24,14 +43,14 @@ SG V disc(const DomeDisplay& a,V d,int x,int y,float limit) {
     const V delta=d-axis;
     const float d2=dot3(delta,delta);
     if(d2>(r+footprint)*(r+footprint)) return gray(0.f);
-    const float T=a.sky.shadow.samples?cloud::transmission(a.sky.shadow,read3(a.camera),d):1.f;
-    const V radiance=color3(a.sky.map[a.sky.width*a.sky.height])*(T/(2.f*PI*om));
-    const V beam=reconstructionInput(radiance,limit);
-    const bool inside=r>footprint && d2<(r-footprint)*(r-footprint);
     const auto& moon=a.sky.moon;
+    const auto sample=moonBeam(a.sky.shadow,read3(a.camera),d,moon.values?footprint:0.f);
+    const V radiance=color3(a.sky.map[a.sky.width*a.sky.height])*(1.f/(2.f*PI*om));
+    const V beam=reconstructionInput(color3(a.sky.map[a.sky.width*a.sky.height])*(sample.center/(2.f*PI*om)),limit);
+    const bool inside=r>footprint && d2<(r-footprint)*(r-footprint);
     if(inside && !moon.values) return beam;
-    if(inside && r>MOON_SIDE*footprint)
-        return reconstructionInput(radiance*lunar::profile(moon,d),limit);
+    if(inside && r>MOON_SIDE*footprint && !sample.resample)
+        return reconstructionInput(radiance*sample.eval(a.sky.shadow,moon,d),limit);
     V sum=gray(0.f);
     constexpr int side=6;
     #pragma unroll 1
@@ -39,7 +58,7 @@ SG V disc(const DomeDisplay& a,V d,int x,int y,float limit) {
         const V ray=rayDirectionSized(a.camera,x+(i%side+.5f)/side,y+(i/side+.5f)/side,a.outW,a.outH);
         const V shift=ray-axis;
         if(dot3(shift,shift)<=2.f*om)
-            sum=sum+(moon.values?reconstructionInput(radiance*lunar::profile(moon,ray),limit):beam);
+            sum=sum+(moon.values?reconstructionInput(radiance*sample.eval(a.sky.shadow,moon,ray),limit):beam);
     }
     return sum*(1.f/(side*side));
 }
@@ -67,7 +86,9 @@ SG void pixel(const DomeDisplay& a,int x,int y) {
     surf2Dwrite(make_float4(lit.x,lit.y,lit.z,1.f),a.surface,x*16,a.outH-1-y);
 }
 } // namespace backdrop
-extern "C" __global__ void displayDome(DomeDisplay a) {
+// Passing a reference to the stellar display function used to copy
+// the entire argument to local memory at every pixel, even on terrain.
+extern "C" __global__ void displayDome(const __grid_constant__ DomeDisplay a) {
     const int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x<a.outW && y<a.outH) backdrop::pixel(a,x,y);
 }

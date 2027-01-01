@@ -5,15 +5,21 @@ photographs and film, in one Fabric mod.
 
 ![RTX OFF / RTX ON](docs/images/cherry-grove-rtx.jpg)
 
-> **SpectralGI v0.5.0** · Minecraft Java 1.21.1, Fabric Loader, Windows x64, NVIDIA RTX GPUs.
+> **SpectralGI 0.6.0** · Minecraft Java 1.21.1, Fabric Loader, Windows x64, NVIDIA RTX GPUs.
+
+Version 0.6.0 adds [high-resolution pack streaming](docs/materials.md#large-block-packs),
+[adaptive water and canopy photography](docs/water.md#choosing-a-photo-estimator), [nonnegative RGB export](docs/reconstruction.md#export-nonnegative-linear-rgb)
+and a [Moon sized for the game](docs/daylight.md#angular-size-and-exposure).
+Build [Evening Ginkgo](examples/ginkgo/README.md) to change the shape of a canopy
+or [Kiln](examples/kiln/README.md) to author materials and render two scenes from Java.
 
 Films: [*Where the Light Reaches*](https://spectralgi.logicneko.com/#films) (2 min, recorded in the game) ·
 [*Measured Light*](https://spectralgi.logicneko.com/?film=show#films) (offline renders) ·
 [*How Light Travels*](https://spectralgi.logicneko.com/?film=tech#films) (how it works, 3 min) ·
 [In-game comparison](https://spectralgi.logicneko.com/#forest) ·
-[Player manual](docs/manual.md) · [What changed in 0.5.0](CHANGELOG.md) · [中文手册](docs/manual.zh-CN.md)
+[Player manual](docs/manual.md) · [What changed in 0.6.0](CHANGELOG.md) · [中文手册](docs/manual.zh-CN.md)
 
-**In v0.5.0** the renderer follows light through windows and waves, models scattering in
+The renderer follows light through windows and waves, models scattering in
 ice and snow, and keeps distant terrain in front of clouds. Explore the
 [water model](docs/water.md), [materials](docs/materials.md), [extension API](docs/extensions.md)
 and [ray queries](docs/ray-queries.md). The [player manual](docs/manual.md) includes installation,
@@ -107,8 +113,8 @@ The two integrator contributions are described, with proofs, in the papers of th
 
 ## Using it
 
-Check the version on the [download page](https://spectralgi.logicneko.com/#download). The v0.5.0 build is
-`spectralgi-0.5.0.jar`. Keep only one SpectralGI jar in the `mods` folder of your Fabric 1.21.1 instance.
+Check the version on the [download page](https://spectralgi.logicneko.com/#download). The v0.6.0 build is
+`spectralgi-0.6.0.jar`. Keep only one SpectralGI jar in the `mods` folder of your Fabric 1.21.1 instance.
 
 | Key | |
 | --- | --- |
@@ -149,7 +155,7 @@ At runtime, if DLSS cannot start, the mod falls back to the OptiX denoiser.
 DLSS and optional scene replay. Run `python tools/qa/validate.py all` after building the jar.
 
 ```powershell
-java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.5.0.jar tools/OpticsCheck.java
+java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.6.0.jar tools/OpticsCheck.java
 ```
 
 `OpticsCheck` is the GPU regression suite: energy conservation, Fresnel and Beer-Lambert against closed forms,

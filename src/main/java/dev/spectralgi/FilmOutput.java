@@ -46,10 +46,12 @@ final class FilmOutput {
         }
         float[] clean = shown;
         shown = WeatherLayer.develop(exr ? dir : null, "", w, h, camera, clean, rays);
+        if (exr && s.colorExr) ExrWriter.writeColor(dir.resolve("color.exr"), w, h, shown, false);
         float[] water = WaterPath.capture(w, h, camera, rays);
         if (exr && water != null) ExrWriter.writeWaterPath(dir.resolve("water-path.exr"), w, h, water);
         if (s.png) {
-            float[] display = displayLinear(shown, w, h, job.exposure, s.look, camera, water);
+            float[] display = displayLinear(shown, w, h, job.exposure, s.look, camera, water,
+                    Look.surfaces(w, h, s.look, camera, acc.albedo(), acc.normal(), w, h), Look.spread(s,camera,w,h));
             writePng(dir.resolve("final.png"), w, h, display, 1f);
             post.write(dir.resolve("final-post.png"), w, h, display, depth, camera);
         }
@@ -58,6 +60,12 @@ final class FilmOutput {
         if (keepFilm) sizes(info, dir, "checkpoint.bin");
         if (exr) {
             info.append("raw=beauty.exr\n");
+            if (s.colorExr) {
+                String parent = shown != clean ? "composite.exr" : clean == acc.beauty() ? "beauty.exr" : "denoised.exr";
+                info.append("color=color.exr\ncolor.source=").append(parent)
+                    .append("\ncolor.transform=nonnegative linear Rec.709, neutral axis, Y<=0 to black, no exposure\n");
+                sizes(info, dir, "color.exr");
+            }
             sizes(info, dir, "beauty.exr", "albedo.exr", "normal.exr");
             if (depth != null) sizes(info, dir, "depth.exr");
             if (water != null) sizes(info, dir, "water-path.exr");
@@ -107,14 +115,22 @@ final class FilmOutput {
     static String manifest(float[] camera, int medium, Accumulation acc, int w, int h,
                            OfflineSettings s, FilmPost post, String postFile) {
         boolean pt = !s.adaptive && (s.integrator == OfflineSettings.Integrator.PATH || s.integrator == OfflineSettings.Integrator.BRANCHED);
-        boolean merging = s.adaptive ? s.usesAdaptiveMerging() : s.integrator == OfflineSettings.Integrator.VCM || s.integrator == OfflineSettings.Integrator.PPM
+        boolean cameraOnly = s.adaptive && !s.external() && acc.gpu() && NativeBridge.offlineCameraAdaptive();
+        boolean merging = s.adaptive ? !cameraOnly && s.usesAdaptiveMerging() : s.integrator == OfflineSettings.Integrator.VCM || s.integrator == OfflineSettings.Integrator.PPM
                 || s.integrator == OfflineSettings.Integrator.SPPM;
-        Object integratorName = s.adaptive ? "ADAPTIVE (" + (merging ? "consistent: guided PT / BPT / VCM" : "unbiased: guided PT / BPT") + ")" : s.integrator;
+        Object integratorName = cameraOnly ? "ADAPTIVE (guided camera paths)" :
+                s.adaptive ? "ADAPTIVE (" + (merging ? "consistent: guided PT / BPT / VCM" : "unbiased: guided PT / BPT") + ")" : s.integrator;
         StringBuilder b = new StringBuilder();
         java.util.function.BiConsumer<String, Object> put = (k, v) -> b.append(k).append('=').append(v).append('\n');
-        put.accept("estimator", s.estimator());
+        put.accept("estimator", cameraOnly ? "unbiased (relative to the scene model)" : s.estimator());
         put.accept("integrator", s.external() ? s.provider : integratorName);
         put.accept("seed", s.seed);
+        if (camera[12]>0 && Float.isFinite(camera[12])) {
+            var disc=new dev.spectralgi.api.AngularDisc(Environment.moonDiameter(camera));
+            put.accept("moon_solid_angle_sr",disc.solidAngle());
+            put.accept("moon_center_diameter_px",disc.diameterPixels(h,camera[12]));
+            put.accept("moon_center_area_px2",disc.areaPixels(h,camera[12],0));
+        }
         // The embedded .sgi program is independent of the optional GLSL
         // display pack. Name the stages after all overlays have been applied.
         var program = GraphicsProgram.embedded(camera);
@@ -144,9 +160,13 @@ final class FilmOutput {
             if (s.adaptive) {
                 String a = NativeBridge.offlineAdaptive();
                 put.accept("adaptive", a == null || a.isEmpty() ? "no GPU iterations" : a);
+                put.accept("adaptive_water",s.adaptiveWater);
+                put.accept("adaptive_canopy",s.adaptiveCanopy);
                 if (s.adaptiveForce != 0) put.accept("adaptive_force", s.adaptiveForce);
-                if (acc.gpu()) put.accept("adaptive_shared_packet", merging ? "shifted base-2 radical inverse" : "fresh per paired BPT light path");
-                put.accept("adaptive_rules", "per 16x16 tile per iteration one technique set (guided path tracing with k samples, or guided"
+                if (acc.gpu() && !cameraOnly) put.accept("adaptive_shared_packet", merging ? "shifted base-2 radical inverse" : "fresh per paired BPT light path");
+                put.accept("adaptive_rules", cameraOnly ?
+                        "guided path tracing without a light pass or merging, no measuring iterations, fixed-count guarantees do not cover time or error stops" :
+                        "per 16x16 tile per iteration one technique set (guided path tracing with k samples, or guided"
                         + " bidirectional: VCM, or connections + light tracing when unbiased), fixed from finished iterations only; MIS over the"
                         + " pixel's own set; consistent setting: path-traced pixels hand the paths whose last non-delta vertex is followed by"
                         + " specular events and a small light to photon estimators of the shared light pass (merging; connections and light"

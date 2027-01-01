@@ -597,6 +597,19 @@ in the flux. Sharp specular lobes keep their own sampling strategy. The map stil
 finite spatial bandwidth, a fixed capacity and a bounded footprint. Reference mode
 does not use it.
 
+At high sun near water, [the launch grid](../native/live/photon_launch.cuh)
+assigns more of its strata to a 10 × 10 block square near the eye. Each
+sample carries the area of its own cell times the projected irradiance.
+All strata still tile the same 36 × 36 horizontal footprint. Integer
+rounding of a shoulder cannot change total flux in uniform illumination.
+The reconstruction filter, storage grid, wavelength paths and ray count
+are unchanged. Low sun, a high viewpoint, a dry surface index or a grid
+under 128 cells per axis restore uniform spacing. The higher density
+trades samples in the outer regions for steadier nearby highlights.
+
+- [photon_launch.cpp](../tests/native/photon_launch.cpp) checks area,
+  first and second moments, seams, off-centre foci, camera height, mixed
+  water levels, small grids and the low-sun transition.
 - [directional_light.cpp](../tests/native/directional_light.cpp) checks angular encoding,
   reconstruction and 1,048,576 reservoir trials, then samples 576,000 exit directions.
 - [SolidSunTest](../tests/SolidSunTest.java) compares camera and photon illumination from

@@ -1,0 +1,190 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>月亮有多大？ · SpectralGI</title>
+<style>
+:root{font:16px/1.65 "Segoe UI","Microsoft YaHei UI",sans-serif;background:#0c111b;color:#eff5fc;--cyan:#96dcea;--gold:#f7cd90;--line:#293444;--faint:#abbccd;accent-color:var(--cyan);font-variant-numeric:tabular-nums}
+*{box-sizing:border-box}
+body{max-width:1080px;margin:auto;padding:40px 4%}
+h1,h2,p,figure{margin:0}
+h1{font:500 clamp(1.8rem,4.3vw,3.2rem)/1.3 Georgia,"Songti SC","SimSun",serif;letter-spacing:.065em;margin:16px 0}
+h2{font-size:1rem;font-weight:600;letter-spacing:.05em}
+a{color:var(--cyan);text-underline-offset:4px}
+header p,figcaption,small,details p,footer{color:var(--faint);font-size:.9rem}
+header p{max-width:50em}
+.kicker{font:600 12px/1.5 system-ui;color:var(--cyan);letter-spacing:.24em}
+main{display:grid;grid-template-columns:1.13fr 1fr;gap:clamp(25px,4vw,64px);margin:30px 0;align-items:start}
+.intro{margin-top:18px}
+#sky{display:block;width:100%;height:auto;background:#101b2e;border-radius:12px}
+figcaption{font-size:.83rem;padding-top:10px;text-align:center}
+.chart{font-size:.9rem;background:#131d2c;border-radius:12px;padding:18px 22px;margin-top:22px}
+.chart b{font-weight:500}
+.chart .scale{height:6px;background:#273349;margin:7px 0 12px;border-radius:3px;overflow:hidden}
+.chart .scale div{height:100%;background:var(--cyan)}
+#earthbar{background:var(--gold)}
+.chart small{display:block;line-height:1.6;font-size:.81rem}
+.result{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+.result strong{font-size:1.5rem;font-weight:500;color:var(--cyan)}
+.result small{display:block}
+.form{display:grid;gap:14px;margin-top:20px}
+.group{display:grid;gap:5px}
+.line{display:flex;justify-content:space-between;align-items:center;gap:10px}
+label,summary{cursor:pointer}
+input,button,select{font:inherit;min-width:0}
+input[type=range]{width:100%;margin:0;height:23px;cursor:pointer}
+select,button{color:inherit;border:1px solid #41536b;border-radius:7px;background:#131e2d;padding:6px 12px;cursor:pointer}
+button:hover,select:hover{background:#1a3042;border-color:var(--cyan)}
+output{font-variant-numeric:tabular-nums;color:var(--cyan)}
+.wrap{display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.group small{font-size:.8rem}
+button{font-size:.85rem}
+details,footer{border-top:1px solid var(--line);padding:16px 0}
+details p{margin:10px 0 0}
+footer{font-size:.8rem;letter-spacing:.02em}
+@media(max-width:760px){body{padding:24px 5%}main{grid-template-columns:1fr;margin:18px 0;gap:12px}.result{order:0}.form{gap:10px}.chart{margin-top:12px;padding:14px}#sky{max-width:460px;margin:auto}.result strong{font-size:1.25rem}button,select{min-height:44px}input[type=range]{height:38px}}
+@media(prefers-reduced-motion:no-preference){button{transition:background-color .12s}}
+</style>
+<header>
+<div class="kicker">SPECTRALGI &nbsp; / &nbsp; OPTICS</div>
+<h1>月亮有多大？</h1>
+<p>新版默认角直径 3.2°，介于地球参考值与原版月面宽度之间。切换到地球视角，看看同一台相机里的半度月亮有多小。屏幕和观看距离还会改变它在眼前的大小。</p>
+</header>
+<main>
+<section>
+<figure>
+<canvas id="sky" width="900" height="590" aria-label="像素网格中的满月投影，与同一相机下的地球参考月亮比较"></canvas>
+<figcaption><span id="legend"></span>。金色虚线表示同一机位的 0.52° 参考月亮。</figcaption>
+</figure>
+<div class="chart" aria-live="polite">
+<div class="line"><b>肉眼看天空 · 参考角直径</b><b style="color:var(--gold)">0.520°</b></div>
+<div class="scale"><div id="earthbar"></div></div>
+<div class="line"><b>肉眼看屏幕 · 水平视角</b><output id="eye"></output></div>
+<div class="scale"><div id="eyebar"></div></div>
+<small id="screen"></small>
+</div>
+</section>
+<section>
+<div class="result" aria-live="polite">
+<div><small>水平直径</small><strong id="px"></strong></div>
+<div><small>月盘面积</small><strong id="area"></strong></div>
+<div><small>占整幅画面</small><strong id="ratio"></strong></div>
+</div>
+<div class="form">
+<div class="line"><label for="resolution">画面分辨率</label>
+<select id="resolution">
+<option>1280 × 720</option><option selected>1920 × 1080</option><option>2560 × 1440</option><option>3440 × 1440</option><option>3840 × 2160</option><option>7680 × 4320</option>
+</select></div>
+<div class="group">
+<label for="fov" class="line">垂直视场 <output id="ofov"></output></label>
+<input type="range" id="fov" min="8" max="110" value="70" step="1"></div>
+<div class="group">
+<label for="diam" class="line">月亮角直径 <output id="odiam"></output></label>
+<input type="range" id="diam" min="0.1" max="6.5" value="3.2" step="0.01">
+<div class="wrap"><button data-degree="3.2">默认 3.2°</button><button data-degree="5.72">原版宽度 5.72°</button><button data-degree="0.52">地球参考 0.52°</button><button data-degree="1.25">旧版 1.25°</button></div></div>
+<div class="group">
+<label for="axis" class="line">偏离画面中心的水平夹角 <output id="oaxis"></output></label>
+<input type="range" id="axis" min="0" max="51" value="0" step=".1">
+<small id="proj"></small>
+</div>
+<div class="group">
+<label for="panel" class="line">屏幕对角线 <output id="opanel"></output></label>
+<input type="range" id="panel" min="6" max="100" value="27" step=".1"></div>
+<div class="group">
+<label for="dist" class="line">眼睛到屏幕中心的距离 <output id="odist"></output></label>
+<input type="range" id="dist" min="20" max="300" value="60" step="1"></div>
+</div>
+</section>
+</main>
+<details open>
+<summary>天空中的面积与画面中的面积</summary>
+<p id="cap"></p>
+<p>参考同一台游戏相机下的截图，在 1080p、垂直视场 70° 时，原版方形月面主体约 78 像素宽。默认圆月宽约 43 像素，切换到 5.72° 后宽约 77 像素。同宽的圆形面积约为正方形的 78.5%。</p>
+<p>满月在画面中央时，直径为画面高度 × tan(角直径 / 2) ÷ tan(垂直视场 / 2)，面积为圆周率 × 半径²。偏向边缘时，透视投影把圆拉成椭圆。这里按月盘边界的完整投影计算，不含月相遮暗、景物遮挡、景深、曝光、重建和泛光。</p>
+</details>
+<details>
+<summary>为什么同一轮月亮在屏幕上看着小？</summary>
+<p id="match"></p>
+<p>假设方形像素、游戏全屏铺满相同比例的平面显示器，眼睛正对屏幕中心。斜看或使用曲面屏时，结果仅作参考。放大网格会随月亮大小调整显示比例，以便看清边缘。这里模拟几何覆盖，不绘制游戏材质。</p>
+</details>
+<footer>
+<a href="https://science.nasa.gov/mission/hubble/multimedia/hubble-glossary/">NASA · 角尺度</a> &nbsp; / &nbsp;
+<a href="https://science.nasa.gov/solar-system/moon/the-moon-illusion-why-does-the-moon-look-so-big-sometimes/">地平月亮错觉</a>
+&emsp; SpectralGI · AngularDisc
+</footer>
+<script>
+'use strict';
+const $=id=>document.getElementById(id);
+const put=(id,s)=>$(id).textContent=s;
+const rad=Math.PI/180,earth=.52;
+function update(){
+  const [W,H]=$('resolution').value.split(' × ').map(Number);
+  const vf=+$('fov').value,d=+$('diam').value,panel=+$('panel').value,dist=+$('dist').value*10;
+  const f=H/(2*Math.tan(vf*rad/2));
+  $('axis').max=Math.floor(10*(Math.atan(W/(2*f))/rad-d/2))/10;
+  const a=+$('axis').value*rad;
+  const c=Math.cos(a),s=Math.sin(a);
+  function ellipse(deg){
+    const r=deg*rad/2,v=Math.cos(r),g=1-(s/v)**2,b=f*Math.tan(r);
+    return {x:f*s*c/(v*v-s*s),rx:b/g,ry:b/Math.sqrt(g)};
+  }
+  const moon=ellipse(d),ref=ellipse(earth),area=Math.PI*moon.rx*moon.ry;
+  const mm=25.4*panel/Math.hypot(W,H),screen=2*moon.rx*mm;
+  const eye=(Math.atan2((moon.x+moon.rx)*mm,dist)-Math.atan2((moon.x-moon.rx)*mm,dist))/rad;
+  const solid=4*Math.PI*Math.sin(d*rad/4)**2;
+  const panelFov=2*Math.atan(H*mm/(2*dist))/rad;
+  put('ofov',vf+'°');put('odiam',d.toFixed(2)+'°');put('oaxis',(a/rad).toFixed(1)+'°');
+  put('opanel',panel.toFixed(1)+' 英寸');put('odist',dist/10+' 厘米');
+  put('px',(2*moon.rx).toFixed(2)+' px');put('area',area.toFixed(1)+' px²');
+  put('ratio',Number((100*area/(W*H)).toPrecision(3))+'%');
+  put('eye',eye.toFixed(3)+'°');
+  $('earthbar').style.width=(100*earth/Math.max(earth,eye))+'%';
+  $('eyebar').style.width=(100*eye/Math.max(earth,eye))+'%';
+  put('proj','月盘垂直直径 '+(2*moon.ry).toFixed(2)+' px，投影面积是此机位地球参考的 '+(area/(Math.PI*ref.rx*ref.ry)).toFixed(2)+' 倍。');
+  put('screen','月盘在屏幕上横跨 '+screen.toFixed(2)+' 毫米。眼睛看到的水平角直径是天空参考的 '+(eye/earth).toFixed(2)+' 倍。');
+  put('cap','角直径为 '+d.toFixed(2)+'° 时，月盘占 '+solid.toPrecision(4)+' 立体弧度，约合 '+(solid/(rad*rad)).toPrecision(4)+' 平方度，占整个可见天半球的 '+(100*solid/(2*Math.PI)).toPrecision(4)+'%。');
+  put('match','此时屏幕在眼前的垂直视角约为 '+panelFov.toFixed(1)+'°。把游戏相机垂直视场调到这个角度，画面里的角尺度就与眼前的角尺度一致。保持 '+vf+'° 视场时，相同效果需要在距屏幕约 '+(f*mm/10).toFixed(1)+' 厘米处观看。这是几何换算值，并非推荐观看距离。');
+  draw(W,H,moon,ref);
+}
+function draw(W,H,moon,ref){
+  const canvas=$('sky'),ctx=canvas.getContext('2d'),k=canvas.width,h=canvas.height;
+  const step=Math.min(70,.34*h/Math.max(moon.rx,ref.rx+Math.abs(ref.x-moon.x)));
+  const origin=W/2+moon.x;
+  ctx.save();
+  ctx.translate(k/2,h/2);
+  const x=i=>(i-origin)*step;
+  const y=j=>(j-H/2)*step;
+  ctx.fillStyle='#101b2e';ctx.fillRect(-k/2,-h/2,k,h);
+  if(step>=4){
+    const n=step>14?10:4;
+    for(let i=Math.floor(origin-moon.rx);i<origin+moon.rx;i++){
+      for(let j=Math.floor(H/2-moon.ry);j<H/2+moon.ry;j++){
+        let v=0;
+        for(let u=.5;u<n;u++){
+          const t=(i+u/n-origin)/moon.rx;
+          const dy=moon.ry*Math.sqrt(Math.max(0,1-t*t));
+          v+=Math.max(0,Math.min(j+1,H/2+dy)-Math.max(j,H/2-dy));
+        }
+        ctx.globalAlpha=v/n;ctx.fillStyle='#d3eafb';ctx.fillRect(x(i),y(j),step+.1,step+.1);
+      }
+    }
+    ctx.globalAlpha=1;ctx.beginPath();
+    for(let i=Math.floor(origin-k/(step*2));x(i)<k/2;i++){ctx.moveTo(x(i),-h/2);ctx.lineTo(x(i),h/2)}
+    for(let j=Math.floor(H/2-h/(step*2));y(j)<h/2;j++){ctx.moveTo(-k/2,y(j));ctx.lineTo(k/2,y(j))}
+    ctx.strokeStyle=step<12?'#6e92ad35':'#6e92ad65';ctx.lineWidth=1;ctx.stroke();
+    put('legend','放大示意，每格为 1 像素');
+  }else{
+    ctx.beginPath();ctx.ellipse(0,0,moon.rx*step,moon.ry*step,0,0,2*Math.PI);
+    ctx.fillStyle='#d3eafb';ctx.fill();
+    put('legend','按比例缩放的投影轮廓');
+  }
+  ctx.setLineDash([12,8]);ctx.beginPath();ctx.lineWidth=4;ctx.strokeStyle='#f7cd90';
+  ctx.ellipse((ref.x-moon.x)*step,0,ref.rx*step,ref.ry*step,0,0,2*Math.PI);ctx.stroke();
+  ctx.restore();
+}
+for(const el of document.querySelectorAll('input,select')) el.addEventListener('input',update);
+for(const btn of document.querySelectorAll('[data-degree]')) btn.addEventListener('click',()=>{$('diam').value=btn.dataset.degree;update()});
+update();
+</script>
+</html>

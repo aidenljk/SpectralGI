@@ -1,6 +1,7 @@
 #pragma once
 #include "shared.h"
 #include "lamp_mask.h"
+#include "material_address.h"
 #if !defined(__CUDACC__) && !defined(__CUDACC_RTC__)
 #include <cmath>
 #endif
@@ -29,7 +30,7 @@ SG_WICK unsigned fingerprint(unsigned a,unsigned b,unsigned c,unsigned d) {
     h=(h^c)*16777619u;
     return (h^d)*16777619u;
 }
-SG_WICK Head find(const Quad& q,const unsigned* atlas,int width,int height,int rows) {
+SG_WICK Head find(const Quad& q,const unsigned* atlas,int width,int height,int rows,unsigned layout=0u) {
     const unsigned m=q.material;
     if(!atlas || (m!=0x98005u && m!=0x95005u)) return {};
     const auto &a=q.v[0], &b=q.v[1], &c=q.v[2], &d=q.v[3];
@@ -52,11 +53,15 @@ SG_WICK Head find(const Quad& q,const unsigned* atlas,int width,int height,int r
     const float x=(a.u+c.u)*(.5f*width);
     const float y=(a.v+c.v)*(.5f*rows)-(size==16.f?1.f:0.f);
     if(!(x>=1.f && x<width && y>=1.f && y<height && y<rows) || int(x)!=x || int(y)!=y) return {};
-    const unsigned* p=atlas+(int(y)-1)*width+int(x)-1;
+    const unsigned p=(int(y)-1)*width+int(x)-1;
     // Hash the live RGBA8 head only. An authored mask, animated
     // replacement, tinted lamp or new palette keeps its own radiance.
     const unsigned k=m==0x98005u?warm:soul;
-    if(fingerprint(p[0],p[1],p[width],p[width+1])!=(k==warm?0xa6cdb6b1u:0xaab0ebceu)) return {};
+    if(fingerprint(materialPage::read(atlas,p,layout,materialPage::Albedo),
+                   materialPage::read(atlas,p+1,layout,materialPage::Albedo),
+                   materialPage::read(atlas,p+width,layout,materialPage::Albedo),
+                   materialPage::read(atlas,p+width+1,layout,materialPage::Albedo))
+        !=(k==warm?0xa6cdb6b1u:0xaab0ebceu)) return {};
     return {x,y,k,size==16.f};
 }
 // Each label keeps its original hue, orientation and integrated radiance

@@ -3,6 +3,17 @@
 // from anywhere along the ray below the cloud (including an MIS connection).
 // In-cloud vertices interpolate the remaining optical thickness up to the cloud top.
 namespace cloud {
+// At grazing incidence the column is elongated on the ground. More
+// samples along the ray suppress bands across a resolved Moon. Keep
+// the live sample budget constant and retain a finer film grid.
+// Unprofiled captures use the original quadrature.
+struct Budget { int side,steps; };
+SG Budget budget(bool photo,const LunarDisc& moon,float sunHeight) {
+    const bool grazing=moon.values && moon.phase!=4 && moon.axis.w>0.f &&
+                       sunHeight<=0.f && sunHeight>=-.25f;
+    if(photo) return {1024,grazing?32:8};
+    return grazing?Budget{256,12}:Budget{512,3};
+}
 SG float lookup(const CloudShadow& s,int layer,int x,int y,float u,float v) {
     if (layer>=s.layers) return 1.f;
     const int m=s.width-1; // power-of-two repeating tile

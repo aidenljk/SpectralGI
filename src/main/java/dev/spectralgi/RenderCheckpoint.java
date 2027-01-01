@@ -19,7 +19,7 @@ final class RenderCheckpoint {
     // Change the estimator revision when old samples no longer estimate the same image.
     static final String ESTIMATOR = "spectral-20261220-34";
     private static final Set<String> DISPLAY_ONLY = Set.of("samples", "timeLimit", "noiseThreshold", "stopMetric",
-            "denoiser", "png", "exr", "fps", "shutterAngle", "timeSamples", "interpolate", "devices", "eye", "look", "shaderPack");
+            "denoiser", "png", "exr", "colorExr", "cinemaColorExr", "fps", "shutterAngle", "timeSamples", "interpolate", "devices", "eye", "look", "shaderPack");
 
     record Request(Path from, boolean keep) {}
 
@@ -86,14 +86,12 @@ final class RenderCheckpoint {
         }
     }
 
-    /** The depth and motion plane is written by pass zero alone. On a resumed
-     * photo the newly allocated device plane is empty, so retain the first one.
-     * The other four buffers on the device include the restored accumulation. */
+    /** The GPU owns the first surface per pixel, including after a resume.
+     * A sky fallback can acquire a surface after any earlier snapshot. */
     void snapshot(int w, int h, boolean cpu, boolean finish) {
         if (alb == null) { alb = RenderQueue.direct(w, h); nor = RenderQueue.direct(w, h); }
-        ByteBuffer first = motion == null ? RenderQueue.direct(w, h) : null;
-        NativeBridge.offlineRead(sum, sq, alb, nor, first);
-        if (first != null) motion = first;
+        if (motion == null) motion = RenderQueue.direct(w, h);
+        NativeBridge.offlineRead(sum, sq, alb, nor, motion);
         if (cpu) {
             if (finish) NativeBridge.offlineCpuStop();
             NativeBridge.offlineCpuRead(sum, sq, alb, nor);

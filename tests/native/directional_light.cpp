@@ -150,7 +150,52 @@ static void pool() {
     assert(peak<=1.00001/(PI*forwardWater::share));
 }
 
+// Integrate the changed exponential measure on a finite segment,
+// including both collision and escape for strongly coloured water.
+// Sampling uses independent channel quantiles, not spatial ray tracing.
+static void forwardFlight() {
+    constexpr double n=262144;
+    const V ray=vec(0,1,0);
+    double worst=0, bound=0;
+    for(V s:{vec(.002f,.03f,.051f),vec(0.f,.07f,.003f),vec(.4f,.05f,.22f)})
+    for(V pick:{vec(.58f,.31f,.11f),vec(.01f,.19f,.80f)})
+    for(float L:{.0001f,.05f,.3f,1.1f,8.f,28.f}) {
+        const V rates=forwardWater::rates(s,ray,ray,L);
+        assert(forwardWater::rates(s,gray(0.f),ray,L).x==s.x);
+        assert(forwardWater::rates(s,ray,vec(1,0,0),L).y==s.y);
+        const V sigma=s+vec(.095f,.023f,.013f);
+        auto trans=[](V a,float t){return vec(expf(-a.x*t),expf(-a.y*t),expf(-a.z*t));};
+        const double keep=dot3(pick,trans(rates,L));
+        const double ratio=dot3(pick,trans(s,L))/keep;
+        bound=std::max(bound,ratio);
+        assert(ratio>=.999999 && ratio<=exp(.48)*1.00001);
+        double path[3]={},escape[3]={};
+        for(int c=0;c<3;c++) {
+            const float rate=component(rates,c);
+            const double mass=rate>0?-std::expm1(-rate*double(L)):0;
+            const double weight=component(pick,c);
+            for(int a=0;a<3;a++)
+                escape[a]+=weight*(1.-mass)*std::exp(-component(sigma,a)*double(L))/keep;
+            if(!mass) continue;
+            for(int i=0;i<n;++i) {
+                const float t=-std::log1p(-(i+.5)/n*mass)/rate;
+                const double factor=weight*mass/n/dot3(pick,rates*trans(rates,t));
+                const V value=s*trans(sigma,t);
+                for(int a=0;a<3;a++) path[a]+=factor*component(value,a);
+            }
+        }
+        for(int a=0;a<3;a++) {
+            const float rate=component(sigma,a);
+            const double straight=std::exp(-rate*double(L));
+            const double scatter=component(s,a)/double(rate)*(1.-straight);
+            worst=std::max({worst,std::abs(path[a]-scatter),std::abs(escape[a]-straight)});
+        }
+    }
+    std::printf("Water flight abs mass error %.6g, maximum escape ratio %.6g\n",worst,bound);
+    assert(worst<1.e-5);
+}
 int main() {
+    forwardFlight();
     directions();
     race();
     snell();

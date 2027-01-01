@@ -1,6 +1,5 @@
 package dev.spectralgi;
 
-import java.nio.ByteBuffer;
 
 /**
  * Entities in the real-time traced scene (render thread, every traced frame): the same capture as the offline
@@ -11,7 +10,7 @@ import java.nio.ByteBuffer;
  * player's body is left out (vanilla does not draw it either: its shadow and occlusion showed as dark patches around an
  * invisible player), except its emissive faces (a held torch still lights); -Dspectralgi.selfShadow=true (or selfShadow
  * in the settings file / F7) keeps it: its shadow and its image in water and glass. Third person always includes it.
- * Entity textures are appended below the block atlas (RESERVE rows) the first time they are needed; identical frames
+ * Entity textures use reserved rows below the block atlas. Only changed rectangles are sent. Identical frames
  * are not uploaded again (the native section hash). -Dspectralgi.liveEntities=false turns it off,
  * -Dspectralgi.liveEntityRange (blocks, default 32).
  *
@@ -76,13 +75,14 @@ final class LiveEntities {
     private static final EntityAtlas.Upload uploads = new EntityAtlas.Upload();
     private static EntityAtlas region;
     private static int[] key;
-    private static boolean atlasExtended;
+    static int reserved(int w, int h) {
+        return h <= 32768 - RESERVE && (long)w * (h + RESERVE) <= (1L << 28) ? RESERVE : 0;
+    }
     private static int logged;
 
     /** The block atlas was uploaded again (resource reload): the entity region starts over. */
     static void atlasReset() {
         region = null;
-        atlasExtended = false;
         EntityCapture.reload();
     }
 
@@ -97,18 +97,18 @@ final class LiveEntities {
 
     static void frame() {
         if (!enabled) { clear(); return; }
-        ByteBuffer atlas; int w, h; ByteBuffer spec, normal;
+        int w, h;
         synchronized (SpectralClient.class) {
-            atlas = SpectralClient.atlasCopy; w = SpectralClient.atlasCopyW; h = SpectralClient.atlasCopyH;
-            spec = SpectralClient.specCopy; normal = SpectralClient.normalCopy;
+            w = SpectralClient.tracedAtlasWidth; h = SpectralClient.tracedAtlasHeight;
+            if (w == 0 || h == 0 || reserved(w, h) == 0) { clear(); return; }
         }
-        if (atlas == null) { clear(); return; }
-        if (region == null || region.width != w || region.top != h) { region = new EntityAtlas(w, h, RESERVE); atlasExtended = false; }
+        if (region == null || region.width != w || region.top != h) region = new EntityAtlas(w, h, RESERVE);
         if (traced == EntityCapture.TRACE_NONE) EntityCapture.forgetMotion();
         region.beginFrame();
         EntityCapture.Frame f = EntityCapture.live(region, RANGE, selfShadow, traced);
         if (f == null) { clear(); return; }
-        if (!region.patches.isEmpty()) uploadAtlas(atlas, spec, normal, w, h);
+        for (var patch : region.patches) uploads.send(patch, h, false);
+        region.patches.clear();
         int[] next = {f.keyX(), f.keyY(), f.keyZ()};
         if (key != null && (f.section() == null || !java.util.Arrays.equals(key, next))) NativeBridge.remove(key[0], key[1], key[2]);
         if (f.section() != null) {
@@ -139,20 +139,4 @@ final class LiveEntities {
         tracedModels = java.util.Set.of();
     }
 
-    /** Block atlas + RESERVE rows holding every entity texture placed so far (and default PBR rows). */
-    private static void uploadAtlas(ByteBuffer atlas, ByteBuffer spec, ByteBuffer normal, int w, int h) {
-        if (atlasExtended) {
-            for (var patch : region.patches) uploads.send(patch, h, false);
-        } else {
-            var rgba = EntityAtlas.append(atlas, w, h, RESERVE, 0);
-            EntityAtlas.apply(rgba, w, h, region.patches);
-            NativeBridge.atlas(w, h + RESERVE, rgba);
-            NativeBridge.atlasRows(h);
-            if (spec != null && normal != null && spec.capacity() == w * h * 4)
-                NativeBridge.pbrAtlas(w, h + RESERVE, EntityAtlas.append(spec, w, h, RESERVE, 0x00000a28),
-                        EntityAtlas.append(normal, w, h, RESERVE, 0xffff8080));
-            atlasExtended = true;
-        }
-        region.patches.clear();
-    }
 }

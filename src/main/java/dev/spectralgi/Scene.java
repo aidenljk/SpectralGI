@@ -22,6 +22,7 @@ public final class Scene {
     static volatile int traceSetting = Settings.integer("traceRadius", 0, 0, 16);
     private static int RADIUS = NEAR, Y_RADIUS = Math.min(NEAR + 1, 8), renderDistance = NEAR;
     private static final int UPLOADS = Settings.integer("uploads", 4, 1, 32);
+    private static final boolean TIME_DETAIL = Settings.flag("detailTimings", false);
     private static final Object lock = new Object();
     private static final SectionMesh EMPTY = new SectionMesh(), UNLOAD = new SectionMesh();
     private static Map<Long, SectionMesh> changes = new HashMap<>();
@@ -70,9 +71,12 @@ public final class Scene {
         }
     }
 
-    static void sync(BlockPos pos) {
+    static void sync(net.minecraft.client.render.Camera camera,int lines,org.joml.Matrix4f projection) {
+        BlockPos pos=camera.getBlockPos();
+        DetailAtlas pool = DetailAtlas.live;
         if (gpuEpoch != epoch) {
             NativeBridge.reset();
+            if (pool != null) pool.reset();
             LiveEntities.worldReset();
             horizon.clear();
             secondary.clear();
@@ -90,8 +94,9 @@ public final class Scene {
         if (batch != null) for (var entry : batch.entrySet()) {
             long key = entry.getKey();
             SectionMesh mesh = entry.getValue();
+            SectionMesh previous;
             if (mesh == EMPTY || mesh == UNLOAD) {
-                current.remove(key);
+                previous = current.remove(key);
                 pending.remove(key);
                 // A real deletion (the section's last block is gone) is part of the recorded scene state: replay
                 // removes it (count 0). Sections leaving the camera's range are not deletions and are not recorded.
@@ -103,15 +108,30 @@ public final class Scene {
                 }
                 evict(key);
             } else {
-                current.put(key, mesh);
+                previous = current.put(key, mesh);
                 pending.add(key);
             }
-            // Faces shared with a block of this section carry its medium (Contacts): refresh the
-            // resident neighbours that have transmissive faces on the common boundary.
+            boolean audit = TIME_DETAIL && Cinema.recording();
+            if (audit) SpectralClient.LOG.info("Recording terrain {} {} {} {}",
+                    ChunkSectionPos.unpackX(key), ChunkSectionPos.unpackY(key), ChunkSectionPos.unpackZ(key),
+                    mesh == EMPTY ? "removed" : mesh == UNLOAD ? "unloaded" : previous == null ? "added" : "rebuild");
+            // Only real changes to the packed seam need to resubmit an otherwise untouched
+            // neighbour. A pending mesh will already read the final contacts when packed.
+            SectionMesh replacement = mesh == EMPTY || mesh == UNLOAD ? null : mesh;
             for (int side = 0; side < 6; ++side) {
                 long next = neighbour(key, side);
                 SectionMesh other = gpu.get(next);
-                if (other != null && other.faces().touches(side ^ 1) && current.get(next) != null) pending.add(next);
+                if (other == null || pending.contains(next) || other != current.get(next)) continue;
+                Contacts.Index faces = other.faces();
+                int opposite = side ^ 1;
+                if (faces.samplesFluid(opposite) || (faces.touches(opposite)
+                        && faces.changesAcross(opposite, previous == null ? null : previous.faces(),
+                                replacement == null ? null : replacement.faces()))) {
+                    if (audit) SpectralClient.LOG.info("Recording terrain {} {} {} {}",
+                            ChunkSectionPos.unpackX(next), ChunkSectionPos.unpackY(next), ChunkSectionPos.unpackZ(next),
+                            faces.samplesFluid(opposite) ? "emitter" : "contact");
+                    pending.add(next);
+                }
             }
         }
         int x = pos.getX() >> 4, y = pos.getY() >> 4, z = pos.getZ() >> 4;
@@ -120,32 +140,58 @@ public final class Scene {
             for (long k : new ArrayList<>(gpu.keySet())) if (!inRange(k)) evict(k);
             for (long k : current.keySet()) if (inRange(k) && gpu.get(k) != current.get(k)) pending.add(k);
         }
-        if (pending.isEmpty()) return;
+        boolean measure = TIME_DETAIL && pool != null;
+        long before = measure ? System.nanoTime() : 0;
+        if (pool != null) pool.tick(pos.getX(),pos.getY(),pos.getZ(),lines,projection.m11(),camera,projection.m00());
+        long afterTick = measure ? System.nanoTime() : 0;
+        if (pending.isEmpty() && (pool == null || !pool.redirecting())) return;
         pending.removeIf(k -> !inRange(k));
         var order = new ArrayList<>(pending);
+        if (pool != null) pool.collect(order,pending);
         order.sort(Comparator.comparingInt(Scene::distanceSquared));
         int limit = uploadLimit();
         long budget = 2_000_000L * Film.loadScale();
         long start = System.nanoTime();
+        int redirects = 0, faces = 0;
+        long packing = 0, binding = 0, upload = 0;
         int n = 0;
         for (long k : order) {
             if (heldForQa(k)) continue;
             SectionMesh mesh = current.get(k);
+            // Texture residency belongs to the live atlas. Rebinding a slot
+            // does not change a recorded world. Real edits (including changes
+            // to boundary contacts) always win over a coincident promotion.
+            boolean redirect = pool != null && !pending.contains(k);
+            long lookup = measure ? System.nanoTime() : 0;
             int bytes = Math.multiplyExact(mesh.quadCount, SectionMesh.QUAD_BYTES);
             if (staging == null || staging.capacity() < bytes) {
                 if (staging != null) MemoryUtil.memFree(staging);
                 staging = MemoryUtil.memAlloc(bytes + bytes / 4).order(ByteOrder.nativeOrder());
             }
-            pack(k, mesh, staging);
-            NativeBridge.section(ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k),
-                    staging, mesh.quadCount);
-            if (Cinema.recording()) {
-                ByteBuffer copy = ByteBuffer.allocateDirect(mesh.quadCount * SectionMesh.QUAD_BYTES).order(ByteOrder.nativeOrder());
-                ByteBuffer src = staging.duplicate(); src.position(0).limit(copy.capacity()); copy.put(src).flip();
+            int packedQuads = pack(k, mesh, staging);
+            if (!redirect && Cinema.recording()) {
+                ByteBuffer copy = ByteBuffer.allocateDirect(staging.remaining()).order(ByteOrder.nativeOrder());
+                copy.put(staging.duplicate()).flip();
+                if (pool != null) pool.record(copy,packedQuads);
                 synchronized (Cinema.pendingChanges) {
                     Cinema.pendingChanges.add(new SceneSnapshot.Section(ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k),
-                            ChunkSectionPos.unpackZ(k), mesh.quadCount, copy));
+                            ChunkSectionPos.unpackZ(k), packedQuads, copy));
                 }
+            }
+            long packed = measure ? System.nanoTime() : 0;
+            int[] cutouts=pool==null ? null : pool.bind(k,ChunkSectionPos.unpackX(k),ChunkSectionPos.unpackY(k),
+                    ChunkSectionPos.unpackZ(k),staging,packedQuads);
+            long bound = measure ? System.nanoTime() : 0;
+            NativeBridge.section(ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k),
+                    staging, packedQuads);
+            mesh.uploadedQuads = packedQuads;
+            mesh.promotedCutouts = cutouts;
+            if (measure) {
+                packing += packed - lookup;
+                binding += bound - packed;
+                upload += System.nanoTime() - bound;
+                if (redirect) ++redirects;
+                faces += packedQuads;
             }
             SectionMesh prev = gpu.put(k, mesh);
             if (prev != null) prev.resident = false;
@@ -154,10 +200,14 @@ public final class Scene {
             pending.remove(k);
             if (++n >= limit || System.nanoTime() - start > budget) break;
         }
+        if (measure && n != 0) SpectralClient.LOG.info(
+                "Detail CPU sections={} redirects={} faces={} tickUs={} sortUs={} packUs={} bindUs={} submitUs={} totalUs={}",
+                n, redirects, faces, (afterTick-before)/1000, (start-afterTick)/1000,
+                packing/1000, binding/1000, upload/1000, (System.nanoTime()-before)/1000);
     }
 
     /** Pack into either the reusable upload buffer or the snapshot's final, independently owned buffer. */
-    private static void pack(long k, SectionMesh mesh, ByteBuffer buffer) {
+    private static int pack(long k, SectionMesh mesh, ByteBuffer buffer) {
         Contacts.Index[] around = new Contacts.Index[6];
         for (int side = 0; side < 6; ++side) {
             SectionMesh other = current.get(neighbour(k, side));
@@ -166,6 +216,8 @@ public final class Scene {
         mesh.write(buffer, around);
         EmitterMedia.terrain(buffer, mesh.quadCount,
                 ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k));
+        TerrainCodec.groupPanels(buffer);
+        return buffer.remaining() / SectionMesh.QUAD_BYTES;
     }
 
     /** Packed copies (shared-face media included) of every built section within `radius` sections of the camera. */
@@ -179,8 +231,9 @@ public final class Scene {
             if (mesh == null || mesh.quadCount == 0) continue;
             int bytes = Math.multiplyExact(mesh.quadCount, SectionMesh.QUAD_BYTES);
             ByteBuffer exact = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder());
-            pack(k, mesh, exact);
-            out.add(new SceneSnapshot.Section(ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k), mesh.quadCount, exact));
+            int packedQuads = pack(k, mesh, exact);
+            out.add(new SceneSnapshot.Section(ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k),
+                    packedQuads, exact.slice().order(ByteOrder.nativeOrder())));
         }
         return out;
     }
@@ -195,7 +248,9 @@ public final class Scene {
     private static void evict(long k) {
         SectionMesh old = gpu.remove(k);
         if (old == null) return;
+        if (DetailAtlas.live != null) DetailAtlas.live.remove(k);
         old.resident = false;
+        old.promotedCutouts = null;
         horizon.detailChanged(ChunkSectionPos.unpackX(k),ChunkSectionPos.unpackZ(k));
         NativeBridge.remove(ChunkSectionPos.unpackX(k), ChunkSectionPos.unpackY(k), ChunkSectionPos.unpackZ(k));
     }
@@ -252,11 +307,27 @@ public final class Scene {
     static float coverageBand() { return coversRenderDistance() ? 16.f : Math.max(8.f, RADIUS * 16.f * .2f); }
     /** Light table radius (blocks): the lamps of every traced section (native: 48 at least, light grid level 1 at most). */
     static float lightRange() { return (RADIUS + 1) * 16.f; }
-    static int quads() { return horizon.faces() + gpu.values().stream().mapToInt(m -> m.quadCount).sum(); }
-    static boolean streaming() { return !pending.isEmpty() || horizon.pending(); }
+    static int quads() { return horizon.faces() + gpu.values().stream().mapToInt(m -> m.uploadedQuads).sum(); }
+    static boolean streaming() {
+        return !pending.isEmpty() || horizon.pending() || DetailAtlas.live != null && DetailAtlas.live.pending();
+    }
     static boolean rebuilding() { return secondary.pending(); }
     static boolean pending() { return streaming() || rebuilding(); }
     private static int uploadLimit() { return Math.min(32, UPLOADS * Film.loadScale()); }
+    /** Only resident sections with no outstanding mesh edits can disambiguate
+     * a depth hit on a low-resolution cutout from newly arrived terrain. */
+    static void detailMasks(int x,int y,int z,int[][] output) {
+        synchronized (lock) {
+            int i=0;
+            for (int k=z-1;k<=z+1;++k) for (int j=y-1;j<=y+1;++j) for (int u=x-1;u<=x+1;++u) {
+                long key=ChunkSectionPos.asLong(u,j,k);
+                SectionMesh mesh=gpu.get(key);
+                output[i++]=mesh!=null && mesh.promotedCutouts!=null && mesh==current.get(key)
+                        && !pending.contains(key) && !changes.containsKey(key) ? mesh.promotedCutouts : null;
+            }
+        }
+    }
+
     static boolean resident(int x, int y, int z) {
         return gpu.containsKey(ChunkSectionPos.asLong(x,y,z));
     }

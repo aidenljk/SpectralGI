@@ -48,7 +48,19 @@ int main() {
         const double jac=norm(cross(u,w))/((xp.x-xm.x)*(zp.z-zm.z));
         e=std::max(e,std::abs(r.spread*std::abs(r.end.y)/jac-1.));
     }
-    std::printf("cases %d max direction error %.8g max relative Jacobian error %.8g\n",cases,angle,e);
+    // The air layer can be much thinner than the water. A short, fixed
+    // Newton solve fails at the transition between the two starting bounds.
+    for(int i=0;i<cases;i++) {
+        const float h=.00051f+exp2f(-14.f+13.f*random01(seed)),d=exp2f(-1.f+10.f*random01(seed));
+        const float n=1.25f+.30f*random01(seed);
+        const float reach=d/sqrtf(n*n-1.f)*(1.f+(random01(seed)-.5f)*.01f);
+        const V p=vec(0,h,0),q=vec(reach,-d,0);
+        const auto r=waterLink::solve(p,q,0.f,n);
+        check(r.spread>0.f && r.transmission>0.f,"finite grazing connection");
+        angle=std::max(angle,distance(r.start,reference(p,q,n)));
+        angle=std::max(angle,distance(-r.end,reference(q,p,n)));
+    }
+    std::printf("cases %d max direction error %.8g max relative Jacobian error %.8g\n",2*cases,angle,e);
     check(angle<.00001 && e<.0003,"Snell inversion or area Jacobian");
     std::puts("PASS point connections across water");
 }

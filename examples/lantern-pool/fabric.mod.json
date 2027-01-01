@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "lantern_pool_example",
+  "version": "1.0.0",
+  "name": "Lantern Pool",
+  "description": "A cut paper lamp and a sheltered pool.",
+  "environment": "client",
+  "entrypoints": {
+    "spectralgi": [
+      "example.LanternPool"
+    ]
+  },
+  "depends": {
+    "spectralgi": ">=0.6.0",
+    "java": ">=21"
+  }
+}

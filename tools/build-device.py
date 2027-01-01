@@ -86,7 +86,8 @@ def prepare(sdk):
 
 
 # Fixed order of the independently loadable OptiX modules, mirrored by Renderer::Family.
-FAMILIES = ("CORE", "BDPT", "VCM", "SPPM", "MLT", "ADAPTIVE", "RECONNECT", "QUERIES", "MANIFOLD", "FILM")
+FAMILIES = ("CORE", "BDPT", "VCM", "SPPM", "MLT", "ADAPTIVE", "RECONNECT", "QUERIES", "MANIFOLD", "FILM",
+            "CAMERA_TILES", "CAMERA_RECONNECT")
 
 # Jar resources. pathtrace.ptx is the output of builds before the OptiX IR: removed, or it would be packed into the jar.
 OUTPUTS={"pathtrace.cu":"pathtrace.sgm","nrc.cu":"nrc.ptx","post.cu":"post.ptx","offline.cu":"offline.sgm"}
@@ -125,7 +126,7 @@ def compile_device(sdk,all_ptx=False,workers=3,monolithic=False,rebuild=False,au
                   "-I"+str(PROJECT/"native"),"-I"+str(sdk/"optix"/"include"),"-I"+str(sdk/"cuda"/"include")]
             if fixed:
                 opts.append("-DSG_FIXED_WALK")
-            if audit_path is not None and family in ("CORE","ADAPTIVE","RECONNECT","FILM","VCM"):
+            if audit_path is not None and family in ("CORE","ADAPTIVE","RECONNECT","FILM","VCM","CAMERA_TILES","CAMERA_RECONNECT"):
                 opts.append(f"-DSG_AUDIT_PATH={audit_path}")
             if audit is not None and source == "pathtrace.cu" and family is None:
                 opts.append(f"-DSG_AUDIT_LIVE={audit[0]}")
@@ -134,6 +135,8 @@ def compile_device(sdk,all_ptx=False,workers=3,monolithic=False,rebuild=False,au
             if family:
                 # In the split build each module leaves some shared inline helpers unused.
                 opts.extend(("-DSG_SPLIT", "-DSG_" + family, "--diag-suppress=177"))
+                if family == "CAMERA_RECONNECT":
+                    opts.append("-DSG_RECONNECT")
             signature = device_cache.key(source, opts, deps[source], sdk_id)
             slot = cache / f"{source}-{family or 'all'}-{'fixed' if fixed else 'full'}.bin"
             if not rebuild:
@@ -183,7 +186,8 @@ def compile_device(sdk,all_ptx=False,workers=3,monolithic=False,rebuild=False,au
             other = {name: pool.submit(compile_one, name) for name in ("post.cu", "nrc.cu")}
             outputs = {name: task.result() for name, task in other.items()}
             solver.result()
-            families = (None,) if monolithic else ("MLT","RECONNECT","VCM","ADAPTIVE","BDPT","MANIFOLD","SPPM","CORE","QUERIES","FILM")
+            families = (None,) if monolithic else ("MLT","RECONNECT","VCM","ADAPTIVE","BDPT","CAMERA_RECONNECT",
+                                                    "MANIFOLD","SPPM","CAMERA_TILES","CORE","QUERIES","FILM")
             def source_for(family):
                 if family in (None, "QUERIES"):
                     return "queries.cu"

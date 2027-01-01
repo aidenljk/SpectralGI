@@ -15,6 +15,34 @@ public final class NativeBridge {
      * packet and the path length cap. Reference mode and a custom roulette stage ignore them. */
     public static final int SPECTRAL_BALANCED = 2048, SPECTRAL_FAST = 4096;
     private static final String RESOURCE = "/native/windows-x86_64/";
+    // The program registry and cold compiles outlive a scene and individual
+    // world loads. Keep each read-only mapping for the lifetime of this JNI
+    // library. Neither world resets nor repeated load() calls replace it.
+    private static final Program LIVE = new Program("pathtrace.sgm",128 << 20);
+    private static final Program OFFLINE = new Program("offline.sgm",192 << 20);
+    private static final class Program {
+        final String name;
+        final int limit;
+        private ByteBuffer view;
+        Program(String name,int limit) { this.name=name; this.limit=limit; }
+
+        byte[] copy() throws IOException, NoSuchAlgorithmException {
+            return NativeCache.readProgram(file -> NativeBridge.class.getResourceAsStream(RESOURCE + file),name,limit);
+        }
+
+        ByteBuffer mapping() throws NoSuchAlgorithmException {
+            if (view != null) return view;
+            if (Boolean.getBoolean("spectralgi.memoryPrograms")) return null;
+            try {
+                view = NativeCache.mapProgram(file -> NativeBridge.class.getResourceAsStream(RESOURCE + file),name,limit);
+            } catch (IOException | UnsupportedOperationException unavailable) {
+                // Some headless jobs have read-only or non-mappable working directories.
+                System.getLogger("SpectralGI").log(System.Logger.Level.WARNING,
+                        "Loading " + name + " in memory because the program cache is unavailable",unavailable);
+            }
+            return view;
+        }
+    }
     private static boolean libraryLoaded, offlineProgramsLoaded, celestialLoaded;
     private NativeBridge() {}
 
@@ -27,7 +55,9 @@ public final class NativeBridge {
         try {
             loadLibrary();
             loadCelestialData();
-            offlineSetup(resource("pathtrace.sgm"), resource("offline.sgm"));
+            ByteBuffer live = LIVE.mapping(), offline = OFFLINE.mapping();
+            if (live != null && offline != null) registerMapped(live,offline,false);
+            else offlineSetup(LIVE.copy(),OFFLINE.copy());
             offlineProgramsLoaded = true;
         } catch (IOException | NoSuchAlgorithmException e) {
             throw new IllegalStateException("Could not load the SpectralGI native renderer", e);
@@ -35,19 +65,24 @@ public final class NativeBridge {
     }
 
     private static native void offlineSetup(byte[] pipelinePtx, byte[] offlinePtx);
+    private static native void registerMapped(ByteBuffer live,ByteBuffer offline,boolean startLive);
 
     public static synchronized void load() {
         try {
             loadLibrary();
             loadCelestialData();
-            init(resource("pathtrace.sgm"));
+            ByteBuffer live = LIVE.mapping();
+            if (live != null) registerMapped(live,null,true);
+            else init(LIVE.copy());
             try {
                 nrcModule(resource("nrc.ptx"));
             } catch (RuntimeException | IOException e) {
                 System.getLogger("SpectralGI").log(System.Logger.Level.WARNING, "Neural radiance cache unavailable", e);
             }
             try {
-                offlinePtx(resource("offline.sgm"));
+                ByteBuffer offline = OFFLINE.mapping();
+                if (offline != null) registerMapped(null,offline,false);
+                else offlinePtx(OFFLINE.copy());
             } catch (RuntimeException | IOException e) {
                 System.getLogger("SpectralGI").log(System.Logger.Level.WARNING, "Offline programs unavailable", e);
             }
@@ -109,10 +144,24 @@ public final class NativeBridge {
 
     public static native void init(byte[] ptx);
     public static native void atlas(int width, int height, ByteBuffer rgba);
+    static native void atlasReserved(int width, int height, int entityRows, ByteBuffer rgba);
+    /** Render thread. Sample the current block rows into a tightly packed caller-owned RGBA buffer. */
+    static native void copyAlbedo(int width, int height, int x, int y, int w, int h, int step, ByteBuffer rgba);
+    static native void copyPbr(int width, int height, ByteBuffer spec, ByteBuffer normal);
+    /** Top-down RGBA8 albedo, specular and normal planes in one direct buffer. */
+    static void uploadDetail(int x, int y, int side, ByteBuffer planes) {
+        uploadDetailRows(x,y,side,planes,0,side);
+    }
+    /** Only stage a slot without live users. The final strip publishes all three planes together. */
+    static native void uploadDetailRows(int x, int y, int side, ByteBuffer planes, int first, int rows);
     /** Replaces a rectangle of the atlas (RGBA bytes, the atlas row order): the next frame of an animated sprite. */
     public static native void atlasRegion(int x, int y, int width, int height, ByteBuffer rgba);
+    /** An animation frame in a larger RGBA image. Row stride is in pixels. Source lifetime ends on return. */
+    static native void atlasFrame(int x, int y, int width, int height, int stride, ByteBuffer rgba);
     /** LabPBR _s (spec) and _n (normal) RGBA8 atlases with the block atlas layout (row 0 = top). */
     public static native void pbrAtlas(int width, int height, ByteBuffer spec, ByteBuffer normal);
+    static native void pbrTiles(int width, int height, int[] spec, ByteBuffer[] specSlabs, int specCount,
+                                int[] normal, ByteBuffer[] normalSlabs, int normalCount);
     public static native void section(int sx, int sy, int sz, ByteBuffer quads, int count);
     /** Internal live terrain upload. Each 16-byte face is expanded before the GAS build. */
     static native void landscape(int sx, int sz, ByteBuffer faces, int count);
@@ -202,8 +251,17 @@ public final class NativeBridge {
         developImageWater(rgb, w, h, exposure, bloom, night, out, camera, null);
     }
     /** Supply one post guide sample in [0,64] per pixel, or null for an image without geometry. */
-    public static native void developImageWater(float[] rgb, int w, int h, float exposure, float bloom, float night,
-                                                float[] out, float[] camera, float[] water);
+    public static void developImageWater(float[] rgb, int w, int h, float exposure, float bloom, float night,
+                                         float[] out, float[] camera, float[] water) {
+        developImageGuided(rgb, w, h, exposure, bloom, night, out, camera, water, null);
+    }
+    /** One bit per pixel marking surfaces in front of a possible lunar highlight. */
+    static void developImageGuided(float[] rgb, int w, int h, float exposure, float bloom, float night,
+                                   float[] out, float[] camera, float[] water, byte[] surfaces) {
+        developLensImage(rgb,w,h,exposure,bloom,night,out,camera,water,surfaces,0);
+    }
+    static native void developLensImage(float[] rgb, int w, int h, float exposure, float bloom, float night,
+                                        float[] out, float[] camera, float[] water, byte[] surfaces, float spread);
     /** Emitters in the light-sampling table after the last render (diagnostics and tests). */
     public static native int lightCount();
     /** Increments on every live light table rebuild within this renderer's lifetime. */
@@ -281,9 +339,17 @@ public final class NativeBridge {
     static native double offlineDetail(int samples, int x, int y, int width, int height, ByteBuffer sum, ByteBuffer sq);
     /** Adaptive integrator: iterations per candidate and the last efficiency decision ("" for other integrators). */
     public static native String offlineAdaptive();
-    /** Continue a paused job: its sums (r, g, b, n per pixel), pass count and iteration index (after offlineBegin). */
-    public static native void offlineResume(java.nio.ByteBuffer sum, java.nio.ByteBuffer sumSq, java.nio.ByteBuffer albedo,
-                                            java.nio.ByteBuffer normal, int pass, int iteration);
+    /** True for a guided camera-only Adaptive frame, including automatic water and canopy selection. */
+    public static native boolean offlineCameraAdaptive();
+    /** Legacy continuation without the original depth and flow. Use offlineResumeFilm for a complete photo. */
+    public static void offlineResume(ByteBuffer sum, ByteBuffer sumSq, ByteBuffer albedo, ByteBuffer normal,
+                                     int pass, int iteration) {
+        offlineResumeFilm(sum, sumSq, albedo, normal, null, pass, iteration);
+    }
+    /** After a fresh offlineBegin, restore the five offlineRead planes and GPU counters.
+     * A null plane stays untouched. The first positive view depth owns the complete motion vector. */
+    public static native void offlineResumeFilm(ByteBuffer sum, ByteBuffer sumSq, ByteBuffer albedo, ByteBuffer normal,
+                                                ByteBuffer motion, int pass, int iteration);
     /** Iterations run so far (bidirectional / Adaptive; the seed and radius index of the next one). */
     public static native int offlineIteration();
     static native float[] offlineStarGuide();

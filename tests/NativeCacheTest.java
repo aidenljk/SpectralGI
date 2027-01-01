@@ -4,6 +4,10 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.ReadOnlyBufferException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.concurrent.Executors;
@@ -21,8 +25,87 @@ public final class NativeCacheTest {
     static void require(boolean condition) {
         if (!condition) throw new AssertionError();
     }
+    static void programs(Path dir) throws Exception {
+        String key = "spectralgi.nativeCache", before = System.getProperty(key);
+        try {
+            System.setProperty(key,dir.toString());
+            var source = jar(Map.of("offline.sgm",A,"pathtrace.sgm",B));
+            require(Arrays.equals(NativeCache.readProgram(source,"offline.sgm",32),A));
+            String sha=HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(A));
+            byte[] info=("offline.sgm="+sha).getBytes(StandardCharsets.US_ASCII);
+            try {
+                NativeCache.readProgram(jar(Map.of("cache.properties",info,"offline.sgm",B)),"offline.sgm",32);
+                throw new AssertionError("wrong in-memory program image");
+            } catch(IOException expected) {
+                require(expected.getMessage().contains("changed"));
+            }
+            try {
+                NativeCache.readProgram(source,"offline.sgm",A.length);
+                throw new AssertionError("oversized in-memory archive");
+            } catch(IOException expected) {
+                require(expected.getMessage().contains("size"));
+            }
+            try {
+                NativeCache.mapProgram(source,"offline.sgm",A.length);
+                throw new AssertionError("oversized archive");
+            } catch (IOException expected) {
+                require(expected.getMessage().contains("size"));
+            }
+            // The size check populated the cache but retained no mapping.
+            Path stale;
+            try (var files = Files.walk(dir.resolve("programs"))) {
+                stale = files.filter(Files::isRegularFile).findFirst().orElseThrow();
+            }
+            Files.write(stale,B);
+            var initial = NativeCache.mapProgram(source,"offline.sgm",32);
+            require(initial.isDirect() && initial.isReadOnly() && initial.get(1) == A[1]);
+            try {
+                initial.put(0,(byte)0);
+                throw new AssertionError("writable program archive");
+            } catch (ReadOnlyBufferException expected) {}
+            var live = NativeCache.mapProgram(source,"pathtrace.sgm",32);
+            var later = NativeCache.mapProgram(jar(Map.of("offline.sgm",B)),"offline.sgm",32);
+            require(live.get(1) == B[1] && later.get(1) == B[1] && initial.get(1) == A[1]);
+            try {
+                NativeCache.mapProgram(source,"../offline.sgm",32);
+                throw new AssertionError("invalid program archive name");
+            } catch (IllegalArgumentException expected) {}
+        } finally {
+            if (before == null) System.clearProperty(key);
+            else System.setProperty(key,before);
+        }
+    }
+    static void indexed(Path dir) throws Exception {
+        String file = "cache.properties";
+        String sum = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(A));
+        byte[] index = (LIB + "=" + sum + "\n").getBytes(StandardCharsets.US_ASCII);
+        AtomicInteger reads = new AtomicInteger();
+        var source = jar(Map.of(file,index,LIB,A));
+        NativeCache.Source tracked = name -> {
+            if (name.equals(LIB)) reads.incrementAndGet();
+            return source.open(name);
+        };
+        Path first = NativeCache.extract(dir,tracked);
+        require(reads.get() == 1);
+        require(first.equals(NativeCache.extract(dir,tracked)) && reads.get() == 1);
+        require(first.equals(NativeCache.extract(dir,jar(Map.of(LIB,A)))));
+        Files.write(first,B);
+        require(first.equals(NativeCache.extract(dir,tracked)) && reads.get() == 2);
+        require(Arrays.equals(Files.readAllBytes(first),A));
+        for (var bad : java.util.List.of(jar(Map.of(file,index,LIB,B)),
+                jar(Map.of(file,(LIB+"=wrong").getBytes(StandardCharsets.US_ASCII),LIB,A)))) {
+            try {
+                NativeCache.extract(dir.resolve("bad"),bad);
+                throw new AssertionError("accepted a mismatched index");
+            } catch (IOException expected) {
+                require(expected.getMessage().contains("changed") || expected.getMessage().contains("checksum"));
+            }
+        }
+    }
     public static void main(String[] args) throws Exception {
         Path dir = Files.createTempDirectory(Path.of("."), "cache-test-");
+        programs(dir.resolve("程序 01"));
+        indexed(dir.resolve("indexed"));
         var full = jar(Map.of(LIB, A, DEP, B));
         Path first = NativeCache.extract(dir, full);
         Path second = NativeCache.extract(dir, jar(Map.of(LIB, A, DEP, A)));
@@ -61,6 +144,6 @@ public final class NativeCacheTest {
         try (var files = Files.walk(dir)) {
             require(files.noneMatch(path -> path.getFileName().toString().startsWith("staging-")));
         }
-        System.out.println("PASS DLL reuse, repair, versioning, missing/changed inputs and concurrent readers");
+        System.out.println("PASS read-only program mapping, DLL reuse, repair, versioning, missing/changed inputs and concurrent readers");
     }
 }

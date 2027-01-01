@@ -43,7 +43,7 @@ void optixLog(unsigned level, const char* tag, const char* message, void*) {
 }
 
 // The archive format for live and offline programs. All views
-// are owned by a shared immutable image, never a Java array or the process-wide registry.
+// come from a read-only mapping or a shared, immutable private copy.
 static std::vector<std::string_view> unpackPrograms(std::string_view data) {
     if (data.substr(0,4)!="SGM1") return {data}; // raw OptiX IR or monolithic PTX from a native caller
     data.remove_prefix(4);
@@ -99,10 +99,10 @@ void Renderer::LookupVolume::release() noexcept {
     texture=0; array=nullptr;
 }
 
-void Renderer::initialize(std::shared_ptr<const std::string> image, bool offlineOnly) {
-    require(image && !image->empty(),"missing live program image");
+void Renderer::initialize(ProgramImage image, bool offlineOnly) {
+    require(image && !image->bytes.empty(),"missing live program image");
     liveImage=std::move(image);
-    auto parts=unpackPrograms(*liveImage);
+    auto parts=unpackPrograms(liveImage->bytes);
     require(parts.size()==1 || parts.size()==2 || (parts.size()>=4 && parts.size()<=7) || parts.size()==9,"unexpected number of live modules");
     liveCode[FixedWalk]=parts[0];
     liveCode[ProgrammableWalk]=parts.size()==1?parts[0]:parts[1];
@@ -122,6 +122,15 @@ void Renderer::initialize(std::shared_ptr<const std::string> image, bool offline
     if(GetEnvironmentVariableA("SPECTRALGI_OPTIX_VALIDATE",nullptr,0)>0)
         options.validationMode=OPTIX_DEVICE_CONTEXT_VALIDATION_MODE_ALL;
     OX(optixDeviceContextCreate(gpu.context, &options, &optix));
+    // Ada and later have hardware support for opacity micromaps. Keep the
+    // ordinary any-hit pipeline on older parts and when explicitly disabled.
+    int major=0,minor=0;
+    CU(cuDeviceGetAttribute(&major,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,gpu.id));
+    CU(cuDeviceGetAttribute(&minor,CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,gpu.id));
+    if (major*10+minor>=89) {
+        const int level=hostOption::integer("SPECTRALGI_PANEL_OMM",5);
+        if (level>0) panelSubdivision=std::clamp(level,3,6);
+    }
     // The first live frame knows its transport flags and extension stages.
     // Wait for that choice instead of compiling an unused RGB walk here.
     if (offlineOnly) selectLive(liveCode[OfflineTables].empty()?FixedWalk:OfflineTables);
@@ -182,30 +191,247 @@ Renderer::~Renderer() {
     if (holdsOptix) releaseOptix();
 }
 
-void Renderer::setAtlas(int w, int h, const unsigned char* pixels) {
-    const auto bytes = size_t(w) * h * 4;
-    std::vector<unsigned char> replacement(pixels, pixels + bytes);
-    upload(atlas, replacement.data(), bytes);
-    cpuAtlas.swap(replacement);
+// Texture uploads are infrequent and can be hundreds of MiB. Keep them out of the permanent
+// frame staging ring. The two fences protect reuse and keep a maximum of 8 MiB pinned here.
+void Renderer::uploadTexture(Buffer& buffer,const void* src,size_t bytes) {
+    constexpr size_t chunk=4u<<20;
+    if (buffer.size()>std::max(2*bytes,chunk)) buffer.clear();
+    if (bytes<=chunk) { upload(buffer,src,bytes); return; }
+    buffer.scratch(gpu,bytes);
+    Staging pair[2];
+    for (size_t offset=0; offset<bytes; offset+=chunk) {
+        const size_t size=std::min(chunk,bytes-offset);
+        Staging& slot=pair[(offset/chunk)%2];
+        slot.prepare(gpu.stream,size);
+        Transfer t(slot);
+        std::memcpy(t.data(),static_cast<const unsigned char*>(src)+offset,size);
+        t.to(buffer.get()+offset,0,size);
+    }
+}
+
+void Renderer::setAtlas(int w, int h, const unsigned char* pixels, int extra) {
+    detailMaps=false;
+    invalidateOpacity(0,0,atlasWidth,atlasHeight);
+    const size_t bytes=size_t(w)*(h+extra)*4, supplied=size_t(w)*h*4;
+    // Repeated shots usually share the layout. Reuse its storage, and
+    // zero just the appended entity rows. Release an oversized predecessor
+    // before any staging or device upload for a much smaller pack.
+    if (cpuAtlas.capacity()<bytes || cpuAtlas.capacity()>std::max<size_t>(2*bytes,4u<<20)) {
+        std::vector<unsigned char> next;
+        next.reserve(bytes);
+        cpuAtlas.swap(next);
+    }
+    cpuAtlas.assign(pixels,pixels+supplied);
+    cpuAtlas.resize(bytes);
+    h+=extra;
     lampPatches.reset(w,h);
     // A live full upload replaces the pack. Offline cinema can patch the albedo of its current snapshot.
-    if (!allEmitters || w!=atlasWidth || h!=atlasHeight) pbrWidth=pbrHeight=atlasUvRows=0;
+    if (!allEmitters || w!=atlasWidth || h!=atlasHeight) {
+        pbrWidth=pbrHeight=atlasUvRows=0;
+        materials.reset();
+        specAtlas.clear(); normalAtlas.clear();
+    }
+    if (extra) atlasUvRows=h-extra;
     atlasWidth = w;
     atlasHeight = h;
+    static const int mode=hostOption::integer("SPECTRALGI_TEXTURE_STREAM",1);
+    const unsigned uv=atlasUvRows?atlasUvRows:h;
+    // An existing live mesh does not retain a CPU vertex copy. A late
+    // dimension change therefore uses all texels until the next pack load.
+    const bool compatible=textures.matches(w,h,uv);
+    const bool stream=(mode>1 || (mode==1 && (bytes>=128u*1024*1024 || extra>512))) &&
+                       residency::supported(w,h) && uv<=unsigned(h) && (sections.empty() || compatible);
+    if (stream) {
+        if (!compatible) {
+            textures.start(w,h,uv);
+            atlas.clear();
+        } else textures.refresh();
+        residentMaps=0;
+    } else directTextures();
     lightsDirty = true;
     historyValid = false;
+}
+
+void Renderer::directTextures() {
+    const bool previous=textures.active();
+    textures=residency::Cache{};
+    uploadTexture(atlas,cpuAtlas.data(),cpuAtlas.size());
+    if (previous && materials && pbrWidth==atlasWidth && pbrHeight==atlasHeight) {
+        uploadTexture(specAtlas,materials->spec.words.data(),materials->spec.bytes());
+        uploadTexture(normalAtlas,materials->normal.words.data(),materials->normal.bytes());
+    }
+    residentMaps=0;
+}
+
+void Renderer::publishTextures() {
+    const unsigned first=textures.resolve();
+    const unsigned count=unsigned(textures.slots.size());
+    const size_t table=textures.header(), working=textures.size();
+    const bool maps=materials && pbrWidth==atlasWidth && pbrHeight==atlasHeight;
+    const bool log=std::getenv("SPECTRALGI_MATERIAL_LOG")!=nullptr;
+    if (!detailMaps && working*8 >= cpuAtlas.size()*7) {
+        // A nearly full atlas is cheaper to access in the original layout.
+        if (log) std::fprintf(stderr,"[SpectralGI] Material residency full, using complete atlas\n");
+        directTextures();
+        return;
+    }
+    if (first==count && textures.patches.empty()) return;
+
+    // Page slots are stable between compactions. Grow in bounded steps,
+    // retaining earlier pages on the device when their indices are unchanged.
+    auto submit=[&](Buffer& target,const materialPage::Plane* src,unsigned begin) {
+        constexpr size_t group=residency::bytes;
+        if (target.size()>working*2 && target.size()>16u*1024*1024 && !begin) target.clear();
+        if (target.size()<working) {
+            const size_t padding=std::max<size_t>(128,count/6);
+            const size_t maxSize=detailMaps?cpuAtlas.size()+table:src?src->bytes():cpuAtlas.size();
+            const size_t capacity=std::min(maxSize,working+padding*group);
+            Buffer grown;
+            if (begin && grown.reserve(gpu,capacity,true)) {
+                CU(cuMemcpyDtoDAsync(grown.get()+table,target.get()+table,begin*group,gpu.stream));
+                target=std::move(grown);
+            } else {
+                begin=0;
+                target.scratch(gpu,capacity);
+            }
+        }
+        if (begin<count) {
+            auto t=transfer(table);
+            std::memcpy(t.data(),textures.table.data(),table);
+            t.to(target.get(),0,table);
+        }
+        auto send=[&](unsigned at,unsigned end) {
+            // At most 512 KiB per ordinary frame staging slot.
+            while (at<end) {
+                unsigned n=std::min(32u,end-at);
+                auto t=transfer(n*group);
+                textures.pack(at,n,t.data(),cpuAtlas.data(),src);
+                t.to(target.get()+table+at*group,0,n*group);
+                at+=n;
+            }
+        };
+        send(begin,count);
+        const auto& changes=src?textures.materialPatches:textures.patches;
+        if (begin && !changes.empty()) {
+            for (size_t i=0;i<changes.size();) {
+                const unsigned start=changes[i++];
+                unsigned end=start+1;
+                while (i<changes.size() && changes[i]==end) { ++end; ++i; }
+                send(start,end);
+            }
+        }
+    };
+    auto publish=[&](unsigned flag,Buffer& b,const materialPage::Plane& src) {
+        // A tiny, fully interned specular plane can be smaller than the
+        // subregion touched by geometry. Choose independently per channel.
+        if (first && !(residentMaps&flag)) return;
+        if (!detailMaps && (src.bytes()<=working+working/8 || src.bytes()<=4u*1024*1024)) {
+            uploadTexture(b,src.words.data(),src.bytes());
+            residentMaps&=~flag;
+        } else {
+            submit(b,&src,first);
+            residentMaps|=flag;
+        }
+    };
+    try {
+        submit(atlas,nullptr,first);
+        if (maps && (first<count || !textures.materialPatches.empty())) {
+            publish(1u,specAtlas,materials->spec);
+            publish(2u,normalAtlas,materials->normal);
+        }
+    } catch (...) {
+        textures.refresh();
+        throw;
+    }
+    if (log && first<count)
+        std::fprintf(stderr,"[SpectralGI] Material residency %dx%d groups=%u live=%u mask=%u allocation=%zu source=%zu bytes\n",
+                     atlasWidth,atlasHeight,count,textures.visible(),residentMaps,
+                     atlas.size()+(maps?specAtlas.size()+normalAtlas.size():0),
+                     cpuAtlas.size()+(maps?materials->spec.bytes()+materials->normal.bytes():0));
+}
+
+void Renderer::setAtlasRows(int rows) {
+    rows=std::max(0,rows);
+    require(rows<=atlasHeight,"invalid block atlas rows");
+    if (rows!=atlasUvRows) invalidateOpacity(0,0,atlasWidth,atlasHeight);
+    atlasUvRows=rows;
+    lightsDirty=true;
+    const auto uv=rows?rows:atlasHeight;
+    if (textures.active() && !textures.matches(atlasWidth,atlasHeight,uv)) {
+        if (sections.empty()) textures.start(atlasWidth,atlasHeight,uv);
+        else directTextures();
+    }
+}
+
+void Renderer::uploadDetail(int x,int y,int side,const unsigned char* pixels,int first,int rows) {
+    require(!allEmitters && atlasUvRows>0 && materials && materials.use_count()==1 &&
+            pbrWidth==atlasWidth && pbrHeight==atlasHeight && (side==256 || side==512 || side==1024) &&
+            x>=0 && y>=atlasUvRows+512 && x<=atlasWidth-side && y<=atlasHeight-side &&
+            first>=0 && rows>0 && rows<=side && first<=side-rows &&
+            !((x|y|side|first|rows)&63),"detail tile outside live texture pool");
+    const size_t bytes=size_t(side)*side*4;
+    // A staged slot has no users until the final row is submitted. Touch
+    // private PBR pages in small strips. Make only one change to the live
+    // albedo, GPU residency, light lists and reference history at the end.
+    const size_t offset=size_t(first)*side*4;
+    for(auto* p:{&materials->spec,&materials->normal})
+        p->ownRows(atlasWidth,atlasHeight,x,y+first,side,rows);
+    materials->spec.writeRows(atlasWidth,x,y+first,side,rows,pixels+bytes+offset);
+    materials->normal.writeRows(atlasWidth,x,y+first,side,rows,pixels+2*bytes+offset);
+    if(first+rows!=side) return;
+    updateAtlas(x,y,side,side,pixels);
+    if(textures.active()) {
+        if(!detailMaps) { textures.refresh(); residentMaps=0; }
+        textures.edit(x,y,side,side,true); // PBR may change even with identical albedo
+    } else {
+        uploadTexture(specAtlas,materials->spec.words.data(),materials->spec.bytes());
+        uploadTexture(normalAtlas,materials->normal.words.data(),materials->normal.bytes());
+    }
+    detailMaps=true;
+    lightsDirty=true;
+    historyValid=false;
+}
+
+// The live renderer already needs these exact bytes to update textured lamps,
+// opacity and animation. Read snapshots and distant colour samples from that
+// same host copy. No device synchronisation, borrowed pointers or entity rows.
+void Renderer::copyAlbedo(int width,int height,int x,int y,int w,int h,int step,unsigned char* dst) const {
+    require(width==atlasWidth && height==(atlasUvRows ? atlasUvRows : atlasHeight) &&
+            size_t(width)*height*4<=cpuAtlas.size(),"the block atlas has changed");
+    require(w>0 && h>0 && x>=0 && y>=0 && x<=width-w && y<=height-h && step>0 && step<=32768,
+            "invalid albedo sample region");
+    const auto* src=cpuAtlas.data()+4*(size_t(y)*width+x);
+    if (step==1 && w==width) {
+        std::memcpy(dst,src,4*size_t(w)*h);
+        return;
+    }
+    for (int v=0;v<h;v+=step) {
+        const auto* row=src+4*size_t(v)*width;
+        if (step==1) {
+            std::memcpy(dst,row,4*size_t(w));
+            dst+=4*w;
+        } else for (int u=0;u<w;u+=step) {
+            std::memcpy(dst,row+4*u,4);
+            dst+=4;
+        }
+    }
 }
 
 // A rectangle of the atlas replaced in place: the next frame of an animated sprite (lava, fire, kelp, sea lanterns),
 // uploaded as vanilla uploads it into its own atlas texture. The first animation
 // of a restricted lamp needs a whole-face proposal. Normal animation then
 // retains light selection and history, evaluating the new radiance per texel.
-void Renderer::updateAtlas(int x, int y, int w, int h, const unsigned char* pixels) {
+void Renderer::updateAtlas(int x, int y, int w, int h, const unsigned char* pixels, size_t pitch) {
     if (cpuAtlas.empty() || w <= 0 || h <= 0 || x < 0 || y < 0 || x > atlasWidth - w || y > atlasHeight - h) return;
-    const size_t row = size_t(w) * 4, bytes = row * size_t(h);
-    int first = 0;
-    while (first < h && !std::memcmp(cpuAtlas.data() + 4 * (size_t(y + first) * atlasWidth + x), pixels + row * first, row)) ++first;
-    if (first == h) return;
+    const size_t row=size_t(w)*4, destPitch=size_t(atlasWidth)*4;
+    if (!pitch) pitch=row;
+    auto* dst=cpuAtlas.data()+y*destPitch+4*x;
+    auto same=[&](int r) { return !std::memcmp(dst+r*destPitch, pixels+r*pitch, row); };
+    int first=0;
+    while (first<h && same(first)) ++first;
+    if (first==h) return;
+    int end=h;
+    while (end>first+1 && same(end-1)) --end;
     if (lastFlags >= 0 && (lastFlags & live::Reference)) {
         sceneChanged = true;
         if (historyLog::watching(lastFlags))
@@ -213,14 +439,36 @@ void Renderer::updateAtlas(int x, int y, int w, int h, const unsigned char* pixe
                          static_cast<unsigned long long>(rendered), x, y, w, h, first);
     }
     if (lampPatches.update({x,y,x+w,y+h})) lightsDirty=true;
-    for (int r = 0; r < h; ++r) std::memcpy(cpuAtlas.data() + 4 * (size_t(y + r) * atlasWidth + x), pixels + row * r, row);
-    auto t = transfer(bytes);
-    std::memcpy(t.data(), pixels, bytes);
-    CUDA_MEMCPY2D c{};
-    c.srcMemoryType = CU_MEMORYTYPE_HOST; c.srcHost = t.data(); c.srcPitch = row;
-    c.dstMemoryType = CU_MEMORYTYPE_DEVICE; c.dstDevice = atlas.get(); c.dstPitch = size_t(atlasWidth) * 4;
-    c.dstXInBytes = size_t(x) * 4; c.dstY = size_t(y); c.WidthInBytes = row; c.Height = size_t(h);
-    CU(cuMemcpy2DAsync(&c, t.slot.stream));
+    invalidateOpacity(x,y+first,w,end-first);
+    if (textures.active()) {
+        for (int r=first;r<end;++r) std::memcpy(dst+r*destPitch,pixels+r*pitch,row);
+        textures.edit(x,y+first,w,end-first);
+        return;
+    }
+
+    // The caller may release the image immediately on return. Limit each
+    // fenced staging request to 1 MiB, even for the largest frame.
+    constexpr size_t slab=1u<<20;
+    const int rows=int(slab/row);
+    for (int start=first;start<end;start+=rows) {
+        const int n=std::min(rows,end-start);
+        auto t=transfer(n*row);
+        if (pitch==row) {
+            for (int i=0;i<n;++i) std::memcpy(dst+(start+i)*destPitch,pixels+(start+i)*row,row);
+            std::memcpy(t.data(),pixels+start*row,n*row);
+        } else {
+            for (int i=0;i<n;++i) {
+                const auto* src=pixels+(start+i)*pitch;
+                std::memcpy(dst+(start+i)*destPitch,src,row);
+                std::memcpy(t.data()+i*row,src,row);
+            }
+        }
+        CUDA_MEMCPY2D c{};
+        c.srcMemoryType=CU_MEMORYTYPE_HOST; c.srcHost=t.data(); c.srcPitch=row;
+        c.dstMemoryType=CU_MEMORYTYPE_DEVICE; c.dstDevice=atlas.get(); c.dstPitch=destPitch;
+        c.dstXInBytes=size_t(x)*4; c.dstY=size_t(y+start); c.WidthInBytes=row; c.Height=size_t(n);
+        CU(cuMemcpy2DAsync(&c,t.slot.stream));
+    }
 }
 
 void Renderer::setHdri(int w,int h,const float* rgb) {
@@ -263,21 +511,50 @@ void Renderer::setHdriNormalized(int w,int h,const F4* image) {
     envBaked=false;
     historyValid=false;
 }
+static bool allowPages(int w,int h) {
+    static const int mode=hostOption::integer("SPECTRALGI_MATERIAL_PAGES",1);
+    return mode>1 || (mode==1 && size_t(w)*h>=2048*1024);
+}
 void Renderer::setPbr(int w,int h,const unsigned char* spec,const unsigned char* normal) {
-    const size_t bytes=size_t(w)*h*4;
-    upload(specAtlas,spec,bytes);
-    upload(normalAtlas,normal,bytes);
-    // This channel is needed on the host only to guide light selection. Most packs never use it.
-    emissionAlpha.clear();
-    for (size_t i=0; i<bytes; i+=4) {
-        const unsigned char a=spec[i+3];
-        if (a==0 || a==255) continue;
-        if (emissionAlpha.empty()) emissionAlpha.resize(bytes/4);
-        emissionAlpha[i/4]=a;
+    const int extra=w==atlasWidth && h==atlasUvRows && h<atlasHeight ? atlasHeight-h : 0;
+    const bool allow=allowPages(w,h);
+    auto next=std::make_shared<materialPage::Images>();
+    next->spec=materialPage::Plane::build(spec,w,h,extra,0x00000a28u,allow);
+    next->normal=materialPage::Plane::build(normal,w,h,extra,0xffff8080u,allow);
+    publishPbr(w,h,extra,std::move(next));
+}
+void Renderer::setPbr(int w,int h,const materialPage::Slabs& spec,const materialPage::Slabs& normal) {
+    const int extra=w==atlasWidth && h==atlasUvRows && h<atlasHeight ? atlasHeight-h : 0;
+    const bool allow=allowPages(w,h);
+    auto next=std::make_shared<materialPage::Images>();
+    next->spec=materialPage::Plane::assemble(spec,w,h,extra,0x00000a28u,allow);
+    next->normal=materialPage::Plane::assemble(normal,w,h,extra,0xffff8080u,allow);
+    publishPbr(w,h,extra,std::move(next));
+}
+void Renderer::publishPbr(int w,int h,int extra,std::shared_ptr<materialPage::Images> next) {
+    detailMaps=false;
+    pbrWidth=pbrHeight=0;
+    if (textures.active() && w==atlasWidth && h+extra==atlasHeight) {
+        textures.refresh();
+        residentMaps=0;
+    } else {
+        uploadTexture(specAtlas,next->spec.words.data(),next->spec.bytes());
+        uploadTexture(normalAtlas,next->normal.words.data(),next->normal.bytes());
     }
-    pbrWidth=w; pbrHeight=h;
+    materials=std::move(next);
+    pbrWidth=w; pbrHeight=h+extra;
+    if (std::getenv("SPECTRALGI_MATERIAL_LOG"))
+        std::fprintf(stderr,"[SpectralGI] Materials %dx%d +%d rows, spec %zu normal %zu dense %zu bytes, layout %u\n",
+                     w,h,extra,materials->spec.bytes(),materials->normal.bytes(),size_t(w)*(h+extra)*8,materials->layout());
     historyValid=false;
     lightsDirty=true;
+}
+
+void Renderer::copyPbr(int w,int h,unsigned char* spec,unsigned char* normal) const {
+    require(materials && pbrWidth==w && pbrHeight>=h && (h==pbrHeight || h==atlasUvRows),
+            "PBR snapshot does not match the active atlas");
+    materials->spec.copy(spec,w,h);
+    materials->normal.copy(normal,w,h);
 }
 
 // Reconstruct before building the IAS on either renderer. The camera
@@ -523,13 +800,15 @@ void Renderer::fillShared(Params& p) const {
     p.shaders=shaders;
     p.foliageOff=foliageOff(); p.leafOff=leafOff(); p.serOff=serOff();
     p.scene=scene; p.sections=sectionTable.as<const Quad* const>();
+    p.panels=panelCount?panelTable.as<PanelPlacement>():nullptr;
+    p.panelBase=panelBase;
     p.dryVolumes={dryTable.as<waterMask::Volume>(),unsigned(dryVolumes.size())};
     if (!diffusionGraph.faces.empty())
         p.diffusion={diffusionFaces.as<diffusion::Face>(),diffusionSlots.as<unsigned>(),unsigned(diffusionGraph.slots.size()-1)};
     p.atlas=atlas.as<unsigned char>(); p.atlasWidth=atlasWidth; p.atlasHeight=atlasHeight; p.atlasUvHeight=atlasUvRows;
     p.emitters=emitterTable.as<Emitter>(); p.emitterCount=emitterCount;
     p.lightCells=lightCells.as<LightSlot>();
-    p.groupedLights=groupedLights && emitterCount>0;
+    p.groupedLights=groupedLights && emitterCount>0?(emitterCount>=LIGHT_INDEX_MIN?LIGHT_INDEXED:1):0;
     p.lightNodes=p.groupedLights?lightNodes.as<LightNode>():nullptr;
     if (emitterCount && (groupedLights || allEmitters || spectralActive)) {
         p.emitterCdf=emitterCdf.as<unsigned>();
@@ -539,7 +818,11 @@ void Renderer::fillShared(Params& p) const {
         p.hashMask=emitterMask;
     }
     std::copy(lightOrigin,lightOrigin+3,p.lightOrigin);
-    if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) { p.specAtlas=specAtlas.as<unsigned>(); p.normalAtlas=normalAtlas.as<unsigned>(); }
+    if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && materials) {
+        p.specAtlas=specAtlas.as<unsigned>(); p.normalAtlas=normalAtlas.as<unsigned>();
+        p.materialLayout=materials->layout();
+    }
+    if (textures.active()) p.materialLayout|=(textures.shift<<2)|materialPage::Albedo|residentMaps;
     p.env=env.as<F4>(); p.envCdf=envCdf.as<float>();
     if (hdriWidth>0) { p.hdri=hdri.as<F4>(); p.hdriWidth=hdriWidth; p.hdriHeight=hdriHeight; }
 }
@@ -547,12 +830,16 @@ void Renderer::fillShared(Params& p) const {
 // A headless live replay can use the cinema point probe on the current
 // acceleration structure. Bind the module views without changing live
 // light selection, memory ownership or the interactive program bank.
-void Renderer::attachOfflinePrograms(std::shared_ptr<const std::string> programs) {
+void Renderer::attachOfflinePrograms(ProgramImage programs) {
     if(offlineImage) return;
-    require(programs && !programs->empty(),"missing offline program image");
-    auto parts=unpackPrograms(*programs);
+    require(programs && !programs->bytes.empty(),"missing offline program image");
+    auto parts=unpackPrograms(programs->bytes);
     const bool mono=parts.size()<=2;
-    const size_t width=mono?1:size_t(LiveSpectrum); // the interactive PTX is in the live archive
+    // Older split archives omit either or both optional programs.
+    // Each archive contains one fixed bank and optionally a custom one.
+    size_t width=mono?1:size_t(LiveSpectrum);
+    for(size_t end:{size_t(CameraTiles),size_t(CameraReconnect)})
+        if(parts.size()==end || parts.size()==2*end) width=end;
     require(parts.size()==width || parts.size()==width*2,"offline module count mismatch");
     for (int variant=0;variant<2;++variant) {
         const size_t base=variant && parts.size()>width?width:0;
@@ -561,7 +848,7 @@ void Renderer::attachOfflinePrograms(std::shared_ptr<const std::string> programs
     offlineImage=std::move(programs);
 }
 
-void Renderer::initializeOffline(std::shared_ptr<const std::string> programs) {
+void Renderer::initializeOffline(ProgramImage programs) {
     attachOfflinePrograms(std::move(programs));
     const auto& table=offline::rgbCoefficients();
     upload(rgbTable,table.data(),table.size()*sizeof(float));

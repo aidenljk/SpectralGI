@@ -8,17 +8,25 @@ using namespace sgi;
 namespace {
 DisplayOptions options;
 // Keep immutable module images alive for the duration of a cold compile, without locking the other renderer.
-using ProgramImage = std::shared_ptr<const std::string>;
 std::mutex programMutex;
 ProgramImage pipelineCode, offlineCode;
-ProgramImage readProgram(JNIEnv* env,jbyteArray code) {
+ProgramImage readProgram(JNIEnv* env,jbyteArray code,jsize limit=128<<20) {
     require(code!=nullptr,"missing renderer program");
     const jsize size=env->GetArrayLength(code);
-    require(size>0 && size<(128<<20),"invalid renderer program size");
-    auto image=std::make_shared<std::string>(size,'\0');
-    env->GetByteArrayRegion(code,0,size,reinterpret_cast<jbyte*>(image->data()));
+    require(size>0 && size<limit,"invalid renderer program size");
+    auto image=std::make_shared<ProgramData>(size_t(size));
+    env->GetByteArrayRegion(code,0,size,reinterpret_cast<jbyte*>(image->storage.data()));
     require(!env->ExceptionCheck(),"could not read renderer program");
     return image;
+}
+
+ProgramImage mappedProgram(JNIEnv* env,jobject buffer,jlong limit) {
+    if(!buffer) return {};
+    const auto size=env->GetDirectBufferCapacity(buffer);
+    require(size>0 && size<limit,"invalid mapped renderer program size");
+    const auto* data=static_cast<const char*>(env->GetDirectBufferAddress(buffer));
+    require(data!=nullptr,"renderer program must be a direct buffer");
+    return std::make_shared<ProgramData>(std::string_view(data,size_t(size)));
 }
 
 Renderer* createRenderer(const ProgramImage& code,const ProgramImage& offline={}) {
@@ -255,7 +263,7 @@ CameraBlock readCamera(JNIEnv* env,jfloatArray values,weather::Record* record=nu
         if(flags&weather::LunarSize) {
             float degrees;
             env->GetFloatArrayRegion(values,disc,1,&degrees);
-            require(!env->ExceptionCheck() && degrees>=.1f && degrees<=4.f,"invalid lunar diameter");
+            require(!env->ExceptionCheck() && degrees>=.1f && degrees<=6.5f,"invalid lunar diameter");
             const double s=std::sin(double(degrees)*(3.141592653589793/720.));
             c[C_MOON_OM]=float(2*s*s);
         }
@@ -377,8 +385,24 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_celestialData(JNIEnv* en
     jniCall(env,[&] {
         const auto data=readProgram(env,stars),surface=readProgram(env,moon);
         const auto light=readProgram(env,galaxy);
-        installCelestialData(data->data(),data->size(),surface->data(),surface->size(),light->data(),light->size());
+        installCelestialData(data->bytes.data(),data->bytes.size(),surface->bytes.data(),surface->bytes.size(),
+                             light->bytes.data(),light->bytes.size());
     });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_registerMapped(JNIEnv* env,jclass,jobject live,jobject offline,jboolean start) {
+    jniCall(env,[&] {
+        auto pipeline=mappedProgram(env,live,128<<20),programs=mappedProgram(env,offline,192<<20);
+        require(pipeline || programs,"missing program mapping");
+        if(start) {
+            require(!active && pipeline,"live renderer already initialized or missing a program");
+            active=createRenderer(pipeline);
+            std::lock_guard<std::mutex> lock(programMutex);
+            pipelineCode=std::move(pipeline);
+        } else {
+            if(pipeline) pipelineCode=std::move(pipeline);
+            if(programs) offlineCode=std::move(programs);
+        }
+    },start?apiMutex:programMutex);
 }
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_init(JNIEnv* env,jclass,jbyteArray code) {
     jniCall(env,[&] {
@@ -396,11 +420,52 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_atlas(JNIEnv* env,jclass
         r.setAtlas(w,h,data);
     });
 }
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_atlasReserved(JNIEnv* env,jclass,jint w,jint h,jint extra,jobject buffer) {
+    withRenderer(env,[&](Renderer& r) {
+        checkAtlas(w,h);
+        require(extra>=0 && extra<=32768-h,"invalid entity atlas reservation");
+        checkAtlas(w,h+extra);
+        r.setAtlas(w,h,static_cast<const unsigned char*>(direct(env,buffer,size_t(w)*h*4)),extra);
+    });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_copyAlbedo(JNIEnv* env,jclass,jint width,jint height,
+        jint x,jint y,jint w,jint h,jint step,jobject output) {
+    withRenderer(env,[&](Renderer& r) {
+        checkAtlas(width,height);
+        require(w>0 && h>0 && w<=width && h<=height && step>0 && step<=32768,"invalid albedo sample size");
+        const size_t bytes=4*size_t(1+(w-1)/step)*(1+(h-1)/step);
+        r.copyAlbedo(width,height,x,y,w,h,step,static_cast<unsigned char*>(direct(env,output,bytes)));
+    });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_copyPbr(JNIEnv* env,jclass,jint w,jint h,jobject spec,jobject normal) {
+    withRenderer(env,[&](Renderer& r) {
+        checkAtlas(w,h);
+        const size_t bytes=size_t(w)*h*4;
+        r.copyPbr(w,h,static_cast<unsigned char*>(direct(env,spec,bytes)),
+                      static_cast<unsigned char*>(direct(env,normal,bytes)));
+    });
+}
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_atlasRegion(JNIEnv* env,jclass,jint x,jint y,jint w,jint h,jobject buffer) {
     withRenderer(env,[&](Renderer& r) {
         require(w>0 && h>0 && w<=32768 && h<=32768 && x>=0 && y>=0,"invalid atlas region");
         auto* data=static_cast<const unsigned char*>(direct(env,buffer,size_t(w)*h*4));
         r.updateAtlas(x,y,w,h,data);
+    });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_atlasFrame(JNIEnv* env,jclass,jint x,jint y,jint w,jint h,jint stride,jobject buffer) {
+    withRenderer(env,[&](Renderer& r) {
+        require(w>0 && h>0 && w<=32768 && h<=32768 && x>=0 && y>=0 && stride>=w && stride<=32768,
+                "invalid atlas frame");
+        // A sub-frame at the lower right ends on its final pixel, without trailing padding.
+        const size_t bytes=4*(size_t(stride)*(h-1)+w);
+        auto* data=static_cast<const unsigned char*>(direct(env,buffer,bytes));
+        r.updateAtlas(x,y,w,h,data,size_t(stride)*4);
+    });
+}
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_uploadDetailRows(JNIEnv* env,jclass,jint x,jint y,jint side,jobject buffer,jint first,jint rows) {
+    withRenderer(env,[&](Renderer& r) {
+        require(side==256 || side==512 || side==1024,"invalid detail sprite size");
+        r.uploadDetail(x,y,side,static_cast<const unsigned char*>(direct(env,buffer,size_t(side)*side*12)),first,rows);
     });
 }
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_section(JNIEnv* env,jclass,jint x,jint y,jint z,jobject buffer,jint count) {
@@ -499,6 +564,34 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_pbrAtlas(JNIEnv* env,jcl
                  static_cast<const unsigned char*>(direct(env,normal,bytes)));
     });
 }
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_pbrTiles(JNIEnv* env,jclass,jint w,jint h,
+        jintArray si,jobjectArray sb,jint sc,jintArray ni,jobjectArray nb,jint nc) {
+    withRenderer(env,[&](Renderer& r) {
+        checkAtlas(w,h);
+        auto tiles=[&](jintArray ids,jobjectArray data,int pages) {
+            int count=((w+15)/16)*((h+15)/16);
+            require(ids && data && pages>0 && pages<=(1<<22) && env->GetArrayLength(ids)==count &&
+                    env->GetArrayLength(data)==(pages+1023)/1024,"invalid material slab table");
+            materialPage::Slabs map;
+            map.ids.resize(count);
+            map.pages=unsigned(pages);
+            env->GetIntArrayRegion(ids,0,count,map.ids.data());
+            require(!env->ExceptionCheck(),"cannot read material indices");
+            const int slabs=(pages+1023)/1024;
+            // Pin each direct buffer with a local reference until both uploads finish.
+            require(env->EnsureLocalCapacity(slabs)==JNI_OK,"cannot retain material slabs");
+            for (int i=0;i<slabs;++i) {
+                auto b=env->GetObjectArrayElement(data,i);
+                require(b!=nullptr,"missing material slab");
+                map.data.push_back(static_cast<const unsigned char*>(direct(env,b,materialPage::Slabs::bytes)));
+            }
+            return map;
+        };
+        const auto spec=tiles(si,sb,sc);
+        const auto normal=tiles(ni,nb,nc);
+        r.setPbr(w,h,spec,normal);
+    });
+}
 JNIEXPORT jfloat JNICALL Java_dev_spectralgi_NativeBridge_historyLength(JNIEnv* env,jclass) {
     float value=0;
     withRenderer(env,[&](Renderer& r) { value=r.historyLength(); });
@@ -575,8 +668,8 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_programPostWater(JNIEnv*
 }
 // Develop one image in native memory. Bloom, graphics pack and highlight treatment
 // share one copy of the film. Invalid arrays fail before any allocation or write.
-JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_developImageWater(JNIEnv* env,jclass,jfloatArray rgb,jint w,jint h,
-        jfloat exposure,jfloat bloom,jfloat night,jfloatArray out,jfloatArray camera,jfloatArray guide) {
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_developLensImage(JNIEnv* env,jclass,jfloatArray rgb,jint w,jint h,
+        jfloat exposure,jfloat bloom,jfloat night,jfloatArray out,jfloatArray camera,jfloatArray guide,jbyteArray surfaces,jfloat spread) {
     checkedCall(env,[&] {
         if(w<=0 || h<=0 || !rgb || !out || uint64_t(w)*h*3>uint64_t(env->GetArrayLength(rgb))
                 || uint64_t(w)*h*3>uint64_t(env->GetArrayLength(out))) {
@@ -584,7 +677,8 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_developImageWater(JNIEnv
             if(type) env->ThrowNew(type,"lookImage: invalid size");
             return;
         }
-        require(std::isfinite(exposure) && exposure>=0 && std::isfinite(bloom) && std::isfinite(night),
+        require(std::isfinite(exposure) && exposure>=0 && std::isfinite(bloom) && std::isfinite(night) &&
+                std::isfinite(spread) && spread>=0,
                 "lookImage: invalid settings");
         const auto c=readCamera(env,camera);
         const auto code=readGraphics(env,camera,c);
@@ -594,7 +688,16 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_developImageWater(JNIEnv
         env->GetFloatArrayRegion(rgb,0,n,image.data());
         if (env->ExceptionCheck()) return;
         const auto water=readWaterPath(env,guide,w,h);
-        offline::lookImage(image.data(),w,h,exposure,bloom,night,image.data(),view,c.data(),water.empty()?nullptr:water.data());
+        std::vector<jbyte> mask;
+        if(surfaces) {
+            const int bytes=(w*h+7)/8;
+            require(env->GetArrayLength(surfaces)==bytes,"lookImage: invalid surface guide");
+            mask.resize(bytes);
+            env->GetByteArrayRegion(surfaces,0,bytes,mask.data());
+            if(env->ExceptionCheck()) return;
+        }
+        offline::lookImage(image.data(),w,h,exposure,bloom,night,image.data(),view,c.data(),
+                           water.empty()?nullptr:water.data(),mask.empty()?nullptr:mask.data(),spread);
         env->SetFloatArrayRegion(out,0,n,image.data());
     });
 }
@@ -637,13 +740,13 @@ JNIEXPORT jintArray JNICALL Java_dev_spectralgi_NativeBridge_dlss(JNIEnv* env,jc
 // Offline rendering without the real-time renderer (title screen): only the programs the offline instance compiles.
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineSetup(JNIEnv* env,jclass,jbyteArray pipeline,jbyteArray programs) {
     jniCall(env,[&] {
-        auto p=readProgram(env,pipeline), o=readProgram(env,programs);
+        auto p=readProgram(env,pipeline), o=readProgram(env,programs,192<<20);
         pipelineCode=std::move(p);
         offlineCode=std::move(o);
     },programMutex);
 }
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlinePtx(JNIEnv* env,jclass,jbyteArray code) {
-    jniCall(env,[&] { offlineCode=readProgram(env,code); },programMutex);
+    jniCall(env,[&] { offlineCode=readProgram(env,code,192<<20); },programMutex);
 }
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineReset(JNIEnv* env,jclass) {
     withOffline(env,[&](Renderer& r) { r.reset(); });
@@ -716,11 +819,14 @@ static jobject beginFrame(JNIEnv* env,jint w,jint h,jfloatArray settings,jfloatA
     jobject view=nullptr;
     withOffline(env,[&](Renderer& r) {
         require(w>0 && h>0 && w<=16384 && h<=16384,"invalid offline resolution");
-        float s[36]{};
+        float s[40]{};
         const jsize size=settings?env->GetArrayLength(settings):0;
-        if (size) env->GetFloatArrayRegion(settings,0,std::min<jsize>(36,size),s);
+        if (size) env->GetFloatArrayRegion(settings,0,std::min<jsize>(40,size),s);
         require(camera && env->GetArrayLength(camera)>=20,"camera needs at least 20 floats");
         for (float v : s) require(std::isfinite(v),"non-finite offline setting");
+        if (size>=38) require(s[36]>=0.f && s[37]>=0.f,"invalid offline budget");
+        if (size>=39) require(s[38]==0.f || s[38]==1.f,"invalid adaptive water selection");
+        if (size>=40) require(s[39]==0.f || s[39]==1.f,"invalid adaptive canopy selection");
         WeatherExposure exposure;
         if(size>=36) {
             require(s[34]>=0.f && s[34]<=.05f && std::abs(s[35])<=.005f,"invalid weather exposure");
@@ -750,6 +856,7 @@ static jobject beginFrame(JNIEnv* env,jint w,jint h,jfloatArray settings,jfloatA
         o.waterGuide=hostOption::integer("SPECTRALGI_WATER_GUIDE",11);
         o.shoreFootprint=std::clamp(hostOption::integer("SPECTRALGI_SHORE_FOOTPRINT",0),0,2);
         o.adaptiveSunShare=float(std::clamp(hostOption::real("SPECTRALGI_SOLAR_MIS",0.),0.,32.));
+        o.volumeConnections=std::clamp(hostOption::integer("SPECTRALGI_VOLUME_CONNECTIONS",0),-64,64);
         o.discProposal=float(std::clamp(hostOption::real("SPECTRALGI_DISC_PROPOSAL",0.),0.,1.));
         o.adaptiveImages=hostOption::integer("SPECTRALGI_ADAPT_IMAGES",0);
         o.dispDiag=hostOption::integer("SPECTRALGI_DISP_DIAG",0);
@@ -779,7 +886,10 @@ static jobject beginFrame(JNIEnv* env,jint w,jint h,jfloatArray settings,jfloatA
             r.prepareOffline(w,h,o,c,p,true,false,true,exposure);
             view=env->NewObject(frame,ctor,nextFrame,ox,oz,camera,jint(r.frameMedium()));
             if(view && !env->ExceptionCheck()) activeFrame=nextFrame--;
-        } else r.prepareOffline(w,h,o,c,p,changed || reset!=JNI_FALSE,s[26]!=0,false,exposure);
+        } else {
+            r.setAdaptiveBudget(size>=38?s[36]:0.f,size>=38?s[37]:0.f,size>=39 && s[38]!=0.f,size>=40 && s[39]!=0.f);
+            r.prepareOffline(w,h,o,c,p,changed || reset!=JNI_FALSE,s[26]!=0,false,exposure);
+        }
     });
     return view;
 }
@@ -802,6 +912,11 @@ JNIEXPORT jstring JNICALL Java_dev_spectralgi_NativeBridge_offlineAdaptive(JNIEn
     std::string s;
     withOffline(env,[&](Renderer& r) { s=r.adaptiveSummary(); });
     return env->ExceptionCheck()?nullptr:env->NewStringUTF(s.c_str());
+}
+JNIEXPORT jboolean JNICALL Java_dev_spectralgi_NativeBridge_offlineCameraAdaptive(JNIEnv* env,jclass) {
+    bool camera=false;
+    withOffline(env,[&](Renderer& r) { camera=r.cameraAdaptive(); });
+    return camera?JNI_TRUE:JNI_FALSE;
 }
 JNIEXPORT jdouble JNICALL Java_dev_spectralgi_NativeBridge_offlineRender(JNIEnv* env,jclass,jint samples,jint x,jint y,jint w,jint h) {
     double ms=0;
@@ -939,11 +1054,11 @@ JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineCpuResume(JNIEnv*
 JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineAov(JNIEnv* env,jclass) {
     withOffline(env,[&](Renderer& r) { r.aovPass(true); });
 }
-JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineResume(JNIEnv* env,jclass,jobject sum,jobject sumSq,jobject albedo,
-                                                                     jobject normal,jint pass,jint iteration) {
+JNIEXPORT void JNICALL Java_dev_spectralgi_NativeBridge_offlineResumeFilm(JNIEnv* env,jclass,jobject sum,jobject sumSq,
+        jobject albedo,jobject normal,jobject motion,jint pass,jint iteration) {
     withOffline(env,[&](Renderer& r) {
         auto ptr=[&](jobject b) { return pixels(env,b,r.filmBytes()); };
-        r.resumeOffline(ptr(sum),ptr(sumSq),ptr(albedo),ptr(normal),pass,iteration);
+        r.resumeOffline(ptr(sum),ptr(sumSq),ptr(albedo),ptr(normal),ptr(motion),pass,iteration);
     });
 }
 JNIEXPORT jint JNICALL Java_dev_spectralgi_NativeBridge_offlineIteration(JNIEnv*,jclass) {

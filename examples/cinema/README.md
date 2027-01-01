@@ -13,7 +13,7 @@ The remaining commands read the captured file without starting Minecraft.
 Choose fresh paths on subsequent runs.
 
 ```powershell
-$jar = "build/libs/spectralgi-0.5.0.jar"
+$jar = "build/libs/spectralgi-0.6.0.jar"
 ./tools/qa/shots.ps1 -Runs lake -Shots shots-ripples.txt -Full
 java -cp $jar examples/cinema/WakeDirector.java build/qa/lake/wake.sgscene build/qa/turn 30 1
 java --enable-native-access=ALL-UNNAMED -cp $jar dev.spectralgi.Headless sequence build/qa/turn build/qa/preview --size 1280x720 --transport spectral --sampling balanced --dlss quality --fps 30 --passes 4

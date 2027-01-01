@@ -86,7 +86,7 @@ world, run this in the repository with the same JDK, GPU, account,
 jar and cache settings you will use in the game.
 
 ```powershell
-$jar = 'build/libs/spectralgi-0.5.0.jar'
+$jar = 'build/libs/spectralgi-0.6.0.jar'
 java --enable-native-access=ALL-UNNAMED -cp $jar dev.spectralgi.Headless warmup
 java --enable-native-access=ALL-UNNAMED -cp $jar dev.spectralgi.Headless warmup --transport rgb
 java --enable-native-access=ALL-UNNAMED -cp $jar dev.spectralgi.Headless warmup --pack examples/packs/polar-arc.sgi
@@ -104,6 +104,36 @@ The driver controls reuse across processes. A different pack stage
 mask or the general programmable fallback can trigger another link.
 This does not enable DLSS, exercise terrain, compile all offline
 integrators or measure the speed of a game frame.
+
+## Warming an offline shot
+
+First choose the scene and integrator. Use the same driver, graphics
+program and cache settings as the main render. From the repository on
+Windows, for example,
+
+```powershell
+.\tools\qa\Warm-Photo.ps1 .\coast.sgscene -Verify
+.\tools\qa\Warm-Photo.ps1 .\studio.sgscene -Integrator path -Frame 1920x1080
+```
+
+[Warm-Photo](../tools/qa/Warm-Photo.ps1) reads the captured camera and
+executes one GPU image pass with the embedded graphics program. The
+longer edge is 192 px. `-Frame` overrides the aspect ratio. Optional
+`-Pack new.sgi` and `-Pack none` work like the photo command. Check
+`render.txt` next to the tiny PNG under
+`<Output>/spectralgi/renders/warm-<id>-1`. The default output root is
+the working directory. Neither the input nor any driver cache is
+cleared. The driver chooses which entries to retain.
+
+`-Verify` runs a second probe in a fresh JVM and checks that the two
+processes used the same graphics stages and estimator family. Each
+elapsed time includes JVM startup, loading the scene, any program
+compilation, sampling and file output. A previous run may already
+have populated the cache. The probe uses a pinhole and one image pass.
+Adaptive can also run several timing passes. A different lens, aspect
+ratio, camera medium or view of the water and canopy can cause a
+different program to load. A tiny render cannot predict full-size
+memory use, time to convergence or frame rate.
 
 ## Replaying a capture
 
@@ -157,7 +187,7 @@ selected jar there. A repeated run id gets a new numbered folder. Use the path p
 
 ```powershell
 & tools/qa/shots.ps1 -Runs glass -Shots shots-secondary-terrain.txt -Full -Width 1600 -Height 900
-java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.5.0.jar tests/SecondaryTerrainTest.java build/qa/glass
+java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.6.0.jar tests/SecondaryTerrainTest.java build/qa/glass
 ```
 
 The camera faces a freestanding glass slab. A red wall appears behind the camera, disappears and the
@@ -235,7 +265,7 @@ python tools/qa/greenhouse.py build/greenhouse.txt
 $shots = (Resolve-Path build/greenhouse.txt).Path
 $jvm = @('-Dspectralgi.qaTime=31','-Dspectralgi.qaCaptureRadius=5','-Dspectralgi.dlssQuality=2','-Dspectralgi.spectralLive=true')
 & tools/qa/shots.ps1 -Runs glasshouse -Shots $shots -Full -Width 1600 -Height 900 -JvmOption $jvm
-java -cp build/libs/spectralgi-0.5.0.jar dev.spectralgi.Headless inspect build/qa/glasshouse/flowers.sgscene
+java -cp build/libs/spectralgi-0.6.0.jar dev.spectralgi.Headless inspect build/qa/glasshouse/flowers.sgscene
 ```
 
 `inspect` counts tagged quads, including geometry outside the image. A vanilla
@@ -265,6 +295,23 @@ The early modes must change individual samples, while reference, RGB and
 a program with its own roulette rule must reproduce the control bytes.
 For captured scenes, run `TransportVariance` with `-Dflags=1029`, `3077`
 and `5125`. Keep bounce limits, camera and transmission settings fixed.
+
+Pass `-Dfootprint=true` to check correlation across pixels in the raw
+samples. Each `SPACE` line reports the variance of the sum in square
+blocks of the chosen side, summed across blocks and divided by the
+original pixel count. `powerY` uses luminance. `powerB` uses
+`Y / (1 + gain × abs(Y))` with the fixed captured exposure (or one if
+absent), reducing the influence of rare bright paths. A ratio compares
+this quantity with its single-pixel value. In expectation, independent
+pixels give one at every scale. A large ratio can also come from the
+camera or shared light motion. Use paired scenes, the same frame seeds
+and both powers. At 8 and 16 pixels, `HISTORY` repeats the power
+measurement after exponential averaging (new weight 1/4 or 1/16).
+Discard the first five periods and keep at least two observations.
+These overlapping histories reveal changes that disjoint boxes can
+miss when a sample sequence repeats. They model temporal persistence
+on a fixed view. Measure DLSS and moving views separately. This extra
+CPU work belongs outside timed tests.
 
 For [an in-game capture](live-spectrum.md), compare `tests/TransportReplay.java`
 in two separate JVMs. Set `SPECTRALGI_READ_SAMPLE=1` and
@@ -298,8 +345,8 @@ PNG next to a still capture and repeat the same setting.
 
 ```powershell
 $opts = @('-Dframes=160','-Dmeasure=36','-Dwidth=1600','-Dheight=900','-Dgrid=320','-Dmode=3','-Dflags=911','-Dlook=true')
-java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.5.0.jar @opts '-Dyaw=7.2' '-Dpng=turn.png' tests/RtDlss.java lake.sgscene
-java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.5.0.jar @opts '-Dpng=still.png' tests/RtDlss.java lake.sgscene
+java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.6.0.jar @opts '-Dyaw=7.2' '-Dpng=turn.png' tests/RtDlss.java lake.sgscene
+java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.6.0.jar @opts '-Dpng=still.png' tests/RtDlss.java lake.sgscene
 java tests/ImageDiff.java still.png turn.png
 ```
 
@@ -406,7 +453,7 @@ before the last shot, restore the QA world from the disposable copy.
 $opts = @('-Dspectralgi.qaTime=31','-Dspectralgi.storedTerrain=true',
           '-Dspectralgi.captureHorizon=true','-Dspectralgi.qaCaptureRadius=5')
 & tools/qa/shots.ps1 -Runs coast -Shots shots-landscape.txt -Full -Width 1600 -Height 900 -JvmOption $opts
-java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.5.0.jar '-Dtrace=true' tests/LandscapeCaptureTest.java build/qa/coast/high.sgscene build/qa/coast/day.sgscene
+java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.6.0.jar '-Dtrace=true' tests/LandscapeCaptureTest.java build/qa/coast/high.sgscene build/qa/coast/day.sgscene
 & tools/qa/shots.ps1 -Runs waves -Shots shots-wave-field.txt -Full -Width 1600 -Height 900 -JvmOption $opts
 & tools/qa/shots.ps1 -Runs trains -Shots shots-wave-field.txt -Full -Width 1600 -Height 900 -JvmOption ($opts + '-Dspectralgi.waveSpectrum=false')
 ```
@@ -580,7 +627,23 @@ compile `tests/LiveStability.java` against the mod and run
 `LiveStability <capture.sgscene>` with both on the class path. The
 default is DLSS Quality at 960 × 540. JVM settings `-Dmode=-1`,
 `-Dwidth=1280` or `-Dframes=144` select OptiX, a different display
-width or the number of measured frames per motion phase.
+width or the number of measured frames per motion phase. For a live
+RGB water comparison at the same settings as `StageScan`, supply
+`-Dflags=783 -Dbounces=5 -Dgrid=320 -Dmode=0 -Dwidth=1920`. Require
+`DLSS true` for a DLSS measurement. The `Fixed` rows track variance
+over the full stationary interval in log brightness (stops squared)
+per pixel and per 16 × 16 block average. Partial border blocks receive
+weight proportional to area. This also catches slow variations that
+barely register in a first difference. Optionally use
+`-DmeanFile=still.f32` to save the per-pixel stationary mean in stops,
+little-endian float32, bottom row first. Choose a new path. Compare
+edge contrast there at the same exposure. The log includes a .02
+floor and is averaged after taking the log. Add `-Dseries=true` to collect
+a `DELTA` row for each comparison (frame, phase, valid samples, mean
+absolute difference, RMS, jumps, bright jumps). `-DchangeFile=power.f32`
+writes the stationary mean squared first difference at **every** pixel
+in the same layout as the mean file. The summary differences and
+`DELTA` use a two-pixel stride and crop two pixels around the edge.
 
 The test locks exposure at the recorded value and discards 96 frames.
 It then compares each reconstructed view with the previous one while
@@ -615,7 +678,7 @@ driver. The Python solver scatters in double precision along undirected
 edges, independently of the tiled gather in the kernel.
 
 ```powershell
-python tests/reference/rain_storage.py build/libs/spectralgi-0.5.0.jar
+python tests/reference/rain_storage.py build/libs/spectralgi-0.6.0.jar
 python tools/qa/courtyard.py "$env:TEMP/courtyard.txt"
 ```
 
@@ -1041,6 +1104,83 @@ The test closes and reopens the cinema renderer, disables and reconfigures
 the live renderer, then overlaps both calls on different threads. It also
 checks that a live shutdown leaves the cinema session available.
 
+### Paired live timing
+
+On a machine with a JDK (21 or newer), NumPy, Pillow, nvidia-smi and the
+normal game driver, close other GPU workloads. Use a new output folder.
+For example, from the source tree, with two unmodified captures shared by
+both builds, run
+
+```powershell
+python -B tools/bench/paired_live.py `
+    --baseline C:\bench\before.jar --candidate C:\bench\after.jar `
+    --out C:\bench\live-01 --frames 240 --size 1920x1080 `
+    --cases full,glide C:\bench\shelf.sgscene C:\bench\pier.sgscene
+```
+
+Each fresh JVM replays the same settings. A1 and B1 follow the command-line
+order. B2 and A2 reverse the order of the captures. `full` advances simulation
+time at 60 Hz with the camera fixed. `glide` adds a ±6° pan and ±12 cm of
+travel over 240 calls. Choose captures where the camera stays in the same
+medium. Use `static` to freeze the clock. Keep sunlight, weather, resolution,
+depth, water grid, reconstruction mode and the active resource pack fixed.
+
+- `inputs.json` identifies the GPU, resolution and SHA-256 of each build and
+  capture. Each arm keeps its own log and a CSV of GPU and wall times for
+  every draw. The first third of the calls warm up history. The proof PNG
+  reads the last frame after timing.
+- `summary.csv` gives the median of the two per-run p50s, p90s and other
+  reported percentiles. Negative changes mean shorter times. Inspect both
+  paired percentages, the two wall-clock medians and the tail. If they tell
+  different stories, repeat the experiment and check for throttling.
+- Absolute errors are in display code values (0–255). Compare A to B alongside
+  A to A and B to B, especially with stochastic sampling or reconstruction.
+  Judge bias against a separately rendered linear reference. This test covers
+  the live renderer after scene upload. Run a game capture to investigate
+  chunk decoding, residency changes, memory pressure or overall game FPS.
+
+Use `--cases balanced,balanced+glide,fast,spectral` for a second series.
+These select the three spectral walk budgets. In this tool `full` refers
+to the default RGB feature set, while `spectral` means the full continuous
+walk. The prepared programs include the optional single-wavelength
+transmission program. Its compilation is recorded in preparation time.
+Queue capacity still follows observed demand. Frame flags in the CSV are
+the incoming masks. In `live::canonicalFlags` a spectral walk clears RGB
+photons, cache and temporal reservoir bits. A custom roulette stage can
+also override the selected walk, so avoid it when comparing budgets.
+
+### Memory used by shared triangles
+
+For a controlled comparison use `--compare-panels` with the **same** jar
+on both sides. Give each PBR capture a distinct file name for the CSV.
+For example, rename copies of two pool captures taken with different
+texture sizes. Keep the original snapshots.
+
+```powershell
+python -B tools/bench/paired_live.py --baseline $jar --candidate $jar --compare-panels --out panel-test --frames 258 --cases full pool128.sgscene pool1024.sgscene
+```
+
+The A arms disable the panel instance builder. The B arms allow up to
+262,144 instances, the normal limit. This isolates the native geometry
+builder after the game captured the faces. Opposite-winding removal in
+the section writer is common to both sides. Each arm has an
+`allocations.log` stream with `SPECTRALGI_GAS_LOG` and
+`SPECTRALGI_MATERIAL_LOG`. Use the last complete build in each scene
+after deferred compaction. The checker requires one PBR upload per scene
+and matching counts on both B arms. `memory.csv` lists these bytes.
+
+* `geometry_bytes` sums descriptors, instance acceleration, opacity
+  arrays, packed quads and triangle acceleration. The count omits water
+  animation buffers, temporary storage, renderer state and the driver.
+* `maps` counts the two uploaded material planes. `dense` gives their
+  size as ordinary RGBA arrays. The colour atlas is separate.
+* `instances` counts translations. `faces` counts quads in the original
+  sections that are now in shared models. `models` counts the distinct
+  accelerated shapes, including differences in UVs or materials.
+
+Inspect these separately from frame time. A reduction in triangle
+storage can leave the time of a walk essentially unchanged.
+
 ### Block models in the live and photo passes
 
 Use a new disposable copy of the development coast world. The scripts change
@@ -1060,7 +1200,7 @@ Once `stores: done` appears in `control/film.log`, create an empty file
 the JDK in PATH, check the captures without a GPU.
 
 ```powershell
-$jar = (Resolve-Path build/libs/spectralgi-0.5.0.jar).Path
+$jar = (Resolve-Path build/libs/spectralgi-0.6.0.jar).Path
 javac --release 21 -cp $jar -d build/capture-check tests/ModelCaptureTest.java
 java -cp "build/capture-check;$jar" dev.spectralgi.ModelCaptureTest $control
 ```
@@ -1072,6 +1212,233 @@ The sign and banner should stay visible in the live PNGs. The last shot
 changes the live cap from 128 to 16, 0 and back to 128 while the snapshot
 retains all 300 boxes. Check the two views side by side in
 `control/out/sprites` and `control/out/furniture`.
+
+### Turning in a room with a full texture pool
+
+Use a **disposable QA instance** of 1.21.1 with the coast QA world
+closed. The [shot list](../tools/qa/shots/shots-detail-turn.txt)
+clears blocks inside (940,148,828) to (968,162,856), places a floor
+and walls and changes the weather, gamerules and player position.
+Set `SPECTRALGI_QAGAME` to the isolated game directory. Use PowerShell 7,
+JDK 21 or newer and Python with NumPy and Pillow. Generate the pack
+once, then enable only this pack over vanilla and close the client.
+
+```powershell
+$pack = Join-Path $env:SPECTRALGI_QAGAME 'resourcepacks/Copperleaf-3001024.zip'
+python tools/qa/copperleaf.py $pack --size 1024 --count 300
+```
+
+Use the default field of view, no extensions and no other pack.
+The 4096-wide stitch leaves room for four 1024 px tiles in a 48 MiB
+detail pool. The walls use eight different 1024 px textures.
+Each settled view includes two of them in front of the camera.
+
+```powershell
+$jar = (Resolve-Path build/libs/spectralgi-0.6.0.jar).Path
+$out = (New-Item -ItemType Directory build/detail-turn).FullName
+$opts = @('-Dspectralgi.detailLog=true', '-Dspectralgi.detailPoolMiB=48',
+          '-Dspectralgi.qaCaptureRadius=3', '-Dspectralgi.detailTimings=true')
+javac --release 21 -proc:none -encoding UTF-8 -cp $jar -d $out tools/qa/CheckDetail.java tools/qa/DetailTurn.java
+foreach ($id in @('distance', 'view')) {
+    $argsView = $opts + "-Dspectralgi.detailView=$($id -eq 'view')"
+    & tools/qa/shots.ps1 -Jar $jar -World coast -FreshWorld -Full -Shots shots-detail-turn.txt `
+        -Out $out -Runs $id -Width 1600 -Height 900 -JvmOption $argsView
+    $mode = @()
+    if ($id -eq 'distance') { $mode = @('--observe') }
+    java -Xmx1536m -XX:MaxDirectMemorySize=2500m -cp "$out;$jar" dev.spectralgi.DetailTurn `
+        "$out/$id" $pack "--live=$out/$id.log" @mode
+    if ($LASTEXITCODE) { throw "Detail check failed for $id" }
+}
+```
+
+The live check follows publication messages until each screenshot. It
+also checks for unnecessary uploads on the two-degree turn. The still
+check independently locates all 216 inward faces in each capture.
+For every full tile they use, it compares all three planes to the
+source at every texel, accounting for the LabPBR specular conversion.
+With view preference enabled all 54 front-facing squares should have
+their original 1024 px material in each view. The distance-only control
+reports misses without failing on the selection. Incorrect texels,
+missing geometry or invalid UV footprints fail in either mode.
+
+### Cutout coverage, depth and a live block edit
+
+Use the same 300-texture pack and isolated game as the turn test,
+with a 70° field of view, Fancy graphics, two mip levels, render
+distance 9 and simulation distance 5. These shots also replace blocks
+in the garden volume, clear parts of the wall, change the weather and
+replace a plant with a solid cube. Work on fresh copies of a disposable
+world. Leave the camera and lighting controls unchanged between runs.
+
+```powershell
+$jar = (Resolve-Path build/libs/spectralgi-0.6.0.jar).Path
+$out = (New-Item -ItemType Directory build/detail-depth).FullName
+foreach ($id in @('off', 'on')) {
+    $vm = @('-Dspectralgi.detailPoolMiB=48', '-Dspectralgi.qaDepth=true', '-Dspectralgi.qaLinear=true',
+            '-Dspectralgi.qaCaptureRadius=3', '-Dspectralgi.dlssQuality=0', '-Dspectralgi.bounces=5',
+            '-Dspectralgi.maxWidth=1280', '-Dspectralgi.neuralCache=false', "-Dspectralgi.detailDepth=$($id -eq 'on')")
+    & tools/qa/shots.ps1 -Jar $jar -World coast -FreshWorld -Full -Shots shots-detail-depth.txt `
+        -Out $out -Runs "edge-$id" -Width 1600 -Height 900 -JvmOption $vm
+}
+javac -encoding UTF-8 -proc:none --release 21 -cp $jar -d $out tools/qa/DetailDepthCheck.java
+java -Xmx256m -cp "$out;$jar" dev.spectralgi.DetailDepthCheck "$out/edge-off" "$out/edge-on"
+```
+
+Use the same lighting preset for both launches. A run ID beginning with
+`off` also disables the lighting look in `shots.ps1`. The `edge-` prefix
+keeps that setting fixed. Enable both depth and linear EXR capture.
+
+The test reads the camera from every snapshot before comparing pixels.
+Leave the camera alone during capture. If a rotation or translation
+changes, discard that pair and repeat the capture. Horizontal coordinates
+in the diagnostic are relative to floating 1024-block origins. A small
+turn can tilt the wall by several millimetres within the central crop.
+
+The optional depth EXR carries raster view distance, traced view distance
+and coverage in R, G and B. A missing surface has zero distance. This
+file is diagnostic data. Do not develop it as colour. The check looks
+for fragments where a visibly blue-green background was obscured by
+green foreground in a full-coverage depth disagreement. There must be
+enough disagreements to exercise the old failure and at least a 95%
+reduction in the residual pixels, both against a wall and through an
+opening. The central 99 × 99 pixels of the opaque views must agree in
+both depth planes to within 0.001 blocks. The two launches have separate
+temporal histories. Their total number of candidate pixels can differ.
+
+### Material graph baking
+
+Compile the microbenchmark once against the current API, then change
+only the runtime jar. Use two builds of the graph API and the same
+version of Celadon. Run on an otherwise idle machine.
+
+```powershell
+$out = (New-Item -ItemType Directory build/bake-time).FullName
+javac --release 21 -encoding UTF-8 -proc:none -cp $candidate -d $out examples/celadon/Celadon.java tools/bench/MaterialTime.java
+$i = 0
+foreach ($version in $baseline,$candidate,$candidate,$baseline) {
+    java -Xmx64m -cp "$out;$version" MaterialTime | Set-Content "$out/$i.csv"
+    if ($LASTEXITCODE) { throw 'Bake benchmark failed' }
+    $i++
+}
+```
+
+Each case uses a 1024 × 1024 sprite, six warmups and nine timed bakes.
+Compare the means of the paired medians. The second and eighth order
+statistics indicate spread within a process. Check both CRC32C columns
+first. A protected plane keeps the contents of the previous case.
+`axes24` applies 24 chained sine operations on each axis. `mix24` feeds
+similar patterns to per-texel expressions using two colour channels.
+Long chains stress the column cache. The shorter patterns and the
+Celadon controls matter for typical packs. Keep this CPU result separate
+from pack loading, streaming, texture fetches and GPU frame times.
+
+### Single-frame material declarations and animated grids
+
+Follow the isolated QA setup above with a fresh copy of the coast test
+world. Enable only the generated pack above vanilla. The treatment of
+the two kinds of 1024 × 1024 file must differ even though their PNG
+headers match. The fan and two metals each have one frame. Diamond
+blocks play sixteen 256 × 256 frames in a square sheet.
+
+```powershell
+$pack = Join-Path $env:SPECTRALGI_QAGAME 'resourcepacks/FernFrames.zip'
+python -B tools/qa/copperleaf.py $pack --size 1024 --count 11 --metadata
+# Enable FernFrames.zip in the QA profile before running the commands below.
+$jar = (Resolve-Path build/libs/spectralgi-0.6.0.jar).Path
+$out = (New-Item -ItemType Directory build/detail-frames).FullName
+$opts = @('-Dspectralgi.detailPoolMiB=96','-Dspectralgi.detailLog=true','-Dspectralgi.qaCaptureRadius=3')
+javac --release 21 -proc:none -encoding UTF-8 -cp $jar -d $out tools/qa/CheckAnimation.java tools/qa/CheckDetail.java
+& tools/qa/shots.ps1 -Jar $jar -World coast -FreshWorld -Full -Shots shots-detail-frames.txt `
+    -Out $out -Runs frames -Width 1600 -Height 900 -JvmOption $opts
+$films = (Get-ChildItem "$out/frames" -Filter '*.sgscene' | Where-Object Name -NotLike 'arrival*').FullName
+java -Xmx2g -cp "$out;$jar" dev.spectralgi.CheckAnimation @films
+if ($LASTEXITCODE) { throw 'Animated grid failed' }
+java -Xmx2g -cp "$out;$jar" dev.spectralgi.CheckDetail "$out/frames/leaves.sgscene" $pack 1056 1024 `
+    fern:block/fronds/fan minecraft:block/copper_block minecraft:block/gold_block minecraft:block/iron_block `
+    minecraft:block/oxidized_copper minecraft:block/polished_deepslate minecraft:block/stone
+if ($LASTEXITCODE) { throw 'Full detail failed' }
+```
+
+The clock is live. Check for at least two distinct frames with exact
+pixels and UVs. If the atlas has a different base height, use the row
+reported by `Captured ... full-size block sprites` for the leaves shot.
+The static planes are tested against the original pack.
+
+The optional `--frame-size 1024` changes the diamond sheet to
+4096 × 4096. Use a new pack, capture directory and run name, then pass
+`-DframePixels=1024` to `CheckAnimation`. A successful frame check
+covers 1,048,576 pixels and verifies actual geometry mapped into the
+frame. The static detail shelf can coexist with this ordinary animation.
+The pack still needs memory for Minecraft to hold its animation sheet.
+
+### Cost of updating animated blocks
+
+[AtlasTime](../tools/bench/AtlasTime.java) alternates two RGBA buffers
+on each of up to eight visible squares. A floor uses the entire 4096 × 2048
+block atlas, with 1536 extra rows and a live detail pool. Each timed
+iteration includes the updates, a 32 × 32 render and a blocking linear
+readback. Compare the same JVM options on the same hardware in both
+orders. Atlas generation, initial upload, 20 warmup frames per row and
+verification of captured bytes are outside each timing interval.
+
+```powershell
+$jar = (Resolve-Path build/libs/spectralgi-0.6.0.jar).Path
+javac --release 21 -encoding UTF-8 -proc:none -cp $jar -d build/atlas-time tools/bench/AtlasTime.java
+java --enable-native-access=ALL-UNNAMED -cp "build/atlas-time;$jar" dev.spectralgi.AtlasTime
+java --enable-native-access=ALL-UNNAMED -Dpadded=true -cp "build/atlas-time;$jar" dev.spectralgi.AtlasTime
+java --enable-native-access=ALL-UNNAMED -Ddirect=true -cp "build/atlas-time;$jar" dev.spectralgi.AtlasTime
+```
+
+The padded run leaves 128 extra pixels on each source row. The direct
+run uses a plain atlas without the detail pool. Leave
+`SPECTRALGI_TEXTURE_STREAM` unset. Use `-Dsubmit=true` only with
+`-Ddirect=true` to time the host calls without the render. Use
+`-Dold=true` for an older build that supports detail rows but only
+accepts tightly packed regions. These synthetic measurements isolate
+transfer and synchronization costs. For game-frame tests, use the
+same saved view with the animated resource pack installed.
+
+### Selecting camera paths for a still
+
+Use a dry canopy capture and a build with both options. For an
+independent water comparison, replace `--a-no-canopy` with
+`--a-no-water` and give the two arms the same water capture.
+
+```powershell
+python -B tools/bench/adaptive.py shade.sgscene --baseline $jar --candidate $jar `
+    --a-no-canopy --out build/compare-canopy --reference 1024 --ms 12000
+```
+
+Check the plan in every log. If the shot fails the coverage tests the
+two arms may select the same estimator. The four trials in each arm use
+paired seeds, an A–B–B–A order and equal warm time per seed. A separate
+four-seed path reference estimates film error. Compare the variance,
+average error and first-iteration cost independently. The reference
+still has sampling noise. Inspect the pilot time and the full film
+before choosing a method on a difficult caustic.
+
+To see the exact films scored above, use the same capture and film
+dimensions with a current jar. Each output needs a new directory.
+The Java launcher develops every seed and a `mean.png` in each group.
+
+```powershell
+$dir = "build/compare-canopy"
+$tool = "tools/bench/DevelopTrials.java"
+java --enable-native-access=ALL-UNNAMED -cp $jar $tool shade.sgscene 480 270 "$dir/newA" `
+    "$dir/0-A/4093.rgba" "$dir/0-A/7.rgba" "$dir/3-A/42.rgba" "$dir/3-A/1009.rgba"
+java --enable-native-access=ALL-UNNAMED -cp $jar $tool shade.sgscene 480 270 "$dir/newB" `
+    "$dir/1-B/4093.rgba" "$dir/1-B/7.rgba" "$dir/2-B/42.rgba" "$dir/2-B/1009.rgba"
+java --enable-native-access=ALL-UNNAMED -cp $jar $tool shade.sgscene 480 270 "$dir/newRef" `
+    "$dir/reference/6629.rgba" "$dir/reference/9287.rgba" "$dir/reference/10091.rgba" "$dir/reference/14293.rgba"
+```
+
+Keep the floating-point films for numerical comparisons. Each trial is
+normalized by its own uniform sample weight, then given equal weight in
+a signed linear mean. All previews use the exposure saved in the scene
+and the same display transform, without denoising. The reference uses
+independent seeds. Compare its mean against the other means to look
+for large shifts, and compare matching A and B trials to inspect noise
+in a single time budget.
 
 ### Reference accumulation in a running client
 
@@ -1122,3 +1489,65 @@ Expect one restart in each interval [36, 48) and [60, 72), before the
 next display adjustment. The deliberate ambient change on frame 96
 remains mandatory. Checks on all other frames stay the same. Verify the
 command and section logs for any unexpected resets.
+
+### Game memory with high-resolution block materials
+
+Use an isolated, closed QA instance with one Copperleaf pack enabled. Generate it outside the working profile with `python -B tools/qa/copperleaf.py path/to/Copperleaf.zip --size 1024 --count 40`. Install and enable that ZIP in the QA instance. Record the pack hash. The first ten sets provide the active test materials. Remaining sets simulate resource reload pressure from materials outside the view. Count alone says little about the number of active tiles.
+
+```powershell
+$opts = @('-Dspectralgi.qaCaptureRadius=3','-Dspectralgi.dlssQuality=0',
+    '-Dspectralgi.bounces=5','-Dspectralgi.maxWidth=1280','-Dspectralgi.neuralCache=false')
+$env:SPECTRALGI_MATERIAL_LOG = '1'
+.\tools\qa\shots.ps1 -Runs @('profileB1') -Shots shots-copperleaf.txt -World coast -FreshWorld -Width 1600 -Height 900 -JvmOption $opts
+```
+
+The shot list places a pool and a material wall in a temporary world copy.
+Keep the camera still during capture. Check that all four frames were
+saved and read the block atlas dimensions and material residency lines.
+The log distinguishes active page allocations, source bytes and the
+capacity of the high-resolution region. Each describes a different
+part of the allocation.
+
+Compare two configurations in A, B, B, A order using a fresh JVM,
+a fresh world copy and a new run ID each time. Warm the driver cache
+for **both** binaries before drawing a steady-state conclusion.
+For a same-build comparison add `-Dspectralgi.detailPoolMiB=0` to A
+for 40 sets or `-Dspectralgi.detailPoolMiB=48` for 300 sets. Use the
+default budget in B. A 300-set pack can exceed the base atlas limits
+with high-resolution streaming disabled.
+
+Track Java process peak working set separately from sampled private
+commit and whole-device memory. A 250 ms CPU sampling interval and
+roughly one device sample per second are sufficient for the baseline
+here. Keep the full trace and the interval from the first saved frame
+to the last. The printed GPU time at each camera is a single frame.
+For frame timing use the headless replay suite.
+
+### Track the game's GPU allocation on Windows
+
+The device total includes applications running outside the game.
+Start the JVM in a private instance and follow the same process ID
+through all four captures. For a Windows driver with WDDM counters,
+read the following properties about once per second. Record the
+actual timestamp after each query as well as its latency.
+
+```powershell
+$memory = Get-CimInstance Win32_PerfRawData_GPUPerformanceCounters_GPUProcessMemory -Filter "Name LIKE 'pid_$($gamePid)_luid%'"
+$memory | Select-Object Name, DedicatedUsage, SharedUsage, LocalUsage, NonLocalUsage, TotalCommitted
+```
+
+Use the JVM process ID for `$gamePid`. Confirm the adapter LUID
+and physical device index used by CUDA. On a hybrid laptop, another
+row can belong to the integrated GPU. Read dedicated and shared
+usage separately, in bytes. The local, non-local and committed
+counters describe overlapping allocations. Sampled peaks can miss
+short spikes. Report the longest interval between readings and keep
+the process peak working set, private commit and board usage in
+separate columns.
+
+For the in-world median use the interval starting one second after
+the first screenshot timestamp and ending before the last one.
+The game log gives time to the nearest whole second. For each
+metric average the two A values and the two B values separately,
+then compute the percentage change from A to B. Inspect both pairs,
+including a run that goes against the average.

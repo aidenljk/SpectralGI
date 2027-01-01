@@ -8,7 +8,8 @@ import java.util.Optional;
  * are ordered by mod ID, before the local .sgi override. Do not block on IO in a callback.
  */
 public interface SpectralExtension {
-    int API_VERSION = 2;
+    /** Version 3 adds the optional immutable material graph. Version 2 providers use the default empty graph. */
+    int API_VERSION = 3;
 
     /** Camera position in world coordinates. Environment.impact uses coordinates relative to originX/Z. */
     record Frame(String dimension, long tick, float fraction, double x, double y, double z,
@@ -41,6 +42,13 @@ public interface SpectralExtension {
 
     /** Atlas-time decision. The name includes namespace and sprite path, e.g. minecraft:block/iron_block. */
     default MaterialMode material(String sprite) { return MaterialMode.SKIP; }
+
+    /**
+     * Optional immutable atlas graph. Independent of the texture callback. A provider's graph runs
+     * before its callback, in provider order. An emission output opts ordinary surfaces into the
+     * light table. A supplied resource map protects its plane unless the instance explicitly opts in.
+     */
+    default Optional<MaterialGraph.Instance> materialGraph(String sprite) { return Optional.empty(); }
     enum MaterialMode {
         SKIP,
         /** Edit PBR maps without changing the geometric light classification. */
@@ -55,7 +63,9 @@ public interface SpectralExtension {
     default Pigment pigment(String sprite, Pigment current) { return current; }
 
     /** Select a paired leaf profile on fancy foliage. Authored specular maps
-     * start with NONE. This choice is independent of the pigment reference. */
+     * start with NONE. This choice is independent of the pigment reference.
+     * Called for every sprite since 0.6. A non-NONE profile can mark a custom
+     * ordinary cutout as foliage without a naming convention. */
     default LeafOptics leafOptics(String sprite, LeafOptics current) { return current; }
 
     /**

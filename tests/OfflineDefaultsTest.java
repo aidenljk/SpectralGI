@@ -36,6 +36,10 @@ public final class OfflineDefaultsTest {
         Properties p = movie.save();
         check("OIDN".equals(p.getProperty("denoiser")) && !p.containsKey("movieDenoiser"));
         check(OfflineSettings.load(p).denoiser == OIDN);
+        check(movie.adaptiveCanopy && movie.adaptiveWater);
+        movie.adaptiveCanopy = false;
+        var edited = OfflineSettings.load(movie.save());
+        check(!edited.adaptiveCanopy && edited.adaptiveWater);
         System.out.println("PASS legacy defaults, independent cinema denoising, shutter and output");
     }
 }

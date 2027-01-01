@@ -247,6 +247,31 @@ public final class WaterGeometryTest {
         }
         return g/N;
     }
+    // Compare the same optical paths after a long run of wave updates
+    // and after a forced topology rebuild. Include a hole, a camera move,
+    // frozen samples and a change of terrain on the same tick as the wave.
+    static void waterBounds() throws Exception {
+        for (int level : new int[]{1,2}) {
+            int snapshots=18;
+            float[][] sequence=new float[snapshots][];
+            for (int i=0;i<snapshots;i++) {
+                if (i%6==0) section(1,i==6);
+                float t=35.f+i*.183f, x=15.6f+.03f*i;
+                sequence[i]=depth(level,t,x,0);
+                if (i%6==4) require(rms(sequence[i],depth(level,t,x,0))<1.e-6,"unstable paused frame");
+                for (float z:sequence[i]) require(Float.isFinite(z) && z>3.88f && z<6.01f,"wave bounds "+z);
+            }
+            double worst=0;
+            for (int i=snapshots-1;i>=0;i--) {
+                depth(0,0,16,0);
+                section(1,i>=6 && i<12);
+                float[] rebuilt=depth(level,35.f+i*.183f,15.6f+.03f*i,0);
+                worst=Math.max(worst,rms(sequence[i],rebuilt));
+            }
+            System.out.printf(Locale.ROOT,"level %d updated vs rebuilt max depth RMS %.8g%n",level,worst);
+            require(worst<1.e-6,"stale wave bounds or instance descriptor");
+        }
+    }
     public static void main(String[] args) throws Exception {
         NativeBridge.load();
         try {
@@ -283,6 +308,7 @@ public final class WaterGeometryTest {
             require(rms(a,fixed)<1.e-6,"stale edited section");
             depth(1,21.5f,86,0);
             require(rms(a,depth(1,21.5f,16,0))<1.e-6,"stale window");
+            waterBounds();
             if(Boolean.getBoolean("hull")) { verifyHull(flat); verifyExclusion(flat); }
             if(!Boolean.getBoolean("liveOnly")) for(int level:new int[]{0,1,2,0}) {
                 double gpu=green(level,false,-1),cpu=green(level,true,-1);

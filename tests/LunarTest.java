@@ -108,7 +108,7 @@ public final class LunarTest {
     static void resized() {
         for(int phase:new int[]{-1,0,2,7}) {
             double[] old=disc(phase,Environment.LEGACY_MOON_DIAMETER);
-            for(float d:new float[]{.1f,1.25f,4}) {
+            for(float d:new float[]{.1f,1.25f,4,Environment.GAME_MOON_DIAMETER,Environment.VANILLA_MOON_DIAMETER,Environment.MAX_MOON_DIAMETER}) {
                 double[] next=disc(phase,d);
                 check(Math.abs(next[0]/old[0]-1)<2.e-5,"lunar mixture changed");
                 check(Math.abs(next[1]/old[1]-1)<.001,"lunar power changed");
@@ -181,10 +181,12 @@ public final class LunarTest {
                 check(Math.abs(value/ref-1)<.012,"radiance mismatch");
             double full=photo(camera(0,true),false,0);
             check(full>.001,"floor is dark");
-            float[] enlarged=Environment.from(camera(2,true)).moonDiameter(1.25f).snapshot();
-            double newGpu=photo(enlarged,false,0),newCpu=photo(enlarged,true,0);
-            System.out.printf(Locale.ROOT,"1.25 deg floor / legacy GPU %.7f CPU %.7f%n",newGpu/full,newCpu/full);
-            check(Math.abs(newGpu/full-1)<.025 && Math.abs(newCpu/full-1)<.025,"resized floor irradiance");
+            for(float diameter:new float[]{1.25f,Environment.GAME_MOON_DIAMETER,Environment.VANILLA_MOON_DIAMETER}) {
+                float[] enlarged=Environment.from(camera(2,true)).moonDiameter(diameter).snapshot();
+                double newGpu=photo(enlarged,false,0),newCpu=photo(enlarged,true,0);
+                System.out.printf(Locale.ROOT,"%.2f deg floor / legacy GPU %.7f CPU %.7f%n",diameter,newGpu/full,newCpu/full);
+                check(Math.abs(newGpu/full-1)<.025 && Math.abs(newCpu/full-1)<.025,"resized floor irradiance");
+            }
             for(int p:new int[]{1,2,3,4,5,6,7}) {
                 double ratio=photo(camera(p,true),false,0)/full;
                 System.out.printf("phase %d / full %.6f%n",p,ratio);

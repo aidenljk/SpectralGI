@@ -17,13 +17,36 @@ public final class Contacts {
 
     /** The axis-aligned faces of the transmissive blocks of one section, in section-local coordinates. */
     public static final class Index {
-        private int count, sides;
+        private int count, sides, boundaryLights;
         private int[] offset = new int[16], axis = new int[16], medium = new int[16];
         private float[] box = new float[5 * 16];        // plane, then low and high along the two other axes
         private final HashMap<Integer, ArrayList<Integer>> cells = new HashMap<>();
 
         /** Whether a face lies on a boundary of the section: 2*axis is the low side, 2*axis+1 the high side. */
         public boolean touches(int side) { return (sides >> side & 1) != 0; }
+
+        // The light table samples the fluid just beyond the emitter. This data lives in the
+        // world, not in the neighbour's transmissive index, so keep those updates conservative.
+        boolean samplesFluid(int side) { return (boundaryLights >> side & 1) != 0; }
+
+        /** Will any of our encoded medium words actually change if this adjacent section changes?
+         * Use the same candidate order, tolerances, local precedence and partial-face rules as mark.
+         * The partner face need not itself lie within 1e-4 of its own section boundary.
+         */
+        boolean changesAcross(int side, Index before, Index after) {
+            if (before == after || !touches(side)) return false;
+            boolean high = (side & 1) != 0;
+            for (int i = 0; i < count; ++i) {
+                if (axis[i] != side / 2) continue;
+                float plane = box[5*i];
+                if (high ? plane <= 16 - 1e-4f : plane >= 1e-4f) continue;
+                float adjacent = high ? plane - 16 : plane + 16;
+                int oldWord = before == null ? 0 : partner(this, i, before, adjacent);
+                int newWord = after == null ? 0 : partner(this, i, after, adjacent);
+                if (oldWord != newWord && partner(this, i, this, plane) == 0) return true;
+            }
+            return false;
+        }
     }
 
     private static boolean same(int a, int b) { return (a & 255) == (b & 255) && ((a & 255) != 2 || a == b); }
@@ -38,6 +61,17 @@ public final class Contacts {
         float[] low = new float[3], high = new float[3];
         for (int q = 0, p = quads.position(); q < count; ++q, p += SectionMesh.QUAD_BYTES) {
             int material = quads.getInt(p + 96), kind = material & 255;
+            if (kind == 5) {
+                // EmitterMedia offsets a face centre by 0.05 along its normal.
+                for (int a = 0; a < 3; ++a) {
+                    int x = p + 4 * a;
+                    double centre = .25 * ((double)quads.getFloat(x) + quads.getFloat(x + 24)
+                            + quads.getFloat(x + 48) + quads.getFloat(x + 72));
+                    if (centre <= .051) index.boundaryLights |= 1 << (2 * a);
+                    if (centre >= 15.949) index.boundaryLights |= 2 << (2 * a);
+                }
+                continue;
+            }
             if (kind != 1 && kind != 2 && kind != 3 && kind != 6) continue;
             for (int a = 0; a < 3; ++a) { low[a] = Float.MAX_VALUE; high[a] = -Float.MAX_VALUE; }
             for (int v = 0; v < 4; ++v) for (int a = 0; a < 3; ++a) {

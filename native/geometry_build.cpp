@@ -1,5 +1,7 @@
 // Single-stream and batched GAS builds, transient scratch and terrain compaction.
 #include "renderer.h"
+#include <optix_micromap.h>
+#include <string_view>
 
 namespace sgi {
 
@@ -21,7 +23,7 @@ CUdeviceptr Renderer::compactSize(const Key& key,Section& section,bool dry) {
     }();
     // Animated entity sections, transient strikes and dynamic refits turn
     // over too quickly. The original quad buffer is never changed.
-    if(!enabled || (!gpu.pooled && !allEmitters) || section.count<128 ||
+    if(!enabled || (!gpu.pooled && !allEmitters) || section.regularCount()<128 ||
        (keyY(key)!=key[1] && !distantTerrain(key))) return 0;
     if(openBatch && openBatch->count==openBatch->jobs.size()) finishCompaction();
     if(!openBatch) {
@@ -68,7 +70,7 @@ CUdeviceptr Renderer::deferPositions(size_t bytes,CUdeviceptr compact) {
 }
 
 static OptixBuildInput triangleInput(const CUdeviceptr& positions,unsigned count,unsigned stride,
-                                     CUdeviceptr indices,const unsigned& flags) {
+                                     CUdeviceptr indices,const unsigned& flags,CUdeviceptr offsets) {
     OptixBuildInput input{};
     input.type=OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
     auto& t=input.triangleArray;
@@ -82,6 +84,16 @@ static OptixBuildInput triangleInput(const CUdeviceptr& positions,unsigned count
     t.numIndexTriplets=count*2;
     t.numSbtRecords=1;
     t.flags=&flags;
+    if (offsets) {
+        // The record selects the traversal flag only. All ray types use the same hit program
+        // (zero SBT trace stride), so no extra program or change to primitive numbering is needed.
+        static const unsigned groups[]={OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT,OPTIX_GEOMETRY_FLAG_NONE};
+        t.flags=groups;
+        t.numSbtRecords=2;
+        t.sbtIndexOffsetBuffer=offsets;
+        t.sbtIndexOffsetSizeInBytes=1;
+        t.sbtIndexOffsetStrideInBytes=1;
+    }
     return input;
 }
 
@@ -97,6 +109,95 @@ bool Renderer::Lane::prepare(Device& gpu,size_t bytes) {
         if(status==CUDA_ERROR_OUT_OF_MEMORY) return false;
         checkCuda(status,"create terrain fence");
     }
+    return true;
+}
+
+bool Renderer::buildPanelOpacity(PanelAsset& asset) {
+    const auto& faces=asset.model.faces;
+    const panelOpacity::Atlas image{cpuAtlas.data(),atlasWidth,atlasHeight,atlasUvRows?atlasUvRows:atlasHeight};
+    if (image.w<16 || image.h<16 || image.rows>image.h || cpuAtlas.size()<size_t(image.w)*image.h*4) return false;
+    const unsigned level=unsigned(panelSubdivision), micro=1u<<(2*level), count=unsigned(faces.size())*2;
+    constexpr auto format=OPTIX_OPACITY_MICROMAP_FORMAT_4_STATE;
+    static_assert(unsigned(panelOpacity::Clear)==OPTIX_OPACITY_MICROMAP_STATE_TRANSPARENT &&
+                  unsigned(panelOpacity::Solid)==OPTIX_OPACITY_MICROMAP_STATE_OPAQUE &&
+                  unsigned(panelOpacity::Unknown)==OPTIX_OPACITY_MICROMAP_STATE_UNKNOWN_OPAQUE);
+    std::vector<unsigned char> bits(count*micro/4);
+    size_t budget=32u<<20;
+    unsigned known=0;
+    for (unsigned t=0;t<count;++t) {
+        // A promoted support face has no alpha test. Its UV might sit
+        // next to clear texels and must never become a hole in the GAS.
+        if ((faces[t/2].material&255u)==0) {
+            std::memset(bits.data()+t*micro/4,0x55,micro/4); // four opaque states per byte
+            known+=micro;
+            continue;
+        }
+        panelOpacity::Triangle uv(faces[t/2],t%2,image);
+        if (!uv.valid) return false;
+        known+=panelMasks.bake(image,uv,micro,bits.data()+t*micro/4,asset.coverage,budget,[&](unsigned i) {
+            float2 a,b,c;
+            optixMicromapIndexToBaseBarycentrics(i,level,a,b,c);
+            return panelOpacity::bounds(image,uv.at(a.x,a.y),uv.at(b.x,b.y),uv.at(c.x,c.y));
+        });
+    }
+    if (known*4<count*micro) return false;
+    panelOpacity::Indexed table;
+    const unsigned bytes=micro/4;
+    table.pack(bits,bytes);
+    if (table.indices.size()!=count) return false;
+    const unsigned patterns=unsigned(table.patterns.size()/bytes);
+    const size_t key=std::hash<std::string_view>{}({
+        reinterpret_cast<const char*>(table.patterns.data()),table.patterns.size()});
+    auto range=opacityCache.equal_range(key);
+    for (auto it=range.first;it!=range.second;++it) {
+        auto p=it->second.lock();
+        if (p && p->level==level && p->patterns==table.patterns) {
+            asset.opacity=std::move(p);
+            break;
+        }
+    }
+    if (!asset.opacity) {
+        auto p=std::make_shared<PanelMasks>();
+        p->level=level;
+        std::vector<OptixOpacityMicromapDesc> desc(patterns);
+        for (unsigned i=0;i<patterns;++i) desc[i]={i*bytes,static_cast<unsigned short>(level),format};
+        OptixOpacityMicromapHistogramEntry histogram{patterns,level,format};
+        OptixOpacityMicromapArrayBuildInput bake{};
+        bake.flags=OPTIX_OPACITY_MICROMAP_FLAG_PREFER_FAST_TRACE;
+        bake.numMicromapHistogramEntries=1;
+        bake.micromapHistogramEntries=&histogram;
+        OptixMicromapBufferSizes sizes{};
+        if (optixOpacityMicromapArrayComputeMemoryUsage(optix,&bake,&sizes)!=OPTIX_SUCCESS) return false;
+        Buffer source,descriptors,tmp;
+        if (!p->array.reserve(gpu,sizes.outputSizeInBytes,true) ||
+            !tmp.reserve(gpu,sizes.tempSizeInBytes,true)) return false;
+        upload(source,table.patterns.data(),table.patterns.size());
+        upload(descriptors,desc.data(),desc.size()*sizeof(desc[0]));
+        bake.inputBuffer=source.get();
+        bake.perMicromapDescBuffer=descriptors.get();
+        OptixMicromapBuffers buffers{p->array.get(),p->array.size(),tmp.get(),tmp.size()};
+        if (optixOpacityMicromapArrayBuild(optix,gpu.stream,&bake,&buffers)!=OPTIX_SUCCESS) return false;
+        p->patterns=std::move(table.patterns);
+        opacityCache.emplace(key,p);
+        asset.opacity=std::move(p);
+    }
+    Buffer remap;
+    upload(remap,table.indices.data(),count*sizeof(uint16_t));
+    const CUdeviceptr positions=vertices.get();
+    const unsigned flags=OPTIX_GEOMETRY_FLAG_NONE;
+    auto input=triangleInput(positions,count/2,sizeof(Position),indices.get(),flags,0);
+    auto& mask=input.triangleArray.opacityMicromap;
+    mask.indexingMode=OPTIX_OPACITY_MICROMAP_ARRAY_INDEXING_MODE_INDEXED;
+    mask.indexBuffer=remap.get();
+    mask.indexSizeInBytes=sizeof(uint16_t);
+    mask.opacityMicromapArray=asset.opacity->array.get();
+    OptixOpacityMicromapUsageCount usage{count,level,format};
+    mask.numMicromapUsageCounts=1;
+    mask.micromapUsageCounts=&usage;
+    asset.handle=build(input,asset.gas);
+    if (std::getenv("SPECTRALGI_GAS_LOG"))
+        std::fprintf(stderr,"[SpectralGI] Panel coverage level=%u known=%u total=%u bytes=%zu\n",
+                     level,known,count*micro,asset.opacity->array.size());
     return true;
 }
 
@@ -127,7 +228,7 @@ void Renderer::buildBatch() {
         auto& s=it->second;
         auto& task=tasks.emplace_back();
         task.section=&s;
-        task.input=triangleInput(job.positions,s.count,sizeof(Position),indices.get(),s.geometryFlags);
+        task.input=triangleInput(job.positions,s.regularCount(),sizeof(Position),indices.get(),s.geometryFlags,s.cutoutOffsets());
         task.size.type=OPTIX_PROPERTY_TYPE_COMPACTED_SIZE;
         task.size.result=openBatch->sizes.get()+i*sizeof(size_t);
         OptixAccelBufferSizes sizes{};
@@ -252,6 +353,8 @@ void Renderer::ensureIndices(unsigned count) {
 OptixTraversableHandle Renderer::build(OptixBuildInput& input,Buffer& output,Build mode,CUdeviceptr compact) {
     OptixAccelBuildOptions options{};
     options.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE;
+    if (input.type==OPTIX_BUILD_INPUT_TYPE_TRIANGLES && input.triangleArray.opacityMicromap.opacityMicromapArray)
+        options.buildFlags|=OPTIX_BUILD_FLAG_ALLOW_DISABLE_OPACITY_MICROMAPS;
     OptixAccelEmitDesc property{};
     if(compact) {
         options.buildFlags|=OPTIX_BUILD_FLAG_ALLOW_COMPACTION;
@@ -272,9 +375,9 @@ OptixTraversableHandle Renderer::build(OptixBuildInput& input,Buffer& output,Bui
 }
 
 OptixTraversableHandle Renderer::triangles(unsigned count,unsigned stride,CUdeviceptr indexBuffer,
-                                             unsigned flags,Buffer& output,Build mode,CUdeviceptr compact) {
+                                             unsigned flags,Buffer& output,Build mode,CUdeviceptr compact,CUdeviceptr offsets) {
     const CUdeviceptr positions=vertices.get();
-    auto input=triangleInput(positions,count,stride,indexBuffer,flags);
+    auto input=triangleInput(positions,count,stride,indexBuffer,flags,offsets);
     return build(input,output,mode,compact);
 }
 

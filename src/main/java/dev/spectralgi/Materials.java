@@ -1,20 +1,32 @@
 package dev.spectralgi;
 
 import dev.spectralgi.api.LeafOptics;
-import java.util.Arrays;
+import java.lang.ref.WeakReference;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.world.ClientWorld;
 import net.minecraft.client.texture.Sprite;
 import net.minecraft.client.texture.SpriteLoader;
 
 final class Materials {
-    private final int width, height;
-    private final int[] byPixel;
+    private final MaterialIndex index;
     final TorchCapture torches;
+    private WeakReference<ClientWorld> modelWorld = new WeakReference<>(null);
+    private CanopyFaces models;
+
+    // Atlas upload precedes publication of the baked models. Wait for
+    // the first section, by which time the server block tags are live.
+    CanopyFaces leafModels(MinecraftClient client) {
+        if (models == null || modelWorld.get() != client.world) {
+            models = CanopyModels.capture(client);
+            modelWorld = new WeakReference<>(client.world);
+        }
+        return models;
+    }
 
     Materials(SpriteLoader.StitchResult atlas, PbrAtlas maps) {
         torches = maps == null ? null : maps.torches;
-        width = atlas.width();
-        height = atlas.height();
-        byPixel = new int[width * height];
+        int width = atlas.width(), height = atlas.height();
+        index = new MaterialIndex(width, height);
         for (var entry : atlas.regions().entrySet()) {
             String path = entry.getKey().getPath();
             String name = path.substring(path.lastIndexOf('/') + 1);
@@ -24,19 +36,16 @@ final class Materials {
                     maps == null ? PigmentMap.vanilla(entry.getKey().toString()) : maps.pigment(entry.getKey()),
                     maps == null ? LeafOptics.vanilla(entry.getKey().toString()) : maps.leafOptics(entry.getKey()));
             if (kind == 0) continue;
+            if (maps != null && maps.mappedLeaves(entry.getKey())) kind = BlockMaterial.leafMap(kind);
             Sprite sprite = entry.getValue();
             int x = sprite.getX(), y = sprite.getY();
             int endX = Math.min(width, x + sprite.getContents().getWidth());
             int endY = Math.min(height, y + sprite.getContents().getHeight());
-            for (int row = y; row < endY; ++row)
-                Arrays.fill(byPixel, row * width + x, row * width + endX, kind);
+            index.fill(x, y, endX, endY, kind);
         }
     }
 
     int at(float u, float v, int defaultKind) {
-        int x = Math.clamp((int)(u * width), 0, width - 1);
-        int y = Math.clamp((int)(v * height), 0, height - 1);
-        int m = byPixel[y * width + x];
-        return BlockMaterial.resolve(m, defaultKind);
+        return BlockMaterial.resolve(index.at(u, v), defaultKind);
     }
 }

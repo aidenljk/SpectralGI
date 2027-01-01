@@ -1,6 +1,6 @@
 # SpectralGI player manual
 
-SpectralGI v0.5.0. 中文版: [manual.zh-CN.md](manual.zh-CN.md)
+SpectralGI 0.6.0 · [manual.zh-CN.md](manual.zh-CN.md)
 
 SpectralGI path-traces Minecraft in two ways. While you play, a real-time renderer replaces the game's lighting
 frame by frame. For photos and films, the offline renderer collects samples of a captured scene until a
@@ -11,7 +11,7 @@ language (English, 简体中文).
 
 - Windows 10 / 11 (64-bit), an NVIDIA RTX graphics card (RTX 20 series or newer, 8 GB recommended) with a current driver.
 - Minecraft Java Edition 1.21.1 with Fabric Loader 0.16 or newer and Java 21 or newer. Fabric API is not required.
-- For v0.5.0, put `spectralgi-0.5.0.jar` in the instance's `mods` folder. Move older SpectralGI jars out of
+- Put `spectralgi-0.6.0.jar` in the instance's `mods` folder. Move older SpectralGI jars out of
   that folder before starting the game. Leave Iris and OptiFine out.
 - Sodium is optional. The experimental terrain adapter accepts the 1.21.1 builds of **0.6.13** and **0.8.15**.
   With another version, the game keeps its normal renderer. To diagnose missing geometry, try the same
@@ -27,6 +27,8 @@ continues tracing all wavelengths while a [transmission optimization](live-spect
 You can [warm up the live programs](testing.md#warming-the-live-programs)
 before opening Minecraft. Use the same driver and graphics pack.
 The warmup renders a tiny sky and checks the result without touching a save.
+To prepare an offline photograph, [probe the captured scene](testing.md#warming-an-offline-shot)
+using the integrator and graphics program you plan to use for the final image.
 
 ## 2. Keys
 
@@ -128,11 +130,21 @@ save. One block represents one metre. Changes affect play and new captures. A ph
   Try a clear night with Starlight at 1 and Aurora at 0. Turn the catalogue off to use the
   procedural stars from older captures. Set Starlight to 0 to hide either star field.
   **Lunar phases** follows the [world's calendar](daylight.md#lunar-phases). Try a
-  narrow field of view and low fixed exposure to see the craters at the terminator.
+  narrow field of view to see the craters at the terminator. The light look
+  uses a shorter exposure for the visible disc. Turn the look off and use
+  low fixed exposure to inspect the original signal.
   A new moon has no direct beam. Turn the option off to use the old uniform disc.
-  **Moon diameter** starts at 1.25°. Select 0.52° for a smaller Moon.
+  **Moon diameter** starts at 3.2° in a fresh game. A centred full moon spans
+  43 pixels on a 1080-line image at 70° vertical field of view. Choose 5.72°
+  for the width of the bright part of the vanilla sprite (77 pixels) or 1.25° for the previous
+  framing (about 17 pixels), or 0.52° for the view from Earth (7 pixels).
+  Recordings retain their original angles.
   Changing the angle spreads the same direct moonlight across the disc. Larger settings
-  soften shadows and broaden reflections on water.
+  soften shadows and broaden reflections on water. The [projection calculator](moon.html)
+  (works offline) compares angle in the scene, projected area and angle at the eye.
+  On a full-screen 27-inch 16:9 monitor viewed from 60 cm at 70° vertical field of view,
+  the 3.2° disc covers 13.4 mm in the centre and subtends 1.28° at the eye. The 0.52° option
+  gives 2.18 mm and 0.208° on the same screen.
   The catalogue includes the diffuse Milky Way. Try a new moon and face
   away from artificial lights. **Light look** keeps faint ground detail visible
   on a monitor. Switch it off for a [comparison](reconstruction.md#dark-adaptation).
@@ -175,6 +187,17 @@ save. One block represents one metre. Changes affect play and new captures. A ph
   On flat source water the default 8×8 mesh moves geometry within roughly 16 blocks.
   For close-ups, 16×16 extends this to about 24 blocks and uses more memory. Off keeps the game mesh
   and still shades the ripples. Wave height is limited near shorelines. Collision stays in Minecraft.
+- **High-resolution packs.** [Texture streaming](materials.md#large-block-packs) keeps 128 px
+  textures at their original size. With large collections the renderer loads full 256, 512 and
+  1024 px block textures near the camera. Vanilla rendering uses the smaller version too.
+  To reduce the default 240 MiB pool, try `-Dspectralgi.detailPoolMiB=96`.
+  If space is tight, the camera favours nearby surfaces in view. Zooming
+  in extends the default range. A positive budget too small for a full row
+  leaves the eligible sprites at 128 px. Zero restores the original atlas
+  sizes, so a very large pack can exceed the atlas limit. Use `-Dspectralgi.detailRadius=64` for a fixed
+  range of 64 blocks. The game stages large uploads over several frames, targeting
+  900 microseconds of CPU time per frame. Set `-Dspectralgi.detailUploadMicros=0`
+  to submit each texture in one piece. Restart the game after changing these JVM options.
 - **Materials.** LabPBR supplies metal IDs, roughness, porosity and scattering. Subsurface controls local
   diffusion on suitable materials, including snow. Highlight roll-off works with Light look.
   **Glass and ice finish** reads smoothness from the red channel of the specular map. Clear vanilla
@@ -272,7 +295,13 @@ A film sequence can have a matching `.sgstars` file per frame.
 In visible precipitation, `weather.exr` holds premultiplied linear RGBA. Place it over the clean image
 with `weather.rgb + (1 - weather.a) * clean.rgb`. The result is in `composite.exr` and feeds the PNG.
 The raw `beauty.exr` stays free of streaks and flakes. Packs that change the illuminant, sky bands
-or detector also affect rain and snow. Keep negative channels in linear space through compositing.
+or detector also affect rain and snow. Keep signed channels through linear compositing.
+
+For an editor that expects nonnegative RGB, choose **Nonnegative RGB** with EXR output.
+New photos write `color.exr` by default after weather and denoising. It preserves positive
+luminance and allows HDR highlights above 1. Movies have an independent **RGB sequence**
+option, off by default. Each 4K float RGB layer takes about 95 MiB. To convert an older
+SpectralGI file without re-rendering, see [RGB export](reconstruction.md#export-nonnegative-linear-rgb).
 
 Jobs can be re-rendered with other settings, duplicated, reordered, and exported to a single `.sgjob` file that
 another computer can import.
@@ -301,7 +330,15 @@ until it renders. Every option has a tooltip. The important ones:
   give that extension control of light paths, wavelengths and sampling. The queue uses GPU ray queries,
   retains the progress preview, and applies the usual output settings. Off restores the native choices.
   An imported job needs the matching extension. Cinema opens a session at each sampled time within a frame.
-- **Integrator mode.** *Adaptive* (default) measures, per 16x16 pixel tile, which estimator is most efficient for
+- **Integrator mode.** For water views with a sample or time limit,
+  [Water paths](water.md#choosing-a-photo-estimator) can start
+  immediately with guided camera paths. Disable this option to compare
+  photon gathering on small or difficult caustics.
+  **Canopy paths** uses the same survey to start immediately under
+  daylit foliage with a sky opening. Switch it off to compare the full
+  tile selector under glass, near small light sources or in a dark grove.
+  Both switches are independent and apply to budgeted GPU renders.
+  For other views, *Adaptive* (default) measures, per 16x16 pixel tile, which estimator is most efficient for
   that part of the picture and uses it there: guided path tracing with photon-owned caustics, or a guided
   bidirectional estimator. Its **Accuracy** is either *all effects (consistent)*, which may merge photons (caustics
   seen through water and glass; the finite radius can blur edges and shrinks as the render goes on), or *unbiased* (path
@@ -487,7 +524,7 @@ See [the default finishes](materials.md#block-models).
 - **A dark interior.** Indirect light needs bounces: raise *Bounces*, or use the *Quality* preset.
 - **Out of memory on the GPU.** Lower the traced distance and the render distance; close other GPU programs.
 
-## 10. Known limitations of v0.5.0
+## 10. Known limitations
 
 - Windows and NVIDIA RTX only. Sodium support is limited to the two versions in section 1. Iris and OptiFine are unsupported.
 - The game draws signs, banners, unsupported block models and ordinary particles over the traced picture.

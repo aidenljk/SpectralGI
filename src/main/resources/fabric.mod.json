@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "spectralgi",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "name": "Spectral GI",
   "description": "Real-time path tracing and continuous-spectrum photography for Minecraft.",
   "icon": "assets/spectralgi/icon.png",

@@ -17,6 +17,23 @@ struct AdaptiveDispatch {
     size_t ptTiles=0,bdTiles=0,reconTiles=0;
     double ptPixels=0,bdPixels=0,ptSamples=0,reconSamples=0;
 
+    // A camera net and its learned proposal are a pair. The members of
+    // a scrambled net are correlated. Updating the proposal halfway
+    // through would let earlier points steer later points of that net.
+    // Freeze it for [0,1), [1,2), [2,4), ... and rescramble on each
+    // publication. A resumed film retrains from its absolute next pass.
+    struct CameraBlock {
+        unsigned id;
+        bool train,publish;
+    };
+    static CameraBlock cameraBlock(unsigned start,unsigned local) {
+        constexpr unsigned limit=256;
+        unsigned first=0;
+        for(unsigned j=1;j<=limit && j<=local;j<<=1) first=j;
+        const bool train=local<limit;
+        return {start+first+1u,train,train && (local&(local+1u))==0};
+    }
+
     // A single 3x3 dilation in tile coordinates. Keep diagonal neighbours
     // and clip before flattening. Never feed this pass back into itself.
     static int dilate(Bytes& mask,int stride) {

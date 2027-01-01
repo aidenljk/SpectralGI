@@ -1,7 +1,8 @@
 // Integrate independently in radius, source azimuth and solid angle.
 // No Legendre reconstruction or angular weights from the generator.
-#include "../../native/phase_profiles.h"
+#include "../../native/atmosphere/cloud_source.h"
 #include "../../native/dome.cuh"
+#include "../../native/film.cuh"
 #include "../../tools/spectrum/mie.h"
 #include <cassert>
 #include <cstdio>
@@ -13,15 +14,16 @@ IceTables ice;
 CloudProfile profile;
 constexpr double rad=mie::pi/180.;
 
-void source(double nm) {
+template<int bins=6,int azimuth=8>
+void source(double nm, double cap=SUN_1MC) {
     constexpr double directions[]={0.,.5,2.,7.,59.,138.,143.,177.,180.};
-    constexpr int bins=6,azimuth=8,count=bins*azimuth;
+    constexpr int count=bins*azimuth;
     constexpr int samples=sizeof(directions)/sizeof(double);
     double mu[samples][count]{};
     for(int i=0;i<samples;++i) {
         const double theta=directions[i]*rad;
         for(int b=0;b<bins;++b) {
-            const double t=1.-double(SUN_1MC)*(b+.5)/bins;
+            const double t=1.-cap*(b+.5)/bins;
             for(int a=0;a<azimuth;++a) {
                 // Mirror the second half of the disk.
                 const double phi=mie::pi*(a+.5)/azimuth;
@@ -30,7 +32,7 @@ void source(double nm) {
         }
     }
     double light[profiles][samples]{},total[profiles]{};
-    constexpr int steps=16384;
+    constexpr int steps=bins>6?4096:16384;
     for(int k=0;k<steps;++k) {
         const double r=52.*(k+.5)/steps;
         const mie::Sphere sphere(2.*mie::pi*r*1000./nm,mie::index(nm));
@@ -63,7 +65,7 @@ void source(double nm) {
     assert(worst<.02);
 }
 
-void check(float value,bool frozen=false) {
+void check(float value,bool frozen=false,bool resolvedPrism=false) {
     if(frozen) blend(ice[0],ice[1],value,profile);
     else interpolate(data,value,profile);
     double error=0.,lo=1.,hi=0.;
@@ -97,8 +99,15 @@ void check(float value,bool frozen=false) {
         }
         const V sensor=xyzToRgbE(sum/CIE_Y_INTEGRAL);
         for(int c=0;c<3;c++) {
-            assert(component(value,c)>0.f);
-            observer=std::max(observer,std::abs(component(sensor-value,c)/component(value,c)));
+            // The 0.1 degree emitter resolves the red rim of the ice
+            // prism. Blue can cross zero in the linear sensor space.
+            const float reference=resolvedPrism?maximum(sensor):component(value,c);
+            assert(reference>0.f && std::isfinite(component(value,c)));
+            observer=std::max(observer,std::abs(component(sensor-value,c)/reference));
+            if(resolvedPrism) {
+                const float display=component(film::map(value,1.f),c);
+                assert(display>=0.f && display<=1.f);
+            }
         }
     }
     std::printf("%s %.2f integral %.3g g=[%.6f,%.6f] observer %.3g\n",
@@ -147,4 +156,20 @@ int main() {
     halo(60.);
     halo(90.);
     std::puts("PASS ice clouds");
+
+    // Change the aperture, not the integrated power. Check both
+    // endpoints of each mixture and compare against direct Mie sums
+    // with independent equal-area quadrature for the new default.
+    for(double diameter : {.1, 5.72, 6.5, 3.2}) {
+        const float cap=float(1.-std::cos(.5*diameter*rad));
+        Aperture drops(cap,false), crystals(cap,true);
+        assert(drops.matches(cap,false) && !drops.matches(cap,true));
+        assert(!crystals.matches(cap*.9f,true));
+        for(int i=0;i<profiles;++i) drops.evaluate(float(effective[i]),data[i]);
+        for(int i=0;i<2;++i) crystals.evaluate(ICE_PROFILE-i,ice[i]);
+        for(float radius : {6.f,8.f,10.f,11.f,14.f}) check(radius);
+        for(float fraction : {0.f,.25f,.5f,1.f}) check(fraction,true,diameter<.5);
+        if(diameter==3.2) source<32,32>(550.,cap);
+    }
+    std::puts("PASS finite lunar source");
 }

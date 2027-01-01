@@ -1,0 +1,7 @@
+arrival|3400|tp @s 954.5 152.4 842.5 0 0;weather clear 20000;gamerule randomTickSpeed 0;gamerule doFireTick false|5
+south|3400|fill 940 148 828 968 162 856 air;fill 942 151 830 966 151 854 smooth_stone;fill 950 152 850 953 157 850 copper_block;fill 954 152 850 958 157 850 oxidized_copper;fill 946 152 838 946 157 841 iron_block;fill 946 152 842 946 157 846 gold_block;fill 950 152 834 953 157 834 polished_deepslate;fill 954 152 834 958 157 834 bricks;fill 962 152 838 962 157 841 quartz_block;fill 962 152 842 962 157 846 stone;tp @s 954.5 152.4 842.5 0 0|6
+west|3400|tp @s 954.5 152.4 842.5 90 0|4
+north|3400|tp @s 954.5 152.4 842.5 180 0|4
+east|3400|tp @s 954.5 152.4 842.5 -90 0|4
+steady|3400|tp @s 954.5 152.4 842.5 -88 1.5|3
+return|3400|tp @s 954.5 152.4 842.5 0 0|4

@@ -61,8 +61,12 @@ final class CinemaOutput {
             if (plan.exr() || plan.png()) shown = WeatherLayer.blend(weather, shown);
             if (plan.exr()) ExrWriter.write(out.resolve(name + "-composite.exr"), w, h, shown);
         }
+        if (plan.exr() && settings.cinemaColorExr)
+            ExrWriter.writeColor(out.resolve(name + "-color.exr"), w, h, shown, false);
         if (plan.png()) {
-            float[] display = RenderQueue.displayLinear(shown, w, h, exposure, settings.look, camera, sample.water());
+            float[] display = RenderQueue.displayLinear(shown, w, h, exposure, settings.look, camera, sample.water(),
+                    Look.surfaces(w, h, settings.look, camera, image.albedo(), image.normal(), w, h),
+                    Look.spread(settings,camera,w,h));
             RenderQueue.writePng(out.resolve(name + ".png"), w, h, display, 1f);
             if (post.enabled())
                 post.write(out.resolve(name + "-post.png"), w, h, display, RenderQueue.depthOf(image, w, h, true), camera);
@@ -121,6 +125,10 @@ final class CinemaOutput {
         manifest.append("frames=").append(count).append("\nfps=").append(settings.fps)
                 .append("\nfirst_frame=").append(plan.first()).append("\nend_frame=").append(plan.limit(count)).append('\n');
         if (plan.exr()) manifest.append("frames_raw=frame-NNNNN.exr\n");
+        if (plan.exr() && settings.cinemaColorExr)
+            manifest.append("frames_color=frame-NNNNN-color.exr\n")
+                    .append("color.source=after denoising and weather, before exposure\n")
+                    .append("color.transform=nonnegative linear Rec.709, neutral axis, Y<=0 to black\n");
         if (plan.aov()) manifest.append("frames_aov=frame-NNNNN.aov\n");
         if (plan.exr() || plan.aov()) manifest.append("precipitation_when_active=frame-NNNNN-weather.exr\n");
         if (plan.exr() || plan.aov()) manifest.append("water_path_when_active=frame-NNNNN-water-path.exr\n");

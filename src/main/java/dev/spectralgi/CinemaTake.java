@@ -162,7 +162,7 @@ final class CinemaTake {
                     f,frames,settings.fps,dx,dy,shutter,k);
             return extension(info,nativeSettings,camera,prev,ox,oz,specular,k == shutter.guide());
         }
-        NativeBridge.offlineBegin(width,height,nativeSettings,camera,prev,true);
+        NativeBridge.offlineBegin(width,height,settings.withBudget(nativeSettings),camera,prev,true);
         camera[19] = (NativeBridge.frameMedium(true) & 255) == 3 ? 1 : 0;
         var acc = RenderQueue.progressive(job,width,height,settings,this::stopped);
         if (acc == null) return null;

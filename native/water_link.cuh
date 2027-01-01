@@ -18,8 +18,22 @@ SG_OPTICAL Segment solve(V p,V light,float level,float n) {
     const float reach=sqrtf(dot3(side,side));
     // t=tan(theta_air), tan(theta_water)=t/r. The horizontal separation
     // a*t+b*t/r is monotone even for a light just above the water.
-    const float t=slabTangent(reach,a,b,n);
-    const float r=sqrtf(n*n+(n*n-1.f)*t*t);
+    // Start below the root using the paraxial ray and the maximum sideways
+    // displacement in water. plane() bounds both heights away from zero.
+    // A safeguarded Halley step retains the accuracy of the grazing solution
+    // when a thin layer of air meets the critical angle. g = b/r and
+    // f' = a + z, f'' = -3*z*(n^2-1)*t/r^2 for f(t) = t*(a + g) - reach.
+    const float n2=n*n,c=n2-1.f;
+    float t=fmaxf(reach/(a+b/n),(reach-b*rsqrtf(c))/a);
+    #pragma unroll 1
+    for(int i=0,steps=a<b*.02f?10:6;i<steps;++i) {
+        const float ir=rsqrtf(n2+c*t*t),g=b*ir,z=g*n2*(ir*ir),d=a+z;
+        const float error=fmaf(t,g,fmaf(a,t,-reach));
+        if(fabsf(error)<=3.e-7f*t*d) break;
+        const float denom=d*d+1.5f*error*z*c*t*(ir*ir);
+        t=fmaxf(0.f,t-error*d/fmaxf(.5f*d*d,denom));
+    }
+    const float r=sqrtf(n2+c*t*t);
     const float ca=rsqrtf(1.f+t*t),cw=ca*r/n;
     const V axis=vec(0.f,wet?1.f:-1.f,0.f);
     const V tangent=side*(ca*t/fmaxf(reach,1.e-12f));
@@ -27,7 +41,8 @@ SG_OPTICAL Segment solve(V p,V light,float level,float n) {
     // dOmega_w / dOmega_a = cos_a / (n^2 * cos_w) = 1/(n*r).
     // When the endpoint is submerged, convert its projected area by
     // cos_a / cos_w instead. Both directions obey etendue reciprocity.
-    const float spread=slabSpread(t,a,b,n)*(wet?1.f/(n*r):n/r);
+    const float ir=1.f/r,g=b*ir,d=a+g*n2*(ir*ir);
+    const float spread=(wet?ir/n:n*ir)/(fmaxf((a+g)*d,1.e-12f)*(1.f+t*t));
     const float rs=(1.f-r)/(1.f+r),rp=(n*n-r)/(n*n+r);
     const float pass=1.f-.5f*(rs*rs+rp*rp);
     return {wet?water:air,wet?air:water,spread,pass*(wet?n*n:1.f/(n*n))};

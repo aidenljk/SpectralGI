@@ -49,7 +49,7 @@ For a portable test, run the following in a writable scratch directory. Replace 
 `inspect` and `bake` can run without a Minecraft installation. Rendering uses the native dependencies of the mod.
 
 ```powershell
-$jar = 'D:\SpectralGI\build\libs\spectralgi-0.5.0.jar'
+$jar = 'D:\SpectralGI\build\libs\spectralgi-0.6.0.jar'
 $pack = 'D:\SpectralGI\examples\packs\filament.sgi'
 $main = 'dev.spectralgi.Headless'
 java -cp $jar $main inspect lamp.sgscene
@@ -292,7 +292,7 @@ Run the compiler directly with Java 21 or newer. This command only reads
 local pack sources. It needs neither Minecraft nor an NVIDIA device.
 
 ```powershell
-$jar = "build/libs/spectralgi-0.5.0.jar"
+$jar = "build/libs/spectralgi-0.6.0.jar"
 java -cp $jar dev.spectralgi.Headless pack examples/packs/blue-hour.sgi
 java -cp $jar dev.spectralgi.Headless pack examples/packs/temper.sgi examples/packs/timber.sgi examples/packs/blue-hour.sgi --write studio.sgi
 ```
@@ -1115,7 +1115,7 @@ A minimal build from a repository checkout in PowerShell is
 
 ```powershell
 $classes = New-Item -ItemType Directory -Force build/polar-light
-javac --release 21 -cp build/libs/spectralgi-0.5.0.jar -d $classes.FullName examples/polar-light/PolarLight.java
+javac --release 21 -cp build/libs/spectralgi-0.6.0.jar -d $classes.FullName examples/polar-light/PolarLight.java
 jar --create --file build/polar-light.jar -C $classes.FullName . -C examples/polar-light fabric.mod.json
 ```
 
@@ -1156,10 +1156,13 @@ An extension throwing a runtime or linkage exception is quarantined for the sess
   built-in diffusion profiles have room for the ID. Authored diffusion maps use the high
   bits for a chart key, so select those with the `pigment` program stage instead.
 * `leafOptics(sprite, current)` edits the [transmitted spectrum](materials.md#backlit-leaves)
-  of a fancy cutout whose name ends in `_leaves`. This is independent of the diffuse pigment.
+  of a fancy cutout. Returning a profile also identifies an ordinary non-emissive sprite
+  under a custom name as foliage. This is independent of the diffuse pigment.
   Return `LeafOptics.NONE` to remove the measured ratio. A specular map starts with
   `NONE` so the authored lobe remains intact. An extension can opt back in explicitly.
   See [PolarLight](../examples/polar-light/PolarLight.java) for a custom tree.
+* `materialGraph(sprite)` can supply an [immutable material](#author-a-material-once) in API version 3.
+  Its default is empty. Existing version 2 providers can keep using their original callbacks.
 * `material(sprite)` selects `SKIP`, `EDIT` or `EMITTER` when building the atlas. `texture(MaterialTexture)`
   receives copies with R in the least-significant byte. Respect the authored-map flags when implementing a
   fallback. Only edits to `specular()` and `normal()` are published. Return `EMITTER` to mark ordinary
@@ -1168,6 +1171,75 @@ An extension throwing a runtime or linkage exception is quarantined for the sess
   for iron, gold, aluminium, chromium, copper, lead, platinum and silver respectively. See
   [the data and generation procedure](../tools/materials/README.md). Preserve the source texture's UVs and
   authored palette to retain the block's appearance.
+
+### Author a material once
+
+[Kiln](../examples/kiln/README.md) builds two small mods and a standalone
+studio. A graph computes texture channels when a sprite or detail page loads.
+A hit on a mesh reads the resulting maps. Repeated blocks share that work.
+For view-dependent changes use the material stage of a graphics program.
+
+```java
+private static MaterialGraph.Instance brushed() {
+    var g = new MaterialGraph.Builder();
+    var u = g.input(MaterialGraph.Input.U);
+    var polish = g.parameter("roughness", .17f, .08f, .65f);
+    var ridge = u.add(-.5f).abs().smoothstep(.35f, .44f);
+    return g.output(MaterialGraph.Output.ROUGHNESS, polish.add(ridge.multiply(.18f)))
+            .relief(ridge, g.constant(.014f)).compile().instance();
+}
+
+private static final MaterialGraph.Instance JADE = brushed();
+private static final MaterialGraph.Instance MILK = JADE.with("roughness", .31f);
+
+@Override public java.util.Optional<MaterialGraph.Instance> materialGraph(String id) {
+    return switch (id) {
+        case "minecraft:block/cyan_terracotta" -> java.util.Optional.of(JADE);
+        case "minecraft:block/white_terracotta" -> java.util.Optional.of(MILK);
+        default -> java.util.Optional.empty();
+    };
+}
+```
+
+Build each expression with one `MaterialGraph.Builder`. The builder shares
+common expressions, allows up to 512 nodes and removes unused work at
+compile time. Instances share the program. `with` returns a new parameter
+set. The compiler separates constants, rows, columns and texel work. The
+interpreter operates in spans of 128 texels. A long chain of operations
+over U only has to cache the values read as outputs or used in a
+per-texel expression. The cache holds up to 256 KiB per job. A larger
+set of results is recomputed by span. A V-only chain runs once per row.
+Use the [bake benchmark](testing.md#material-graph-baking) to check the
+cost of both cases.
+
+* `U` and `V` are local texel centres. Colour inputs use normalized sRGB
+  bytes. `LUMINANCE` uses linear light. Outputs use the unit interval,
+  except for signed normal components.
+* `relief(height, depth)` publishes height and differentiates the float
+  field before quantization. Depth is a fraction of the sprite span.
+  The three-row filter excludes transparent neighbours and the next
+  sprite. Alternatively supply both `NORMAL_X` and `NORMAL_Y`.
+* `POROSITY` and `SUBSURFACE` occupy the same byte. Choose one. Use
+  `conductor` for a measured metal or `REFLECTANCE` for a dielectric.
+  An active `EMISSION` output registers eligible ordinary surfaces as
+  lights. See [Lantern Pool](../examples/lantern-pool/LanternPool.java).
+* An authored `_s` protects the specular plane and an authored `_n`
+  protects the normal plane. `overrideAuthored(true)` opts an instance
+  into changing its specified channels on either plane. UVs, albedo and
+  alpha coverage stay intact.
+* Providers run in mod order. A provider's graph precedes its mutable
+  callback. Only the renderer's closed expressions can run on a detail
+  decoder thread. For an offline scene call `instance.bake(texture)`
+  or supply strided RGBA word buffers to `bake`.
+
+For authored meshes, store four outward, scene-space normals with
+`VertexNormals.pack(x,y,z)` in the corner tint fields and mark a plain
+solid or alpha cutout with `VertexNormals.material(word)`. A pigment
+byte is allowed. Keep distinct normals on opposite sides of a crease.
+The texture supplies the colour and can carry a normal map. Geometry,
+ray offsets and visibility still use the triangles. The
+[studio](../examples/kiln/Studio.java) generates the same lathed mesh
+with and without these normals for an exact topology comparison.
 
 ### Change a finish on a block model
 

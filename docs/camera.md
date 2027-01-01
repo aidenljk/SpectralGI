@@ -8,7 +8,7 @@ field. The default leaves the original sampling sequence alone. Old scene
 files keep their camera block and existing jobs keep their framing.
 
 ```sh
-java --enable-native-access=ALL-UNNAMED -cp spectralgi-0.5.0.jar dev.spectralgi.Headless photo garden.sgscene lamp --integrator path --size 1920x1080 --samples 512 --focus 1.86 --f-stop 1.4 --sensor-width 65 --blades 7 --blade-angle 17 --squeeze .8
+java --enable-native-access=ALL-UNNAMED -cp spectralgi-0.6.0.jar dev.spectralgi.Headless photo garden.sgscene lamp --integrator path --size 1920x1080 --samples 512 --focus 1.86 --f-stop 1.4 --sensor-width 65 --blades 7 --blade-angle 17 --squeeze .8
 ```
 
 | Photo / cinema option | Meaning | Default | Range |
@@ -37,7 +37,7 @@ try an output range. Written filenames retain the original frame numbers.
 `--first-frame` is inclusive and `--end-frame` is exclusive.
 
 ```sh
-java --enable-native-access=ALL-UNNAMED -cp spectralgi-0.5.0.jar dev.spectralgi.Headless sequence recording preview --size 1280x720 --fps 30 --dlss quality --transport spectral --sampling balanced --passes 4 --warmup 30 --first-frame 30 --end-frame 90
+java --enable-native-access=ALL-UNNAMED -cp spectralgi-0.6.0.jar dev.spectralgi.Headless sequence recording preview --size 1280x720 --fps 30 --dlss quality --transport spectral --sampling balanced --passes 4 --warmup 30 --first-frame 30 --end-frame 90
 ```
 
 `--track` and `--weather-track` override the corresponding files without
@@ -93,7 +93,7 @@ column. The position is in world coordinates even in a scene captured
 far from the origin.
 
 ```powershell
-java --enable-native-access=ALL-UNNAMED -cp spectralgi-0.5.0.jar dev.spectralgi.Headless photo lake.sgscene bank --size 960x540 --samples 32 --track pose.txt --at 0
+java --enable-native-access=ALL-UNNAMED -cp spectralgi-0.6.0.jar dev.spectralgi.Headless photo lake.sgscene bank --size 960x540 --samples 32 --track pose.txt --at 0
 ```
 
 Use the same arguments with `preview` or `bake` to test the view or
@@ -135,7 +135,7 @@ animation and at most one camera key. Multiple camera keys trim the clip.
 An existing focus track requires a positive f-number.
 
 ```sh
-java --enable-native-access=ALL-UNNAMED -cp spectralgi-0.5.0.jar dev.spectralgi.Headless cinema recording take-01 --fps 24 --size 1280x720 --samples 128 --integrator path --f-stop 1 --sensor-width 65 --blades 7 --blade-angle 17 --squeeze .8 --denoiser temporal
+java --enable-native-access=ALL-UNNAMED -cp spectralgi-0.6.0.jar dev.spectralgi.Headless cinema recording take-01 --fps 24 --size 1280x720 --samples 128 --integrator path --f-stop 1 --sensor-width 65 --blades 7 --blade-angle 17 --squeeze .8 --denoiser temporal
 ```
 
 The CLI creates a new directory at `spectralgi/renders/take-01`.
@@ -177,7 +177,7 @@ For example, the following shot uses 9 × 32 = 288 path samples per pixel
 per output frame.
 
 ```powershell
-java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.5.0.jar dev.spectralgi.Headless cinema recording move-01 --fps 24 --size 1280x720 --shutter-angle 180 --time-samples 9 --samples 32 --integrator path --denoiser oidn --output png
+java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.6.0.jar dev.spectralgi.Headless cinema recording move-01 --fps 24 --size 1280x720 --shutter-angle 180 --time-samples 9 --samples 32 --integrator path --denoiser oidn --output png
 ```
 
 Time is sampled at the midpoint of each interval around the output
@@ -322,7 +322,7 @@ captured with the sky, cloud, precipitation, wet material and water features you
 want. A track cannot add missing geometry, particle events or flashes.
 
 ```powershell
-$jar = 'build/libs/spectralgi-0.5.0.jar'
+$jar = 'build/libs/spectralgi-0.6.0.jar'
 $main = 'dev.spectralgi.Headless'
 $keys = 'examples/weather/shower.txt'
 java --enable-native-access=ALL-UNNAMED -cp $jar $main preview coast.sgscene wet.png --weather-track $keys --at 4.25 --size 1280x720 --transport spectral --sampling balanced --dlss quality
@@ -360,7 +360,7 @@ For example, preview frames 24 through 47 of a 24 fps take and then complete it.
 Keep the same scene, tracks, program, estimator, seed and output settings.
 
 ```powershell
-$shot = @('--enable-native-access=ALL-UNNAMED','-cp','build/libs/spectralgi-0.5.0.jar','dev.spectralgi.Headless','cinema','recording','preview-03','--weather-track','examples/weather/shower.txt','--fps','24','--output','png','--samples','32','--size','960x540','--integrator','path')
+$shot = @('--enable-native-access=ALL-UNNAMED','-cp','build/libs/spectralgi-0.6.0.jar','dev.spectralgi.Headless','cinema','recording','preview-03','--weather-track','examples/weather/shower.txt','--fps','24','--output','png','--samples','32','--size','960x540','--integrator','path')
 java @shot --first-frame 24 --end-frame 48
 java @shot --resume on
 ```

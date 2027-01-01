@@ -393,7 +393,21 @@ void Renderer::runDisplay(const Params& p,int outW,int outH,bool dlssPath,CUdevi
                   dlssPath ? (unsigned long long)dlss.diffuse.tex : 0ull,dlssPath ? (unsigned long long)dlss.specular.tex : 0ull,
                   meterReflected() ? 1 : 0,0,p.pixelInfo,nullptr,{},p.fog,p.sky.map!=nullptr,std::clamp(p.camera[C_ROLLOFF],0.f,1.f),
                   (int(p.camera[C_FEATURES])&PERCEPTUAL_DISPLAY)!=0,p.rain.pixels,p.shaders,space,
-                  graphics::postView(p.camera),p.waterPath};
+                  graphics::postView(p.camera),p.waterPath,{}};
+    if(p.sky.map && p.sky.moon.values && p.compositeDepth) {
+        auto& m=a.moon;
+        m.region=lunar::frame(p.camera,outW,outH,p.shaders.mask);
+        if(!(p.flags&SPECTRAL_WALK)) {
+            m.reflected=lunar::frame(p.camera,outW,outH,p.shaders.mask,0.f,true);
+            if(m.reflected.reference>0.f) m.returns=p.accum;
+        }
+        if(m.region.x1) {
+            std::copy_n(p.camera,14,m.camera);
+            m.disc=p.sky.moon;
+            m.shadow=p.sky.shadow;
+            m.key=p.sky.map+p.sky.width*p.sky.height;
+        }
+    }
     if (p.exposure!=exposureState.as<float>()) {
         if (a.manual<=0.f) {
             void* votes[]={&a};

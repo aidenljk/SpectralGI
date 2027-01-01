@@ -176,10 +176,10 @@ void Renderer::prepareLiveView(LiveFrame& frame,bool interactive) {
     // waterAtEye has resolved the moving surface. No program reinstall,
     // frame-history reset or change to the offline film when crossing it.
     postVariants.select(p.shaders,camera[C_UNDERWATER]>=.5f);
-    // Switching from RGB to the spectral camera refreshes the grid.
-    // Fill it for reference frames too, so switching the estimator
-    // does not require a second rebuild just to populate this field.
-    if (spectralActive && emitterCount) {
+    // Reuse the grid's incident-light estimate for live RGB lamp
+    // proposals. Fill it even in reference mode, so changing modes
+    // cannot expose uninitialized or stale cell values.
+    if (emitterCount) {
         lightPower.reserve(gpu,sizeof(LightPower)*LIGHT_CELLS);
         p.lightPower=lightPower.as<LightPower>();
     }
@@ -217,7 +217,17 @@ void Renderer::prepareLiveView(LiveFrame& frame,bool interactive) {
         flashReadback=0.f;
     }
     p.width=w; p.height=h; p.frame=int(rendered&0x7fffffffULL);
-    p.flags=flags&~(lampImage::enabled|FORWARD_WATER|FORWARD_WATER_GI|FLAT_WATER_ONLY);
+    // RGB play only. 4 keeps the old counts, 3 adjusts only the
+    // counts, 2 and 1 use compensated gates with 20% and 6.5% floors.
+    static const int candidates=std::clamp(hostOption::integer("SPECTRALGI_LIVE_RIS",2),1,4);
+    static const bool waterSky=hostOption::integer("SPECTRALGI_WATER_SKY",0)!=0;
+    static const int importance=std::clamp(hostOption::integer("SPECTRALGI_BRANCH_IMPORTANCE",7),0,7);
+    p.flags=flags&~(lampImage::enabled|FORWARD_WATER|FORWARD_WATER_GI|FLAT_WATER_ONLY|(7<<21)|(7<<28));
+    if (!spectralActive && !(flags&live::Reference)) {
+        p.flags|=(4-candidates)<<22;
+        p.flags|=importance<<28;
+        if (!waterSky) p.flags|=1<<21;
+    }
     if(!waterSides && !water.count) p.flags|=FLAT_WATER_ONLY;
     p.bounces=bounces; p.photonGrid=grid;
     static const bool groupGuides=hostOption::integer("SPECTRALGI_START_ORDER",1)!=0;

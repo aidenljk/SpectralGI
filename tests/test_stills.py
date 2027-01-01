@@ -271,6 +271,26 @@ class StillsTest(unittest.TestCase):
         receipt.write_text(info + "bytes.final.png=6\nbytes../outside.png=6\n")
         self.assertIsNone(stills.read_report(self.base, {**opts, "output": "png"}))
 
+    def test_rgb_receipt(self):
+        opts = {"samples": 8, "output": "exr", "color-exr": "on"}
+        receipt = self.base / "render.txt"
+        raw = "gpu_samples_per_pixel=8\n"
+        for f in ("beauty.exr", "albedo.exr", "normal.exr"):
+            (self.base / f).write_bytes(b"raw")
+            raw += f"bytes.{f}=3\n"
+        receipt.write_text(raw)
+        self.assertIsNone(stills.read_report(self.base, opts))
+        self.assertIsNotNone(stills.read_report(self.base, {"samples": 8, "output": "exr"}))
+        receipt.write_text(raw + "color=color.exr\nbytes.color.exr=6\n")
+        rgb = self.base / "color.exr"
+        self.assertIsNone(stills.read_report(self.base, opts))
+        rgb.write_bytes(b"rgb")
+        self.assertIsNone(stills.read_report(self.base, opts))
+        rgb.write_bytes(b"linear")
+        self.assertIsNotNone(stills.read_report(self.base, opts))
+        receipt.write_text(raw + "color=color.exr\n")
+        self.assertIsNone(stills.read_report(self.base, opts))
+
     def test_retained_film(self):
         opts = {"samples": 8, "keep-film": "on", "output": "png"}
         (self.base / "final.png").write_bytes(b"sample")
@@ -318,7 +338,13 @@ class StillsTest(unittest.TestCase):
         scene.write_bytes(gzip.compress(struct.pack(">4siddfii", b"NSGS", 6, 0, 0, 1, 3840, 2160)))
         size = stills.take_bytes(scene, {})
         self.assertEqual(size, stills.take_bytes(scene, {"size": "3840X2160"}))
-        self.assertGreaterEqual(size, 3840 * 2160 * (80 + 88 + 8))
+        self.assertGreaterEqual(size, 3840 * 2160 * (80 + 104 + 8))
+        self.assertEqual(size, stills.take_bytes(scene, {"color-exr": "on"}))
+        self.assertEqual(size - stills.take_bytes(scene, {"color-exr": "off"}), (12 * 3840 + 16) * 2160)
+        with self.assertRaises(ValueError):
+            stills.take_bytes(scene, {"output": "png", "color-exr": "on"})
+        with self.assertRaises(ValueError):
+            stills.take_bytes(scene, {"color-exr": "sometimes"})
         self.assertLess(size, 2 << 30)
         self.assertGreaterEqual(stills.take_bytes(scene, {"output": "png"}), 160 * 3840 * 2160)
         for invalid in [{"size": "16384x8192"}, {"size": "35000x1"}, {"output": "bundle"}]:

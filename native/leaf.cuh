@@ -10,7 +10,7 @@ static_assert(Count==5 && sizeof(transmissionRGB)/sizeof(V)==Count);
 
 SG unsigned profile(unsigned material) {
     const unsigned id=((material>>16)&255u)-0xa0u;
-    return (material&65535u)==0x104u && id>0 && id<=Count?id:0u;
+    return (material&0xf9ffu)==0x104u && id>0 && id<=Count?id:0u;
 }
 // The BSDF fits in a cache line. Reserve the unused response values
 // 64..223 for five groups with the same low five pigment bits.
