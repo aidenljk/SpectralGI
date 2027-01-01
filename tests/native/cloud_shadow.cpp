@@ -62,6 +62,22 @@ static void interpolation() {
     assert(std::isfinite(cloud::opticalDepth(0)));
 }
 int main() {
+    LunarDisc m{};
+    float marker=1.f;
+    m.values=&marker;
+    m.axis.w=.00039f;
+    const auto low=cloud::budget(false,m,-.1f);
+    const auto high=cloud::budget(false,m,-.3f);
+    assert(low.side*low.side*low.steps==high.side*high.side*high.steps);
+    assert(low.steps>=4*high.steps && high.side==512);
+    assert(cloud::budget(false,m,.1f).side==512);
+    assert(cloud::budget(true,m,-.1f).side==1024);
+    assert(cloud::budget(true,m,-.1f).steps>=2*low.steps);
+    m.phase=4;
+    assert(cloud::budget(false,m,-.1f).side==512);
+    m.phase=0;
+    m.axis.w=0.f;
+    assert(cloud::budget(false,m,-.1f).side==512);
     coordinates();
     interpolation();
     std::puts("PASS cloud projection, periodic shifts, slice endpoints and affine extinction");

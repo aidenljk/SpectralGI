@@ -1,9 +1,10 @@
 #pragma once
 #include "photon_direction.cuh"
+#include "photon_launch.cuh"
 
 // ---------------------------------------------------------------- Photon caustics
-// Photons are sampled uniformly across a HORIZONTAL square. Each one carries
-// E_perpendicular * abs(sun.y) * squareArea / photonCount units of flux.
+// The square covers the same horizontal footprint at every launch density.
+// Only the strata and their projected flux vary with distance to the eye.
 SG V footprintCenter() {
     V eye=cameraOrigin(), f=read3(params.camera+3);
     return vec(floorf(eye.x+f.x*9.f),eye.y,floorf(eye.z+f.z*9.f));
@@ -114,7 +115,7 @@ SG float photonGloss(const Bsdf& m) {
 SG void followPhoton(V origin,V dir,Hit hit,Media media,V flux,int band,unsigned seed) {
     const unsigned race=hash32(seed^0x347e2b81u);
     for(int bounce=0;bounce<9 && hit.t>0.f;++bounce) {
-        Surface s=unpack(hit,origin,dir);
+        Surface s=unpack<SurfaceRead::Transmission>(hit,origin,dir);
         recoverIncident(media,s,dot3(dir,s.ng)<0.f);
         flux=flux*segmentBeer(media.current,hit.t);
         // The launch plane is an acceleration bound. The incident
@@ -157,18 +158,22 @@ SG void followPhoton(V origin,V dir,Hit hit,Media media,V flux,int band,unsigned
 }
 extern "C" __global__ void __raygen__photons() {
     uint3 id=optixGetLaunchIndex();
-    if(!params.scene || params.photonGrid<=0 || !(params.flags&CAUSTICS) || sun().y<=.025f ||
+    if(!params.scene || params.photonGrid<=0 || !(params.flags&CAUSTICS) || (params.flags&REFERENCE) ||
+       sun().y<=.025f ||
        params.camera[C_DAYLIGHT]<=.001f) return;
     int g=params.photonGrid;
-    unsigned seed=hash32(id.x+g*id.y+0x9e3779b9u*(1u+unsigned(params.frame)&63u));
-    if(params.flags&REFERENCE) seed=hash32(seed^unsigned(params.staticFrames)*0x2545f491u);
+    unsigned seed=hash32(id.x+g*id.y+0x9e3779b9u*((1u+unsigned(params.frame))&63u));
     V s=sun(),c=footprintCenter();
-    V origin=c+vec(((id.x+random01(seed))/g-.5f)*PHOTON_SPAN,0,
-                   ((id.y+random01(seed))/g-.5f)*PHOTON_SPAN)+s*122.f;
+    const V focus=cameraOrigin()+read3(params.camera+3)*2.f;
+    const float amount=photonLaunch::waterFocus(params.waves.surface,cameraOrigin().y,focus)*
+                       photonLaunch::strength(s.y);
+    const auto u=photonLaunch::sample(id.x,g,random01(seed),floorf(focus.x)-c.x,PHOTON_SPAN,amount);
+    const auto v=photonLaunch::sample(id.y,g,random01(seed),floorf(focus.z)-c.z,PHOTON_SPAN,amount);
+    V origin=c+vec(u.offset,0,v.offset)+s*122.f;
     V dir=-s;
     Hit h=trace(origin,dir,260.f);
     if(h.t<0.f || !transmissive(materialOf(h))) return;  // exclude unscattered sunlight
-    V flux=sunIrradiance()*(cloudT(origin+dir*h.t,s)*s.y*(PHOTON_SPAN/g)*(PHOTON_SPAN/g));
+    V flux=sunIrradiance()*(cloudT(origin+dir*h.t,s)*s.y*u.pitch*v.pitch);
     if(!(params.flags&DISPERSION)) { followPhoton(origin,dir,h,{0,0},flux,1,seed); return; }
     // Common random numbers and matched positions keep planar caustics neutral.
     followPhoton(origin,dir,h,{0,0},vec(flux.x,0,0),0,seed);

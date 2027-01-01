@@ -424,6 +424,7 @@ struct Config {
     float vmFactor=0.f, vcFactor=0.f, vmNorm=0.f, radius2=0.f;
     float lightPaths=1.f;
     bool externalDisk=false, externalWater=false;
+    unsigned pairSeed=0;
 };
 
 // Increase the relative MIS weight of the camera strategy for one path
@@ -754,14 +755,44 @@ template<class T,class S,class Own,class Merger> V cameraSubpath(const T& tracer
             // own.scale(): a fixed-capacity store keeps a uniform subset of the light vertices (reservoir); each kept
             // one stands for seen/K of them, so every connection strategy stays unbiased.
             V connected=gray(0.f);
-            for (int i=0;i<own.count();++i) {
+            int pairs=own.count();
+#if defined(SPECTRALGI_OPTIX) && (defined(SG_VCM) || !defined(SG_SPLIT))
+            const bool pooled=hi.medium && kind(st.media.current)==3 && OFF.bidirMode==1 &&
+                              OFF.volumeConnections && OFF.causticMediumCount;
+            volumePairs::Batch batch{};
+            if (pooled) batch=volumePairs::sample(st,hi,cfg);
+            pairs+=batch.extra;
+#endif
+            for (int i=0;i<pairs;++i) {
+#if defined(SPECTRALGI_OPTIX) && (defined(SG_VCM) || !defined(SG_SPLIT))
+                const bool replacement=i>=own.count();
+                Vertex lv=replacement?batch.at():own.at(i);
+#else
                 Vertex lv=own.at(i);
+#endif
                 if (OFF.maxDepth>0 && st.len+lv.len>OFF.maxDepth+1) continue;
                 if (spZero(st.beta*lv.beta)) continue;      // wavelength branches of different lanes never meet
+#if defined(SPECTRALGI_OPTIX) && (defined(SG_VCM) || !defined(SG_SPLIT))
+                // The list estimator below replaces precisely this subset.
+                // Preserve the camera's continuation stream and the scale of
+                // every other item in the original path's reservoir.
+                if (replacement) {
+                    if(!volumePairs::member(lv)) continue;
+                } else if (pooled && volumePairs::member(lv)) { (void)rng.seed(); continue; }
+#endif
                 // Own vertices share storage with the incident photon map.
                 // Only a connection requires a new light-side exit point.
                 if(!lv.sc.medium && lv.sc.diffusionFace) scatterSpatial(lv.sc,lv.p,lv.beta,st.w,rng.seed());
-                connected=connected+connect(tracer,st,hi,lv,cfg,rng.seed());
+                unsigned shadow;
+                float weight=1.f;
+#if defined(SPECTRALGI_OPTIX) && (defined(SG_VCM) || !defined(SG_SPLIT))
+                if (replacement) {
+                    shadow=randomWord(batch.seed);
+                    weight=batch.scale/own.scale();
+                } else
+#endif
+                shadow=rng.seed();
+                connected=connected+connect(tracer,st,hi,lv,cfg,shadow)*weight;
             }
             color=color+connected*own.scale();
 #if defined(SG_AUDIT_PATH) && defined(SG_VCM)

@@ -16,7 +16,43 @@ public final class SceneFormatTest {
         catch (IOException expected) { return; }
         throw new AssertionError("Accepted a corrupt scene");
     }
+    static void largeMaps() throws Exception {
+        Path file=Path.of("map-test.sgscene"), single=Path.of("single.sgscene");
+        var s=new SceneSnapshot();
+        s.width=320; s.height=180;
+        s.atlasW=s.pbrW=2048; s.atlasH=s.pbrH=1027; s.atlasUvRows=1024;
+        int n=s.atlasW*s.atlasH*4;
+        s.atlas=ByteBuffer.allocateDirect(n);
+        s.spec=ByteBuffer.allocateDirect(n);
+        s.normal=ByteBuffer.allocateDirect(n);
+        var rng=new Random(9791);
+        var row=new byte[s.atlasW*4];
+        for (var map:List.of(s.atlas,s.spec,s.normal)) {
+            for (int j=0;j<s.atlasH;++j) {
+                if (j%101==0) rng.nextBytes(row);
+                map.put(row);
+            }
+            map.flip();
+        }
+        s.save(file);
+        try (var in=new GZIPInputStream(Files.newInputStream(file));
+             var out=new GZIPOutputStream(Files.newOutputStream(single))) {
+            in.transferTo(out);
+        }
+        var decoded=SceneSnapshot.load(file);
+        check(decoded.fingerprint().equals(SceneSnapshot.load(single).fingerprint()),"logical record changed");
+        check(Arrays.equals(s.camera,SceneSnapshot.readView(file).camera()),"bad view on large scene");
+        check(decoded.atlas.equals(s.atlas) && decoded.spec.equals(s.spec) && decoded.normal.equals(s.normal),
+                "changed material maps");
+        try (var ch=java.nio.channels.FileChannel.open(file,StandardOpenOption.WRITE)) {
+            ch.truncate(ch.size()-4);
+        }
+        reject(file);
+        Files.delete(file);
+        Files.delete(single);
+    }
     public static void main(String[] args) throws Exception {
+        largeMaps();
         SceneSnapshot scene = new SceneSnapshot();
         scene.width=80; scene.height=60;
         scene.atlasW=1; scene.atlasH=1;

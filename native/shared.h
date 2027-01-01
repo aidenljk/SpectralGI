@@ -4,6 +4,9 @@
 // 4-byte aligned to match the packed ByteBuffer produced by the Minecraft mod.
 struct Vertex { float x,y,z,u,v; unsigned int rgba; };
 struct Quad { Vertex v[4]; unsigned int material; };
+// A shared cutout model is a separate traversal instance. Public ray queries
+// still refer to the original captured section and the original packed quad.
+struct PanelPlacement { unsigned int section,first,tint,flat; };
 struct F4 { float x,y,z,w; };
 #include "water_mask.h"
 namespace ray { struct Input; struct Output; }
@@ -42,7 +45,7 @@ struct Emitter { F4 corner,edgeU,edgeV,uv,info,ident,diag,uv2; };
 // tree partitions the power CDF without omitting a single emitting face.
 struct LightNode {
     F4 center;                  // xyz = centre of range, w = squared bounding radius
-    unsigned first,end,child;   // half-open range of faces, zero child denotes a leaf
+    unsigned first,extent,child; // first face, packed box half-widths, zero child denotes a leaf
     float power;
 };
 // Up to LIGHT_SLOTS faces, or an ordered partition if groupedLights.
@@ -54,6 +57,10 @@ struct LightSlot { unsigned int index; float cdf; };
 constexpr int LIGHT_PROBE_SAMPLES=8;
 struct LightPower { float key,sky,lamps,potential; };
 constexpr int LIGHT_GRID = 32, LIGHT_SLOTS = 16;
+// groupedLights=1 uses just the ordered cut. With 2 the emitter CDF
+// also carries a small directory for the upper bits of a random word.
+constexpr int LIGHT_INDEXED=2, LIGHT_INDEX_MIN=256;
+constexpr unsigned LIGHT_INDEX_SHIFT=18, LIGHT_BUCKETS=1u<<(32-LIGHT_INDEX_SHIFT);
 constexpr float LIGHT_CELL = 4.f;
 // Two grid levels around the camera: level 0 cells of LIGHT_CELL (+-64 blocks), level 1 cells of LIGHT_CELL x
 // LIGHT_COARSE (16 blocks, +-256) for points beyond level 0 (the far tier of the traced region). Cell index of level 1
@@ -78,6 +85,7 @@ constexpr int SPECTRAL_BALANCED=2048, SPECTRAL_FAST=4096; // early continuation 
 constexpr int FORWARD_WATER=1<<25;
 constexpr int FORWARD_WATER_GI=1<<26;
 constexpr int FLAT_WATER_ONLY=1<<27; // no side exits in the installed geometry
+constexpr int START_SHADOW_BUDGET=1<<28, START_LIGHT_BUDGET=1<<29, START_TAIL_BUDGET=1<<30;
 struct PathStart {
     float origin[3], dir[3], weight[3];
     unsigned int media[2];
@@ -261,6 +269,7 @@ struct OfflineParams {
     float* discAcc;                 // sun-disc emission histogram, training [GUIDE_DISC^2]
     float* discProb;                // sampling table [GUIDE_DISC^2] (bin probabilities over the square)
     float discAlpha;                // uniform share of the disc mixture (1 = uniform disc)
+    int probeShift;                 // decision statistics per 1 x 2^shift stratum (not film pixels)
     float* candStats;               // Adaptive: per mode and pixel, CAND_STRIDE floats (CS_* above)
     int candidate;                  // Adaptive: candidate of this iteration (-1 = none)
     int ptImage;                    // __raygen__offline writes its samples to `image` (one per pixel) instead of sum
@@ -272,6 +281,7 @@ struct OfflineParams {
     const unsigned char* tileMode; const unsigned char* tileK; const unsigned int* tileList;
     int tilesX, tilesY;
     int ptTrainLight;               // path-traced camera vertices record importons (off when photons serve other tiles)
+    unsigned cameraBlock;           // 1 + first absolute iteration of a scrambled camera block, 0 when disabled
     float* tileStats;               // per tile: relative MSE per sample (PT, bidirectional), samples per pixel (PT, bidir), mean
     // Caustic merging in path-traced tiles (consistent Adaptive): pure caustic photons (bidir::Vertex.caustic) are also
     // chained per grid cell here; PT tiles merge them at every surface vertex and give their own BSDF hits of the same
@@ -282,6 +292,7 @@ struct OfflineParams {
     // pixel footprint (up to 4 radius) at camera vertices far away (PtCaustics::merge)
     unsigned int* causticHead2; unsigned int* causticNext2; float causticCell2;
     unsigned int* causticMedium; unsigned int* causticMediumCount; unsigned int causticMediumCapacity;   // medium ones (list)
+    int volumeConnections;           // shared-packet VCM water pairs: 0 paired path, +M resample, -M direct average
     unsigned int* mediumHead;       // medium ones also in a grid of cell 2 mediumRadius (chained through causticNext):
     float mediumCell, mediumRadius; // volume merging at water vertices of PT tiles (PtCaustics::mergeVolume)
     int ptCaustics, causticOwned;
@@ -358,6 +369,7 @@ struct Params {
     int lightOrigin[3];          // World cell coordinates of grid cell (0,0,0).
     const unsigned* specAtlas;   // Optional LabPBR _s / _n atlases with the block atlas layout.
     const unsigned* normalAtlas;
+    unsigned materialLayout;    // Independent lossless albedo/spec/normal layouts, zero for dense storage.
     float photonCell;            // Photon-map cell size (shrinks in progressive reference mode).
     int staticFrames;            // Identical frames (reference) or stationary projection and terrain (DLSS).
     int width,height,frame,flags,bounces,photonGrid;
@@ -482,6 +494,11 @@ struct Params {
     unsigned int sprayInstance; // one-based motion lookup, zero when the air contains no spray
     const LightPower* lightPower;  // one per light-grid cell, null for global strategy weights
     lampImage::Layer lamps;
+    const PanelPlacement* panels;
+    unsigned int panelBase;
+    // A byte offset into the same allocation as waterPath uses the existing trailing
+    // padding. No new device pointer or change to the other pipelines' launch ABI.
+    unsigned int primaryClassOffset; // zero for a plain water guide
 };
 static_assert(sizeof(Quad)==100 && sizeof(Vertex)==24 && sizeof(F4)==16 &&
               sizeof(PhotonCell)==40 && sizeof(Emitter)==128 && sizeof(LightSlot)==8 && sizeof(LightNode)==32 &&

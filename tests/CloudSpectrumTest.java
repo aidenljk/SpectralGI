@@ -18,13 +18,16 @@ public final class CloudSpectrumTest {
     static void check(boolean passed,String label) { if(!passed) throw new AssertionError(label); }
 
     static SceneSnapshot capture(int height,int wall,String program) {
+        return capture(height,wall,program,"1");
+    }
+    static SceneSnapshot capture(int height,int wall,String program,String cloud) {
         var s=new SceneSnapshot();
         float[] c=s.camera;
         c[0]=8; c[1]=height; c[2]=8; c[4]=wall>height?1:-1; c[6]=1; c[11]=c[4];
         c[12]=.23f; c[13]=1; c[23]=512; c[27]=1;
         s.camera=Environment.from(c).sun(.8f,.6f,0,1,0).weather(0,0,0,0)
                 .sky(true,2.2f).clouds(true,1,140,100,1).night(0,0).snapshot();
-        s.camera=GraphicsProgram.compile("spectralgi 1\ncloud=1\n"+program).apply(s.camera);
+        s.camera=GraphicsProgram.compile("spectralgi 1\ncloud="+cloud+"\n"+program).apply(s.camera);
         s.atlasW=s.atlasH=s.atlasUvRows=1;
         s.atlas=bytes(4).putInt(0,0xff000000);
         ByteBuffer q=bytes(100);
@@ -108,17 +111,24 @@ public final class CloudSpectrumTest {
     static final double[][] CORONA={
         {.5,.675,.580,.523}, {1.5,.771,.611,.347}, {2,.830,.819,.717}, {3,.687,.754,.827}
     };
+    // Mie integrals at 6, 10 and 14 micrometres convolved once
+    // with a uniform 3.2 degree spherical cap. We compare ratios of
+    // differences so the incident spectrum and sky fill cancel.
+    static final double[][] LUNAR={
+        {.5,.7427,.7234,.6899},{1.5,.6075,.6194,.6313},{2,.4475,.3131,-.1434},
+        {2.5,.7079,.6363,.5535},{3,.7819,.7723,.7234},{4,.6943,.7294,.7797}
+    };
     static final double[][] BACK={
         {135,.636,.581,.545}, {139,.524,.506,.503}, {142,.700,.787,.782},
         {145,.595,.551,.469}, {176,.727,.756,.771}, {178,.658,.411,-.141}
     };
 
-    static double[] sample(boolean below,boolean moon,float radius,double[][] tests) {
-        return sample(below,moon,radius,tests,false);
-    }
-    static double[] sample(boolean below,boolean moon,float value,double[][] tests,boolean ice) {
+    static double[] sample(boolean below,boolean moon,float value,double[][] tests,boolean ice,float diameter) {
         int height=below?80:300,wall=below?300:80;
-        var s=capture(height,wall,"");
+        // The broad lunar source gives a weak 46 degree arc in an
+        // opaque slab. Resolve it in a thinner cloud, keeping the
+        // original angular tests and signal threshold unchanged.
+        var s=capture(height,wall,"",ice && diameter>0?".5":"1");
         // The right half of the view ends on a black plate. The left
         // half samples the dome. Both rays have the same polar angle.
         ByteBuffer q=bytes(100);
@@ -128,6 +138,7 @@ public final class CloudSpectrumTest {
         s.sections.add(new SceneSnapshot.Section(0,wall>>4,0,1,q.putInt(0).flip()));
         var env=Environment.from(s.camera);
         if(ice) env.cloudIce(value); else env.cloudRadius(value);
+        if(diameter>0) env.moonDiameter(diameter);
         if(moon) env.sun(0,-1,0,0,1).moonPhase(0);
         else env.sun(0,1,0,1,0);
         s.camera=env.snapshot();
@@ -154,11 +165,11 @@ public final class CloudSpectrumTest {
         return light;
     }
 
-    static void angular(boolean below,boolean moon) {
-        double[][] tests=below?CORONA:BACK;
-        var fine=sample(below,moon,6,tests);
-        var coarse=sample(below,moon,14,tests);
-        var middle=sample(below,moon,10,tests);
+    static void angular(boolean below,boolean moon,float diameter) {
+        double[][] tests=diameter>0?LUNAR:below?CORONA:BACK;
+        var fine=sample(below,moon,6,tests,false,diameter);
+        var coarse=sample(below,moon,14,tests,false,diameter);
+        var middle=sample(below,moon,10,tests,false,diameter);
         int[] valid={0,0};
         double worst=0;
         for(int i=0;i<fine.length;i++) {
@@ -183,14 +194,17 @@ public final class CloudSpectrumTest {
 
     // Inside each minimum deviation, smooth ice is darker than rough
     // ice. Near the inner edge the sign depends on the wavelength.
-    static void halos(boolean moon) {
-        double[][] edge={
+    static void halos(boolean moon,float diameter) {
+        double[][] edge=diameter>0?new double[][] {
+            {20,-1,-1,-1},{21.5,-1,1,1},{22.5,1,1,1},
+            {44.2,-1,-1,-1},{45.5,-1,-1,1},{46.15,-1,1,1},{46.9,1,1,1}
+        }:new double[][] {
             {20,-1,-1,-1},{21.9,-1,1,1},{22.45,1,1,1},
             {44.8,-1,-1,-1},{45.65,-1,-1,1},{46.15,-1,1,1},{46.9,1,1,1}
         };
-        var rough=sample(true,moon,0,edge,true);
-        var smooth=sample(true,moon,1,edge,true);
-        var quarter=sample(true,moon,.25f,edge,true);
+        var rough=sample(true,moon,0,edge,true,diameter);
+        var smooth=sample(true,moon,1,edge,true,diameter);
+        var quarter=sample(true,moon,.25f,edge,true,diameter);
         int measured=0;
         double worst=0;
         for(int i=0;i<rough.length;i++) {
@@ -213,11 +227,13 @@ public final class CloudSpectrumTest {
 
     public static void main(String[] args) {
         try {
-            halos(false);
-            halos(true);
-            angular(true,false);
-            angular(false,false);
-            angular(true,true);
+            halos(false,0);
+            halos(true,0);
+            angular(true,false,0);
+            angular(false,false,0);
+            angular(true,true,0);
+            halos(true,3.2f);
+            angular(true,true,3.2f);
             probe(80,300,"");
             probe(190,300,"");
             probe(300,80,"");

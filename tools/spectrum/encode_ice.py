@@ -100,16 +100,21 @@ def spread(phase, angles, sigma):
     return normalize(result)
 
 
-def project(path):
+def project(path, point=False):
     raw = np.fromfile(path, "<f8").reshape(-1, len(BINS))
     if len(raw) not in (95, 188, 189) or not np.all(np.abs(raw.sum(axis=1)-1) < .000006):
         raise ValueError("expected complete ice.cpp output")
     nm = np.arange(361.25, 830, 2.5) if len(raw) == 188 else np.linspace(360, 830, len(raw))
     # The small angle models residual facet spread and regularises
     # caustic edges. The broader lobe is a rough-crystal approximation.
-    smooth = spread(source_disc(raw), BINS, .085)
+    # The runtime profile has no solar blur. Interpret each binned
+    # probability mass as a sample weight for the facet spread kernel.
+    def illumination(mass):
+        return mass / area(BINS) if point else source_disc(mass)
+
+    smooth = spread(illumination(raw), BINS, .085)
     rough = spread(smooth, THETA, 12)
-    aperture = spread(source_disc(diffraction(nm)), BINS, .085)
+    aperture = spread(illumination(diffraction(nm)), BINS, .085)
     return .5*(aperture[:, None, :] + np.stack([rough, smooth], axis=1))
 
 
@@ -131,16 +136,22 @@ def main():
     parser.add_argument("input", type=Path)
     parser.add_argument("--check", type=Path, help="independent 5 nm run")
     parser.add_argument("--midpoints", type=Path, help="188 midpoints for independent interpolation checks")
-    parser.add_argument("--rank", type=int, default=40)
-    parser.add_argument("--output", type=Path, default=Path(__file__).resolve().parents[2]/"native/ice_phase_data.h")
+    parser.add_argument("--point", action="store_true", help="fit the point response for variable lunar discs")
+    parser.add_argument("--rank", type=int, choices=range(4, 65))
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    data = project(args.input)
+    name = "ice_source_data" if args.point else "ice_phase_data"
+    if args.rank is None:
+        args.rank = 48 if args.point else 40
+    if args.output is None:
+        args.output = Path(__file__).resolve().parents[2] / "native" / (name + ".h")
+    data = project(args.input, args.point)
     if len(data) != 189:
         parser.error("expected 189 wavelengths at 2.5 nm spacing")
     nm = np.linspace(360, 830, len(data))
     table = data[np.searchsorted(nm, KNOTS)]
     if args.check:
-        independent = project(args.check)
+        independent = project(args.check, args.point)
         if len(independent) != 95:
             parser.error("expected 95 wavelengths at 5 nm spacing for --check")
         compare("repeat", independent, data[::2])
@@ -152,13 +163,13 @@ def main():
     held = ~np.isin(nm, KNOTS)
     compare("held-out wavelengths", interpolate(fitted, nm[held]), data[held])
     if args.midpoints:
-        dense = project(args.midpoints)
+        dense = project(args.midpoints, args.point)
         if len(dense) != 188:
             parser.error("expected 188 wavelengths offset by 1.25 nm for --midpoints")
         compare("midpoints", interpolate(fitted, np.arange(361.25, 830, 2.5)), dense)
     if not (l2 < .0005 and worst < .01):
         raise ValueError("reconstruction error exceeds budget")
-    export(args.output, "ice_phase_data", "encode_ice.py", weights, basis, scales)
+    export(args.output, name, "encode_ice.py", weights, basis, scales)
 
 
 if __name__ == "__main__":

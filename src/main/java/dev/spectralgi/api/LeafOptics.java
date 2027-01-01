@@ -25,12 +25,12 @@ public enum LeafOptics {
     /** Reads the profile on a two-sided foliage cutout. The pigment ID is independent. */
     public static LeafOptics attached(int material) {
         int code = (material >>> 16 & 255) - MARKER;
-        return (material & 65535) == 0x104 && code > 0 && code < TABLE.length ? TABLE[code] : NONE;
+        return (material & 0xf9ff) == 0x104 && code > 0 && code < TABLE.length ? TABLE[code] : NONE;
     }
 
     /** Apply to a foliage cutout. NONE removes the profile. Other materials keep their data. */
     public int apply(int material) {
-        if ((material & 65535) != 0x104) return material;
+        if ((material & 0xf9ff) != 0x104) return material;
         if ((material & 0xff0000) != 0 && attached(material) == NONE) return material;
         return (material & 0xff00ffff) | (this == NONE ? 0 : (MARKER + code) << 16);
     }

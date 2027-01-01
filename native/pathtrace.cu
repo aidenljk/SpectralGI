@@ -37,6 +37,7 @@ SG bool previousPixel(V world,bool direction,float& px,float& py) {
 #include "live/solar_pool.cuh"
 #include "live/lighting.cuh"
 #include "live/lamps.cuh"
+#include "live/lamp_budget.cuh"
 #include "live/restir.cuh"
 #endif
 #include "live/reconstruction.cuh"
@@ -56,7 +57,8 @@ SG bool previousPixel(V world,bool direction,float& px,float& py) {
 template<bool GI_WALK>
 SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int maxScatter,
           bool guideAlbedo,bool skyNee,bool demod,int nrc,bool surface,unsigned pixel,
-          bool sunDisc=true,bool scatterOnly=false,bool froth=false,float cachedLength=0.f) {
+          bool sunDisc=true,bool scatterOnly=false,bool froth=false,float cachedLength=0.f,
+          float importance=1.f) {
     // The walk's outputs besides its radiance go to their buffers where they arise (guide albedo, reflectance, the
     // surface behind glass): carried to the end of the path they were saved and restored at every segment.
     bool surfaceSeen=false;
@@ -178,6 +180,12 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
             const float u=random01(seed);
             const float r=random01(seed);
             float tau;
+            const float tmax=fminf(tFog,extent);
+            V rates=sigmaS;
+            if(!condition && waterDisc.y>0.f && !chain && kind(incident)==3) {
+                const V key=solarExit::water(waterDisc,incident,band,waterChoice,waterShare).inside;
+                rates=forwardWater::rates(sigmaS,key,dir,tmax);
+            }
             if(condition) {
                 const float optical=foggy?liveFog::depth(o,dir,extent,incident):0.f;
                 const auto f=firstCollision::conditional(pick,sigmaS,extent,optical,u,r);
@@ -187,14 +195,13 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                 if(foggy) tFog=liveFog::event(o,dir,tau,seed,fogPhase,f.fogChance,incident);
             } else {
                 const int c=u<pick.x?0:u<pick.x+pick.y?1:2;
-                const float rate=component(sigmaS,c);
+                const float rate=component(rates,c);
                 tau=rate>0.f?-logf(1.f-r)/rate:heightFog::miss;
             }
-            const float tmax=fminf(tFog,extent);
             if(tau<tmax) {
                 V T=vec(expf(-sigmaT.x*tau),expf(-sigmaT.y*tau),expf(-sigmaT.z*tau));
-                V S=vec(expf(-sigmaS.x*tau),expf(-sigmaS.y*tau),expf(-sigmaS.z*tau));
-                throughput=throughput*sigmaS*T*(1.f/fmaxf(dot3(pick,sigmaS*S),1e-30f));
+                V S=vec(expf(-rates.x*tau),expf(-rates.y*tau),expf(-rates.z*tau));
+                throughput=throughput*sigmaS*T*(1.f/fmaxf(dot3(pick,rates*S),1e-30f));
                 p=onSegment(o,dir,tau);
                 vertex.medium=true; vertex.wo=-dir;
                 vertex.aquatic=kind(incident)==3 && naturalWater();
@@ -203,7 +210,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                 inMedium=true;
             } else {
                 V T=vec(expf(-sigmaT.x*tmax),expf(-sigmaT.y*tmax),expf(-sigmaT.z*tmax));
-                V S=vec(expf(-sigmaS.x*tmax),expf(-sigmaS.y*tmax),expf(-sigmaS.z*tmax));
+                V S=vec(expf(-rates.x*tmax),expf(-rates.y*tmax),expf(-rates.z*tmax));
                 segKeep=fmaxf(dot3(pick,S),1e-30f);
                 throughput=throughput*T*(1.f/segKeep);
             }
@@ -262,7 +269,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                     } else {
                         V normal;
                         Interface f=interfaceAt(dir,s.ng,s.point,s.material,b,band,params.camera[C_TIME],params.waves,s.displaced,&normal);
-                        const bool pool=strict && !(params.flags&NO_NEE) && scatterCount && !chain
+                        const bool pool=!(params.flags&NO_NEE) && scatterCount && (!strict || !chain)
                                         && !media.current && kind(s.material)==3;
                         const V face=front?s.ng:-s.ng;
                         const bool reflected=choose?
@@ -507,17 +514,23 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                 }
             }
         } else if(!(params.flags&(SUN_ONLY|NO_NEE))) {
-            // Resampled importance sampling over four light candidates: one is chosen in proportion
+            // Resampled importance sampling over light candidates: one is chosen in proportion
             // to its unshadowed contribution (BSDF x radiance x geometry) and gets the single shadow
             // ray. Unbiased: W = mean(candidate weights) / target(chosen). The MIS weight against BSDF
             // sampling uses the candidate pdf on both sides, so the strategies still sum to one.
             LampPoint lp{};
             float pdf=0.f,wsum=0.f,chosen=0.f;
             BsdfEval e{};
+            const unsigned control=(params.flags>>22)&3u;
+            const int cell=lightCellOf(p);
+            const bool one=scatterCount || ((params.flags&START_LIGHT_BUDGET) && importance<.20f);
+            const float incident=control && params.lightPower && cell>=0?params.lightPower[cell].potential:-1.f;
+            const auto plan=lampBudget::plan(control,one,incident,skyDaylight());
+            const int candidates=cell>=0 && lampBudget::run(plan,seed)?plan.count:0;
             #pragma unroll 1
-            for(int r=0,candidates=scatterCount?1:4;r<candidates;++r) {
+            for(int r=0;r<candidates;++r) {
                 LampPoint candidate; float cp;
-                if(!sampleEmitter(p,kind(media.current)==3,seed,candidate,cp)) continue;
+                if(!sampleEmitter(cell,p,kind(media.current)==3,seed,candidate,cp)) continue;
                 BsdfEval ce=evalScatter(vertex,candidate.wi);
                 float goal=luminance(ce.value*candidate.L);
                 if(!(goal>0.f)) continue;
@@ -526,7 +539,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
                 if(random01(seed)*wsum<weight) { lp=candidate; pdf=cp; e=ce; chosen=goal; }
             }
             if(chosen>0.f) {
-                const float inv=wsum/((scatterCount?1.f:4.f)*chosen);
+                const float inv=wsum/(float(candidates)*chosen*plan.chance);
                 const float w=(soleNee?1.f:powerHeuristic(pdf,forwardWater::density(waterKey,lp.wi,e.pdf)))*inv;
                 const V c=throughput*e.value*lp.L*w, d=(split||giVertex)?throughput*e.diffuse*lp.L*w:c*share;
                 // The endpoint stays on the emitting side even when the two
@@ -541,6 +554,11 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
             }
         }
         nee=skyNee && !scatterCount && !(params.flags&(SUN_ONLY|NO_NEE));
+        // The diffuse-sky proposal is a straight ray. A first exit from a body of water bends
+        // it and rejects the proposal. Leave sky to the continuing BSDF/phase path underwater.
+        // This also sets envSampled=false, giving unclosed water edges their full escape weight.
+        // The separate refracted solar proposal and its MIS have not changed.
+        if((params.flags&(1<<21)) && continues && kind(media.current)==3) nee=false;
         if(nee) {
             V wi,L; float pdf;
             if(sampleEnv(seed,wi,L,pdf)) {
@@ -556,7 +574,8 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
         // on screen / 0.04); selection and roulette both divide by their probability (unbiased).
         if(jobWeight>0.f) {
             const float jobScale=jobSum/jobWeight;
-            float keep=fminf(1.f,fmaxf(luminance(job.clear),luminance(job.glassy))*jobScale*currentExposure()*25.f);
+            float screen=(params.flags&START_SHADOW_BUDGET)?fmaxf(.08f,importance):1.f;
+            float keep=fminf(1.f,fmaxf(luminance(job.clear),luminance(job.glassy))*jobScale*currentExposure()*25.f*screen);
             if(keep>0.f && random01(seed)<keep) {
                 bool crossed;
                 V slabNormal; float pane; unsigned glass;
@@ -652,6 +671,7 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
         fromWater=!strict && kind(media.current)==3; exitState=0;
         V wi;
         bool poolSample=false;
+        float giProposal=0.f;
         if(strict && !(params.flags&NO_NEE) && kind(media.current)==3 && k.sun && k.dir.y>.02f) {
             if(!solarPool::below(k,p,indexOf(3u,band<0?1:band),vertex,wi,seed,poolSample,prevPdf,throughput)) break;
             sunShare=gray(1.f);
@@ -668,14 +688,27 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
             if(vertex.aquatic || vertex.bubbles) throughput=throughput*e.value*(1.f/prevPdf);
             sunShare=gray(1.f);
         } else {
-            if(waterKey.y>0.f && random01(seed)<forwardWater::share) {
+            solarPool::SurfaceGuide pool{};
+            if(!strict && !media.current && !(params.flags&NO_NEE)) {
+                const bool both=vertex.bsdf.leaf || vertex.bsdf.layer.transmission()>0.f;
+                pool=solarPool::surface(k,p,both?gray(0.f):ng,importance);
+            }
+            if(solarPool::draw(pool,seed,wi)) {
+                poolSample=true;
+            } else if(waterKey.y>0.f && random01(seed)<forwardWater::share) {
                 wi=forwardWater::sample(waterKey,seed);
                 poolSample=true;
             } else if(!sampleBsdf(vertex.bsdf,vertex.wo,seed,wi)) break;
             BsdfEval e=evalBsdf(vertex.bsdf,vertex.wo,wi);
             prevPdf=forwardWater::density(waterKey,wi,e.pdf);
             if(!(prevPdf>0.f) || maximum(e.value)<=0.f) break;
-            throughput=throughput*e.value*(1.f/prevPdf);
+            // Use the new density for the actual path and for GI reuse.
+            // The complementary MIS weights keep the original pair of
+            // densities on both sides. No additional shadow ray.
+            const float proposal=solarPool::surfacePdf(pool,wi,prevPdf);
+            if(proposal>3.f*prevPdf) poolSample=true;
+            if(GI_WALK) giProposal=proposal;
+            throughput=throughput*e.value*(1.f/proposal);
             if(split) share=ratio3(e.diffuse,e.value);
             if(giVertex) giShare=ratio3(e.diffuse,e.value);   // later light: x2's diffuse-lobe share goes to the GI sample
             sunShare=gray(1.f-glossMapped)-ratio3(e.diffuse,e.value)*(mapped-glossMapped);
@@ -685,12 +718,18 @@ SG V walk(V o,V dir,Hit h,bool traced,Media media,int band,unsigned seed,int max
         if(scatterCount>=(strict?2:1)) {
             // Roulette on the radiometric throughput, without the eta^2 radiance scaling.
             survive=clampf(maximum(throughput)/eta2,strict?.20f:.10f,strict?.86f:.90f);
+            if(scatterCount==1 && (params.flags&START_TAIL_BUDGET))
+                survive=fmaxf(.08f,survive*sqrtf(fminf(1.f,5.f*importance)));
             if(poolSample) survive=fmaxf(.85f,survive);
             survive=graphics::survival(params.shaders,survive,maximum(throughput)/eta2,scatterCount);
             if(random01(seed)>survive) break;
             throughput=throughput/survive;
         }
-        if(giState==0) { giScratchStart(params.giCandidate[pixel],prevPdf*survive); giState=1; }
+        if(giState==0) {
+            const float proposal=giProposal>0.f?giProposal:prevPdf;
+            giScratchStart(params.giCandidate[pixel],proposal*survive);
+            giState=1;
+        }
         restirPrev=restirHere;
         prevPos=p; prevDir=wi; prevCell=params.flags&NO_NEE?-1:lightCellOf(p);
         envSampled=nee; keyVisible=true; bent=false; entered=false; chain=0; direct=false; slabPane=0.f;
@@ -753,10 +792,15 @@ SG void walkPass() {
         // or the cache would learn the far region too dark and pass that on to every query there.
         if(!reference && (flags&START_FAR) && mode!=1 && mode!=3) maxScatter=min(maxScatter,params.tierBounces);
         const bool guide=flags&START_GUIDE, skyNee=flags&START_SKYNEE;
+        // Include the Fresnel weight of the camera split in the work
+        // estimate. Both the guide and the weak branch still trace their
+        // first segment. Never change reference paths or NRC training.
+        const float importance=guide || reference || mode==1 || mode==3 ? 1.f :
+                fminf(1.f,maximum(vec(q.weight[0],q.weight[1],q.weight[2])));
         result=walk<GI_WALK>(origin,dir,h,flags&START_TRACED,media,band,seed,maxScatter,
                     guide && params.albedo,skyNee,flags&START_DEMOD,mode,
                     guide && skyNee && params.dlssOn,q.pixel,!(flags&START_NOSUN),flags&START_SCATTERONLY,flags&START_FROTH,
-                    cameraDistance::glass(q.bits));
+                    cameraDistance::glass(q.bits),importance);
     }
     // (read again: kept from before the walk, the pixel and the weight would be part of every segment's saved state)
     const PathStart& done=params.starts[index];
@@ -765,6 +809,10 @@ SG void walkPass() {
     if(maximum(c)>0.f) {
         F4* a=params.accum+done.pixel;
         atomicAdd(&a->x,c.x); atomicAdd(&a->y,c.y); atomicAdd(&a->z,c.z);
+        // Exactly the shadowed smooth-water glint, including the
+        // transmission through a possible pane. Daylight never tags it.
+        if((flags&START_LIGHT) && params.camera[C_SUN+1]<0.f)
+            atomicAdd(&a->w,luminance(c));
     }
 }
 extern "C" __global__ void __raygen__walk() { walkPass<false>(); }

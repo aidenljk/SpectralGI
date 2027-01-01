@@ -31,6 +31,7 @@ public final class RecordingWriter implements AutoCloseable {
     private float lastFrame, lastTexture;
     private DataOutputStream frames, textures;
     private CompletableFuture<Void> saving;
+    private RecordingDeltas deltas;
     private boolean failed, closed;
 
     /** Create a new recording. The destination directory must not exist. */
@@ -57,8 +58,12 @@ public final class RecordingWriter implements AutoCloseable {
             out.frames = out.open(FRAMES);
             out.frames.writeInt(FrameStream.V2);
             if (detached) {
+                out.deltas = new RecordingDeltas(base.sections);
                 out.saving = CompletableFuture.runAsync(() -> {
-                    try { base.save(staging.resolve(BASE)); }
+                    try {
+                        base.save(staging.resolve(BASE));
+                        out.deltas.compactBase();
+                    }
                     catch (IOException e) { throw new CompletionException(e); }
                 }, Thread.ofPlatform().name("SpectralGI recording base")::start);
             } else base.save(staging.resolve(BASE));
@@ -116,6 +121,7 @@ public final class RecordingWriter implements AutoCloseable {
             if (s.quads() == null || s.quads().limit() < n) throw new IOException("Incomplete recording mesh");
         }
         failed = true;
+        if (deltas != null) changes = deltas.filter(changes);
         frames.writeFloat(seconds);
         frames.writeInt(camera.length);
         for (float value : camera) frames.writeFloat(value);

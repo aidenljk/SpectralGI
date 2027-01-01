@@ -1,5 +1,7 @@
 package dev.spectralgi;
 
+import dev.spectralgi.api.AngularDisc;
+import dev.spectralgi.api.Environment;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -78,8 +80,10 @@ final class EnvironmentScreen extends Screen {
         flag("stellarSky", () -> WeatherState.stellar, v -> WeatherState.stellar = v);
         number("stars", () -> WeatherState.stars, v -> WeatherState.stars = v, 0,.5f,1,1.5f,2,4);
         flag("lunarPhase", () -> WeatherState.lunar, v -> WeatherState.lunar = v);
-        number("moonDiameter", () -> WeatherState.moonDiameter, v -> WeatherState.moonDiameter = v, .52f,.8f,1,1.25f,1.5f,2,3,4)
-                .setTooltip(Tooltip.of(Lang.text(PREFIX + "moonDiameter.tip")));
+        number("moonDiameter", () -> WeatherState.moonDiameter, v -> WeatherState.moonDiameter = v,
+                .49f,Environment.EARTH_MOON_DIAMETER,.56f,.8f,1,1.25f,1.5f,2,3,
+                Environment.GAME_MOON_DIAMETER,4,5,Environment.VANILLA_MOON_DIAMETER,
+                Environment.MAX_MOON_DIAMETER).setTooltip(moonTip());
         number("aurora", () -> WeatherState.aurora, v -> WeatherState.aurora = v, 0,.25f,.5f,1,1.5f,2.5f,4);
         number("layerDensity", () -> WeatherState.fogDensity, v -> WeatherState.fogDensity = v,
                 0,.001f,.002f,.004f,.008f,.012f,.02f,.04f,.08f)
@@ -236,11 +240,23 @@ final class EnvironmentScreen extends Screen {
         whitecaps.active = hull || (WeatherState.waves && WeatherState.spectrum && WeatherState.swell > 0);
     }
 
+    private Tooltip moonTip() {
+        String tip=Lang.get(PREFIX+"moonDiameter.tip");
+        float[] lens=SpectralClient.lastLens();
+        int h=client==null?0:client.getWindow().getFramebufferHeight();
+        if (h>0 && lens!=null && lens[12]>0 && Float.isFinite(lens[12])) {
+            var moon=new AngularDisc(WeatherState.moonDiameter);
+            tip+="\n"+Lang.get(PREFIX+"moonFootprint",h,Math.toDegrees(2*Math.atan(lens[12])),
+                    moon.diameterPixels(h,lens[12]),moon.areaPixels(h,lens[12],0));
+        }
+        return Tooltip.of(Text.literal(tip));
+    }
     private ButtonWidget option(String key, Supplier<Object> value, Runnable edit) {
         int x = left + (index % 2)*(column + 8), y = top + 26 + row + index/2*row;
         ++index;
         return addDrawableChild(ButtonWidget.builder(Lang.text(PREFIX + key, value.get()), b -> {
             edit.run();
+            if (key.equals("moonDiameter")) b.setTooltip(moonTip());
             dependencies();
             WeatherState.settingsChanged();
             b.setMessage(Lang.text(PREFIX + key, value.get()));

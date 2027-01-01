@@ -1,6 +1,8 @@
 // Dynamic, scene-linear environment for both renderers. The same bake is downloaded if Embree joins a job.
 #include "renderer.h"
 #include "pupil.h"
+#include "optics.cuh"
+#include "cloud_shadow.cuh"
 #include <new>
 #include "rainfall.h"
 #include "mist.cuh"
@@ -242,13 +244,18 @@ void Renderer::prepareDroplets(const CameraBlock& c,bool clouds,bool incident) {
         cloudSingle.clear();
         return;
     }
-    if(phase!=cloudProfileKey || cloudProfile.size()<sizeof(CloudProfile)) {
+    // A missing angular field keeps the legacy baked solar cap. Only
+    // broaden the phase function when the lunar beam is active.
+    const float disc=c[C_SUN+1]<=0.f && sky.moon.values && sky.moon.phase!=4 &&
+                     c[C_MOON]>0.f ? c[C_MOON_OM] : 0.f;
+    if(phase!=cloudProfileKey || disc!=cloudDiscKey || cloudProfile.size()<sizeof(CloudProfile)) {
         cloudProfile.reserve(gpu,sizeof(CloudProfile));
         auto stage=transfer(sizeof(CloudProfile));
         auto* profile=::new (stage.data()) CloudProfile;
-        offline::cloudProfile(*profile,phase);
+        offline::cloudProfile(*profile,phase,disc,cloudKernel);
         stage.to(cloudProfile.get(),0,sizeof(CloudProfile));
         cloudProfileKey=phase;
+        cloudDiscKey=disc;
     }
     cloudColour.reserve(gpu,sizeof(F4)*(cloudDrops::angles+1));
     f.table=cloudProfile.as<CloudProfile>();
@@ -439,10 +446,12 @@ void Renderer::prepareSky(const CameraBlock& c,bool fullQuality,int outputW,int 
         used(graphics::Sun,0),used(graphics::Sun,1),used(graphics::Sun,2),used(graphics::Daylight,3),
         used(graphics::Wetness,21),used(graphics::Wind,22),used(graphics::Wind,23)};
     const bool chartChanged=clouds && (!skyValid || k[11]!=skyKey[11] || chart!=chartKey);
-    std::array<float,11> shape{k[0],k[1],k[2],k[5],k[6],k[13],k[15],sky.scale,k[12],k[22],k[23]};
+    const auto sampling=cloud::budget(fullQuality,sky.moon,c[C_SUN+1]);
+    std::array<float,12> shape{k[0],k[1],k[2],k[5],k[6],k[13],k[15],sky.scale,k[12],k[22],k[23],
+                               float(sampling.steps)};
     bool refresh=false;
     if (clouds) {
-        const int width=fullQuality?1024:512, layers=16;
+        const int width=sampling.side,layers=16;
         const size_t bytes=size_t(width)*width*layers*sizeof(float);
         refresh=chartChanged || shape!=shadowKey || cloudTransmission.size()<bytes;
         cloudTransmission.reserve(gpu,bytes);
@@ -634,18 +643,20 @@ void Renderer::launchPrecipitation(const Params& p) {
     launch(Precipitate,RAIN_GRID,RAIN_GRID*RAIN_GRID*RAIN_LAYERS*sets);
 }
 
-void Renderer::offlineWaterPath(float* out,int w,int h) {
+void Renderer::offlineWaterPath(float* out,int w,int h,unsigned char* visible) {
     require(offlineW>0 && offlineH>0 && out && w>0 && h>0,"water guide needs a scene and a target");
     Params p=offlineLaunch(w,h,offlineCamera);
     const size_t bytes=size_t(w)*h*sizeof(float);
     Buffer guide;
-    guide.reserve(gpu,bytes);
+    guide.reserve(gpu,bytes+(visible?size_t(w)*h:0));
     p.waterPath=guide.as<float>();
+    if(visible) p.primaryClassOffset=unsigned(bytes);
     p.liveMedium=offline.cameraMedium;
     upload(launchParams,&p,sizeof(p));
     launch(WaterPath,w,h);
     CU(cuStreamSynchronize(gpu.stream));
     CU(cuMemcpyDtoH(out,guide.get(),bytes));
+    if(visible) CU(cuMemcpyDtoH(visible,guide.get()+bytes,size_t(w)*h));
 }
 
 bool Renderer::offlinePrecipitation(float* layer,int w,int h) {

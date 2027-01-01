@@ -1,4 +1,5 @@
 #pragma once
+#include "photon_query.cuh"
 // GPU photon storage, VCM and the shared caustic estimators used by Adaptive tiles.
 // ---- VCM / PPM: light pass (all light vertices of the iteration stored, chained per path and per grid cell)
 SG unsigned cellHash(int x,int y,int z,int lane=0) {
@@ -201,9 +202,14 @@ template<bool RC> struct PtCausticsT {
         SP sum=sp(0.f), sumHero=sp(0.f);
         const float s=1.f/(coarse?BI.causticCell2:BI.gridCell);
         const int camLane=singleWavelength(sw)?1:laneOf(beta);
+        const V cellPoint=(p-read3(BI.gridLo))*s;
+        const float support=photonQuery::paddedRadius2(rad,s,p,read3(BI.gridLo));
+        const float thickness=.001f*s+2.f*(sqrtf(support)-rad*s);
         const int bx=int(floorf((p.x-BI.gridLo[0])*s-.5f)), by=int(floorf((p.y-BI.gridLo[1])*s-.5f)), bz=int(floorf((p.z-BI.gridLo[2])*s-.5f));
         for (int dz=0;dz<2;++dz) for (int dy=0;dy<2;++dy) for (int dx=0;dx<2;++dx) {
             const int cx=bx+dx, cy=by+dy, cz=bz+dz;
+            if (!(OFF.ptcOff&256) && (!photonQuery::touches(cellPoint,cx,cy,cz,support) ||
+                !photonQuery::meetsPlane(cellPoint,cx,cy,cz,v.bsdf.ng,thickness))) continue;
             for (int lane=0;lane<=NW;++lane) if (laneMeets(camLane,lane))
             for (unsigned i=head[cellHash(cx,cy,cz,lane)]; i!=0xffffffffu && i<count; i=next[i]) {
                 const bidir::Vertex& lv=vs[i];
@@ -278,15 +284,19 @@ template<bool RC> struct PtCausticsT {
         const unsigned count=min(*BI.vertexCount,BI.vertexCapacity);
         const float R=BI.mediumRadius, r2=.75f*R*R, scale=1.f/BI.mediumCell;
         const auto plan=waterBeam::schedule(end,R);
+        const V grid=read3(BI.gridLo);
+        const float support=photonQuery::paddedRadius2(R,scale,o,grid,end);
         const int camLane=singleWavelength(sw)?1:laneOf(beta);
         const float u=random01(seed);
         SP sum=sp(0.f), hero=sp(0.f);
         for (int j=0;j<plan.queries;++j) {
             const int m=waterBeam::choose(plan,j,u);
             const V p=o+d*((float(m)+.5f)*plan.step);
+            const V cellPoint=(p-grid)*scale;
             const int bx=int(floorf((p.x-BI.gridLo[0])*scale-.5f)), by=int(floorf((p.y-BI.gridLo[1])*scale-.5f)), bz=int(floorf((p.z-BI.gridLo[2])*scale-.5f));
             for (int cell=0;cell<8;++cell) {
                 const int x=bx+(cell&1), y=by+((cell>>1)&1), z=bz+(cell>>2);
+                if (!(OFF.ptcOff&128) && !photonQuery::touches(cellPoint,x,y,z,support)) continue;
                 for (unsigned i=BI.mediumHead[cellHash(x,y,z)]; i<count; i=BI.causticNext[i]) {
                     const bidir::Vertex& v=vs[i];
                     const V q=v.p-o;
@@ -322,11 +332,14 @@ template<bool RC> struct PtCausticsT {
         const bidir::Vertex* vs=static_cast<const bidir::Vertex*>(BI.vertices);
         const unsigned count=min(*BI.vertexCount,BI.vertexCapacity);
         const float R=BI.mediumRadius, R2=R*R, s=1.f/BI.mediumCell;
+        const V cellPoint=(p-read3(BI.gridLo))*s;
+        const float support=photonQuery::paddedRadius2(R,s,p,read3(BI.gridLo));
         const int camLane=singleWavelength(sw)?1:laneOf(beta);
         SP sum=sp(0.f), sumHero=sp(0.f);
         const int bx=int(floorf((p.x-BI.gridLo[0])*s-.5f)), by=int(floorf((p.y-BI.gridLo[1])*s-.5f)), bz=int(floorf((p.z-BI.gridLo[2])*s-.5f));
         for (int dz=0;dz<2;++dz) for (int dy=0;dy<2;++dy) for (int dx=0;dx<2;++dx) {
             const int cx=bx+dx, cy=by+dy, cz=bz+dz;
+            if (!(OFF.ptcOff&128) && !photonQuery::touches(cellPoint,cx,cy,cz,support)) continue;
             for (unsigned i=BI.mediumHead[cellHash(cx,cy,cz)]; i!=0xffffffffu && i<count; i=BI.causticNext[i]) {
                 const bidir::Vertex& lv=vs[i];
                 const int lane=lv.band;
@@ -397,6 +410,7 @@ SG void vcmCameraPixel(int x,int y) {
     const unsigned lightPath=unsigned(at)%unsigned(BI.lightPaths);
     const Wavelengths w=iterationWavelengths(lightPath);
     bidir::Config cfg=vcmConfig();
+    cfg.pairSeed=hash32(BI.seed*0x9e1271cbu ^ unsigned(BI.iteration)*0x27d4eb2fu ^ unsigned(at)*0xf1357ae5u);
     if(keyImages::enabled(1)) {
         const auto probes=keyImages::choose(x,y,1);
         cfg.externalDisk=probes.direct>0;
@@ -417,7 +431,10 @@ SG void vcmCameraPixel(int x,int y) {
     const bidir::PixelPos pp=bidir::pixelSample(rng,x,y);
     const V c=bidir::cameraSubpath(OptixTracer{},L,cam,rng,w,pp.x,pp.y,cfg,own,merger);
     addImage(BI.image,float(x),float(y),finite3(c));
-    if (BI.candStats && BI.tileMode) BI.candStats[CAND_STRIDE*(size_t(params.width*params.height)+size_t(at))+CS_W]+=fmaxf(0.f,luminance(finite3(merger.caustic)));
+    if (BI.candStats && BI.tileMode) {
+        const int slot=candidateSlot(x,y);
+        if(slot>=0) BI.candStats[CAND_STRIDE*(size_t(candidateSlots())+size_t(slot))+CS_W]+=fmaxf(0.f,luminance(finite3(merger.caustic)));
+    }
 }
 extern "C" __global__ void __raygen__vcmCamera() {
     const uint3 id=optixGetLaunchIndex();

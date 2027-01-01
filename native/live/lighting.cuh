@@ -49,11 +49,13 @@ SG V shadowRay(V o,V dir,float limit,float extra,Media medium,V bend,bool& cross
             if(entered || (turn && pane==0.f) || (!finite && dot3(bend,bend)>.5f)) return gray(0.f);
             return transmission*liveFog::shadow(medium.current,o,dir,limit+extra,finite);
         }
-        Surface s=unpack(h,o,dir);
+        const unsigned material=materialOf(h);
+        if(!transmissive(material) || material==LIQUID_DROP || (strict && dielectric(material)))
+            return gray(0.f);
+        Surface s=unpack<SurfaceRead::Transmission>(h,o,dir);
         // Drops, wet panes and frosted interfaces have no straight slab
         // connection. Their light belongs to the sampled walks.
-        if(!transmissive(s.material) || s.material==LIQUID_DROP || sampledBoundary(s) ||
-           (strict && dielectric(s.material))) return gray(0.f);
+        if(sampledBoundary(s)) return gray(0.f);
         crossed=true;
         float path=entered?h.t*fabsf(dot3(dir,entry))/fmaxf(fabsf(dot3(optical,entry)),1e-3f):h.t;
         // Inside the slab of a lamp connection the caller absorbs along the refracted path.

@@ -70,7 +70,7 @@ extern "C" __global__ void __raygen__cloudTransmission() {
     Layer c=cloudLayer(s);
     c.low=0.f;
     c.origin=vec((id.x+.5f)/tile.width,c.origin.y,(id.y+.5f)/tile.width);
-    const int perLayer=params.sky.detailed?8:3;
+    const int perLayer=cloud::budget(params.sky.detailed,params.sky.moon,params.camera[C_SUN+1]).steps;
     const float dl=1.f/(c.inv*tile.layers*perLayer*fmaxf(.001f,d.y));
     float tau=0.f;
     for(int l=tile.layers-1;l>=0;--l) {

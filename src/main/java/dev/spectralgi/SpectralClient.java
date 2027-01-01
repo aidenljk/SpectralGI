@@ -136,6 +136,7 @@ public final class SpectralClient {
     public static void atlasReady(SpriteAtlasTexture atlas, SpriteLoader.StitchResult layout) {
         finishRecording();
         forgetView();
+        DetailAtlas.live = null;
         PbrAtlas next = null, old;
         try { next = new PbrAtlas(layout); } catch (RuntimeException e) { LOG.warn("PBR atlas could not be built", e); }
         materials = new Materials(layout, next);
@@ -155,59 +156,68 @@ public final class SpectralClient {
     }
 
     // Animated sprites (lava, fire, kelp, sea lanterns, portals ...): as vanilla uploads a sprite's next frame into its
-    // atlas texture, the same pixels go into the traced atlas and its Java copy (snapshots, the entity atlas). Animated
+    // atlas texture, the same pixels go into the traced atlas, including its CPU snapshot source. Animated
     // blocks then move in the traced picture, and the traced cutout shapes are those vanilla rasterizes: the composite
     // is depth-tested against vanilla's terrain, where a kelp frond of another frame showed as dark texels.
     private static final java.util.IdentityHashMap<net.minecraft.client.texture.SpriteContents, int[]> animatedSprites = new java.util.IdentityHashMap<>();
     // While accumulating one static scene, keep only the last upload of each sprite.
     // The atlas used by snapshots stays in step with the one being traced.
     private static final java.util.IdentityHashMap<net.minecraft.client.texture.SpriteContents, ByteBuffer> frozenFrames = new java.util.IdentityHashMap<>();
-    private static ByteBuffer spriteStaging;
     private static final boolean animate = Settings.flag("animatedTextures", true);
 
     /** SpriteMixin: `contents` uploads the frame at (skipX, skipY) of images[0] to (x, y) of its atlas (render thread). */
     public static void spriteFrame(net.minecraft.client.texture.SpriteContents contents, int x, int y, int skipX, int skipY,
                                    net.minecraft.client.texture.NativeImage[] images) {
-        if (!animate || animatedSprites.isEmpty() || atlasDirty || atlasCopy == null) return;   // (a pending full upload reads this frame)
+        if (!animate || animatedSprites.isEmpty() || atlasDirty || tracedAtlasWidth == 0) return;
         int[] at = animatedSprites.get(contents);
         if (at == null || images == null || images.length == 0 || images[0] == null) return;
         if (!com.mojang.blaze3d.systems.RenderSystem.isOnRenderThread()) return;
         var image = images[0];
         int w = contents.getWidth(), h = contents.getHeight();
         if (x != at[0] || y != at[1] || image.getFormat() != net.minecraft.client.texture.NativeImage.Format.RGBA || skipX < 0 || skipY < 0
-                || skipX > image.getWidth() - w || skipY > image.getHeight() - h || x < 0 || y < 0 || x > atlasCopyW - w || y > atlasCopyH - h) return;
+                || skipX > image.getWidth() - w || skipY > image.getHeight() - h || x < 0 || y < 0
+                || x > tracedAtlasWidth - w || y > tracedAtlasHeight - h) return;
         long pixels = ((dev.spectralgi.mixin.ImageAccess)(Object)image).spectralgi$pointer();
         if (pixels == 0) return;
-        long row = 4L * w;
+        long row = 4L * w, stride = 4L * image.getWidth();
+        long first = pixels + skipY * stride + 4L * skipX;
         // Vanilla may issue a newer frame between leaving reference and the next trace.
         boolean defer = reference || frozenFrames.containsKey(contents);
-        if (!defer && (spriteStaging == null || spriteStaging.capacity() < row * h)) {
-            if (spriteStaging != null) MemoryUtil.memFree(spriteStaging);
-            spriteStaging = MemoryUtil.memAlloc(Math.toIntExact(row * h));
+        try {
+            if (!defer && image.getWidth() <= 32768 && (h - 1L) * stride + row <= Integer.MAX_VALUE) {
+                // A view, valid only for this callback. The renderer copies out the frame
+                // before returning, including the staging needed for asynchronous uploads.
+                int span = (int)((h - 1L) * stride + row);
+                applyFrame(x, y, w, h, image.getWidth(), MemoryUtil.memByteBuffer(first, span));
+                return;
+            }
+            // Reference accumulation owns a packed copy of the last frame of each sprite.
+            // Very wide sheets may also need packing to fit the direct buffer address range.
+            int bytes = Math.toIntExact(row * h);
+            ByteBuffer frame = defer ? frozenFrames.computeIfAbsent(contents, k -> ByteBuffer.allocateDirect(bytes))
+                                     : ByteBuffer.allocateDirect(bytes);
+            long staged = MemoryUtil.memAddress(frame);
+            if (stride == row) MemoryUtil.memCopy(first, staged, bytes);
+            else for (int r = 0; r < h; ++r) MemoryUtil.memCopy(first + r * stride, staged + r * row, row);
+            if (!defer) applyFrame(x, y, w, h, w, frame);
+        } finally {
+            java.lang.ref.Reference.reachabilityFence(image);
         }
-        ByteBuffer frame = defer ? frozenFrames.computeIfAbsent(contents, k -> ByteBuffer.allocateDirect(Math.toIntExact(row * h))) : spriteStaging;
-        long staged = MemoryUtil.memAddress(frame);
-        for (int r = 0; r < h; ++r)
-            MemoryUtil.memCopy(pixels + ((long)(skipY + r) * image.getWidth() + skipX) * 4L, staged + r * row, row);
-        if (!defer) applyFrame(x, y, w, h, frame);
     }
 
     private static void resumeFrames() {
         for (var saved : frozenFrames.entrySet()) {
             var sprite = saved.getKey();
             int[] at = animatedSprites.get(sprite);
-            if (at != null) applyFrame(at[0], at[1], sprite.getWidth(), sprite.getHeight(), saved.getValue());
+            if (at != null) applyFrame(at[0], at[1], sprite.getWidth(), sprite.getHeight(), sprite.getWidth(), saved.getValue());
         }
         frozenFrames.clear();
     }
 
-    private static void applyFrame(int x, int y, int w, int h, ByteBuffer frame) {
-        long staged = MemoryUtil.memAddress(frame), copy = MemoryUtil.memAddress(atlasCopy), row = 4L * w;
-        for (int r = 0; r < h; ++r)
-            MemoryUtil.memCopy(staged + r * row, copy + ((long)(y + r) * atlasCopyW + x) * 4L, row);
+    private static void applyFrame(int x, int y, int w, int h, int stride, ByteBuffer frame) {
         if (!initialized || failed) return;
         try {
-            NativeBridge.atlasRegion(x, y, w, h, frame);
+            NativeBridge.atlasFrame(x, y, w, h, stride, frame);
         } catch (RuntimeException | LinkageError e) {
             animatedSprites.clear();
             LOG.warn("Animated textures are off: the renderer did not take a sprite frame", e);
@@ -336,7 +346,7 @@ public final class SpectralClient {
             if (!reference && !frozenFrames.isEmpty()) resumeFrames();
             SunTexture.ensure(client);
             Scene.setRenderDistance(client.options.getClampedViewDistance());
-            Scene.sync(camera.getBlockPos());
+            Scene.sync(camera,client.getFramebuffer().viewportHeight,projection);
             Scene.fillSecondary(client, camera.getBlockPos());
             Scene.syncHorizon(client.world, camera.getBlockPos());
             // The director releases its sampling override at the end of
@@ -428,7 +438,7 @@ public final class SpectralClient {
             Presenter.Fog fog = null;
             if (fogged && !nativeFog)
                 fog = new Presenter.Fog(fade, new Matrix4f(projection).mul(view).invert(), lens);
-            presenter.composite(projection.m22(), projection.m32(), fog, daylight);
+            presenter.composite(client, camera, projection, view, fog, daylight);
             if (ready) GraphicsBridge.packs.presented();
             else ++continuedFrames;
             lastPresented = image;
@@ -475,8 +485,8 @@ public final class SpectralClient {
         return view == null ? 0 : view.exposure();
     }
 
-    static ByteBuffer atlasCopy, specCopy, normalCopy;
-    static int atlasCopyW, atlasCopyH;
+    static boolean materialMaps;
+    static int tracedAtlasWidth, tracedAtlasHeight;
     private static boolean photoDown, recordDown;
 
     /** Tracing on / off (F8 does the same; the promo capture uses it for the vanilla "RTX OFF" frames). */
@@ -595,34 +605,35 @@ public final class SpectralClient {
         int old = glGetInteger(GL_TEXTURE_BINDING_2D), pack = glGetInteger(GL_PIXEL_PACK_BUFFER_BINDING);
         int align = glGetInteger(GL_PACK_ALIGNMENT), row = glGetInteger(GL_PACK_ROW_LENGTH);
         int rows = glGetInteger(GL_PACK_SKIP_ROWS), pixels = glGetInteger(GL_PACK_SKIP_PIXELS);
-        ByteBuffer rgba = MemoryUtil.memAlloc(Math.multiplyExact(Math.multiplyExact(atlasWidth, atlasHeight), 4));
+        // Native staging copies and material generation consume this synchronously.
+        // Release it before publishing the material slabs, even if a pack fails.
+        ByteBuffer rgba = MemoryUtil.memAlloc(EntityAtlas.blockRgbaBytes(atlasWidth, atlasHeight));
         try {
             glBindTexture(GL_TEXTURE_2D, blockAtlas.getGlId());
             glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
             glPixelStorei(GL_PACK_ALIGNMENT, 1); glPixelStorei(GL_PACK_ROW_LENGTH, 0);
             glPixelStorei(GL_PACK_SKIP_ROWS, 0); glPixelStorei(GL_PACK_SKIP_PIXELS, 0);
             glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-            NativeBridge.atlas(atlasWidth, atlasHeight, rgba);
-            NativeBridge.atlasRows(0);
+            PbrAtlas p;
+            synchronized (SpectralClient.class) { p = pbr; }
+            DetailAtlas pool = p != null && p.width() == atlasWidth && p.height() == atlasHeight ? p.detail : null;
+            DetailAtlas.live = null;
+            int reserve = LiveEntities.reserved(atlasWidth, atlasHeight) + (pool == null ? 0 : pool.rows());
+            NativeBridge.atlasReserved(atlasWidth, atlasHeight, reserve, rgba);
             LiveEntities.atlasReset();
             synchronized (SpectralClient.class) {
-                atlasCopy = ByteBuffer.allocateDirect(rgba.capacity()).order(java.nio.ByteOrder.nativeOrder());
-                atlasCopy.put(rgba.duplicate().clear()).flip();
-                atlasCopyW = atlasWidth; atlasCopyH = atlasHeight;
-                specCopy = normalCopy = null; // resource reload without material maps
+                tracedAtlasWidth = atlasWidth; tracedAtlasHeight = atlasHeight;
+                materialMaps = false;
             }
-            PbrAtlas p;
-            synchronized (SpectralClient.class) { p = pbr; pbr = null; }
+            synchronized (SpectralClient.class) { if (p == pbr) pbr = null; }
             if (p != null) try {
                 if (p.width() == atlasWidth && p.height() == atlasHeight) {
                     p.generate(rgba);
-                    NativeBridge.pbrAtlas(atlasWidth, atlasHeight, p.spec(), p.normal());
-                    synchronized (SpectralClient.class) {
-                        specCopy = ByteBuffer.allocateDirect(p.spec().capacity()).order(java.nio.ByteOrder.nativeOrder());
-                        specCopy.put(p.spec().duplicate().clear()).flip();
-                        normalCopy = ByteBuffer.allocateDirect(p.normal().capacity()).order(java.nio.ByteOrder.nativeOrder());
-                        normalCopy.put(p.normal().duplicate().clear()).flip();
-                    }
+                    MemoryUtil.memFree(rgba);
+                    rgba = null;
+                    p.upload();
+                    DetailAtlas.live = pool;
+                    synchronized (SpectralClient.class) { materialMaps = true; }
                     LOG.info("PBR atlas: {} sprites with resource-pack _s/_n, {} generated from the material database",
                              PbrAtlas.packSprites, PbrAtlas.generatedSprites);
                 }
@@ -631,7 +642,7 @@ public final class SpectralClient {
             } finally { p.free(); }
             atlasDirty = false;
         } finally {
-            MemoryUtil.memFree(rgba);
+            if (rgba != null) MemoryUtil.memFree(rgba);
             glPixelStorei(GL_PACK_ALIGNMENT, align); glPixelStorei(GL_PACK_ROW_LENGTH, row);
             glPixelStorei(GL_PACK_SKIP_ROWS, rows); glPixelStorei(GL_PACK_SKIP_PIXELS, pixels);
             glBindBuffer(GL_PIXEL_PACK_BUFFER, pack);
@@ -695,6 +706,14 @@ public final class SpectralClient {
             try { farField.close(); presenter.close(); } finally { NativeBridge.close(); }
         }
         Scene.dispose();
+        DetailAtlas.live = null;
+        synchronized (SpectralClient.class) {
+            tracedAtlasWidth = tracedAtlasHeight = 0;
+            materialMaps = false;
+            if (pbr != null) { pbr.free(); pbr = null; }
+        }
+        animatedSprites.clear();
+        frozenFrames.clear();
         initialized = false;
         forgetView();
         GraphicsBridge.packs.reset();

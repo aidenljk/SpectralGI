@@ -97,10 +97,26 @@ def main():
                 if not (resources/"native/windows-x86_64"/filename).is_file():
                     raise RuntimeError("Build native resource first: " + filename)
         with ZipFile(work/"dev.jar", "w", ZIP_DEFLATED) as z:
+            native = resources/"native/windows-x86_64"
+            index = []
             for folder in (classes, resources):
                 for f in sorted(folder.rglob("*")):
                     if f.is_file():
-                        z.write(f, f.relative_to(folder).as_posix())
+                        entry = f.relative_to(folder).as_posix()
+                        if f.parent == native and f.suffix in (".dll", ".sgm"):
+                            # Hash the exact bytes written to the jar. On warm starts the
+                            # loader hashes each cached file once, without inflating a
+                            # second copy from the jar. Old and unpacked builds still work.
+                            digest = hashlib.sha256()
+                            with f.open("rb") as src, z.open(entry, "w") as dst:
+                                while block := src.read(1 << 20):
+                                    digest.update(block)
+                                    dst.write(block)
+                            index.append(f"{f.name}={digest.hexdigest()}\n")
+                        else:
+                            z.write(f, entry)
+            if index:
+                z.writestr("native/windows-x86_64/cache.properties", "".join(index).encode("ascii"))
         remap(work/"dev.jar", work/"prod.jar", "yarn", "named", "intermediary", [named, *libraries])
         output.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(work/"prod.jar", output)

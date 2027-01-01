@@ -1,0 +1,3 @@
+zenith|18000|tp @s 958.5 346 842.5 0 -90;weather clear 20000;gamerule randomTickSpeed 0|8
+edge|18000|tp @s 958.5 346 842.5 0 -68|4
+nightfall|14200|tp @s 958.5 171 842.5 -90 -9|4

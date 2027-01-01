@@ -419,6 +419,64 @@ and the first quarter is 6. A new moon obscures stars without emitting a
 direct beam. Leave the option off for a uniform legacy disc. Older scene
 files keep that behaviour.
 
+### Angular size and exposure
+
+The game defaults to 3.2° in a fresh configuration. At 1920 × 1080 with
+70° vertical field of view the centred disc spans 43.08 px (1457.82 px²,
+0.0703% of the frame). In a view through the garden gate this leaves
+space between the moon and the lintel. Select 5.72° for a 77.06 px disc
+(4663.29 px²), close to the width of the vanilla full moon. We measured
+a 78 × 78 px square core on the centred vanilla sprite above one quarter
+of its peak contrast against the sky.
+An explicit setting or saved camera wins. A missing diameter in an old
+record keeps the original 0.5200997° cone. Game settings, the film script,
+`--moon-diameter` and `Environment.moonDiameter` accept 0.1° to 6.5°.
+
+Select 0.52° to approximate the
+[half-degree diameter seen from Earth](https://science.nasa.gov/mission/hubble/multimedia/hubble-glossary/).
+A uniform angular cone with
+diameter d in radians covers 4π sin²(d/4) steradians. At 0.52° this is
+6.4692 × 10⁻⁵ sr, or 0.2124 square degrees, about 0.00103% of the
+hemisphere. The contrast with
+the horizon can make the Moon [look larger](https://science.nasa.gov/solar-system/moon/the-moon-illusion-why-does-the-moon-look-so-big-sometimes/).
+The renderer keeps the same angle at every altitude.
+
+For a centred disc on a perspective camera with H rows and vertical field
+of view F, the diameter in pixels is H tan(d/2) / tan(F/2). At 1920 × 1080
+and 70° the 0.52° option gives 7.00 px (38.48 square pixels, 0.00186% of this frame).
+At 1.25° it is 16.83 px (222.35 square pixels). At 3840 × 2160 the
+diameters double and the areas quadruple. The angle and solid angle
+stay fixed. The setting tooltip reports the centred projection at
+the most recent game field of view and current display height.
+
+These figures describe the geometric footprint before sampling, lens
+blur and bloom. Perspective stretches off-axis discs. For a separation
+a from the optical axis, the entire ellipse occupies the centred area
+times (1 − sin²(a) / cos²(d/2))⁻³ᐟ², provided the cone is in front of
+the camera. The [AngularDisc API](../src/main/java/dev/spectralgi/api/AngularDisc.java)
+returns this full area, including any part outside the frame.
+
+The light look uses a shorter exposure on a directly visible lunar disc
+and an intermediate one for bloom. Its clear-sky reference follows the
+illuminated fraction, angle and altitude. Long lenses reveal the terrain.
+Small discs remain bright in wide shots. The exposure target follows the
+diameter as a fraction of frame height. Its midpoint is about 1.76% of
+that height (19 lines at 1080p, 38 at 4K). At about 4% the display
+keeps enough headroom for the contrast between the maria and the
+highlands. The reflected highlight retains a separate, wider transition.
+Changing the output size alone
+leaves the target unchanged. The projection uses the current view
+and honours the recorded diameter. The film pipeline allows for the
+lens aperture and reconstruction filter. A custom Sky stage affects the
+background independently. A new moon, uniform profile, underwater camera,
+zero highlight roll-off or custom Key, Illuminant, Sensor or Post stage
+bypasses the local exposure adjustment.
+Exposure votes, reflections and linear EXRs are unchanged. For scientific
+work use the linear film. A bare RGB image without the surface guides
+has no way to distinguish a bright foreground source crossing the disc.
+
+### Lunar radiance
+
 * [LunarData.java](../tools/spectrum/LunarData.java) uses the LROC colour
   mosaic and LOLA elevation grid from [NASA's CGI Moon Kit](https://science.nasa.gov/svs/cgi-moon-kit/).
   Height contours are swept from the observer and the Sun independently.
@@ -498,7 +556,7 @@ g++ -O3 -std=c++17 -pthread tests/reference/sky_walk.cpp -o "$out/sky_walk.exe"
 Push-Location $out
 try {
     & ./sky_walk.exe 4194304 9 68061 bands.txt | Out-File -Encoding utf8 reference.csv
-    java --enable-native-access=ALL-UNNAMED -cp "$root/build/libs/spectralgi-0.5.0.jar" '-Dprobes=true' "$root/tests/SolarSpectrumTest.java" | Out-File -Encoding utf8 probes.log
+    java --enable-native-access=ALL-UNNAMED -cp "$root/build/libs/spectralgi-0.6.0.jar" '-Dprobes=true' "$root/tests/SolarSpectrumTest.java" | Out-File -Encoding utf8 probes.log
     python "$root/tests/reference/compare_sky.py" reference.csv probes.log
     python "$root/tests/reference/solar_rgb.py" $out white.txt
     & ./sky_walk.exe 1048576 12 172937 white.txt 0 | Out-File -Encoding utf8 zenith.csv

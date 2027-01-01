@@ -22,6 +22,17 @@ SG int tileOfPixel(int x,int y) { return (y/ADAPT_TILE)*BI.tilesX+x/ADAPT_TILE; 
 SG int pixelMode(int x,int y) { return BI.tileMode?int(BI.tileMode[tileOfPixel(x,y)]):1; }
 
 #include "adaptive_moments.cuh"
+#include "adaptive_probes.h"
+
+SG int candidateSlots() {
+    return params.width*adaptiveProbes::rows(params.height,BI.probeShift);
+}
+SG int candidateSlot(int x,int y) {
+    return adaptiveProbes::index(x,y,params.width,params.height,BI.probeShift,BI.seed);
+}
+SG int candidateSlot(int at) {
+    return BI.probeShift?candidateSlot(at%params.width,at/params.width):at;
+}
 
 // A reconnecting sample has no final colour until the neighbouring splats
 // arrive. Record the complete estimate once. Adding the own part first
@@ -38,10 +49,13 @@ SG void recordPtEstimate(int at,int tile,V c) {
         F4& q=BI.sumSq[at]; q.x+=c.x*c.x; q.y+=c.y*c.y; q.z+=c.z*c.z; q.w+=1.f;
     }
     if(BI.candStats) {
-        candAdd(BI.candStats+CAND_STRIDE*size_t(at),c);
+        const int slot=candidateSlot(at);
+        if(slot<0) return;
+        candAdd(BI.candStats+CAND_STRIDE*size_t(slot),c);
         if(BI.tileMoments) {
             float* t=BI.tileMoments+ADAPT_MOMENTS*(2*size_t(tile));
-            atomicAdd(t,luminance(c)); atomicAdd(t+1,1.f);
+            const float span=BI.probeShift?float(adaptiveProbes::span(at/params.width,params.height,BI.probeShift)):1.f;
+            atomicAdd(t,span*luminance(c)); atomicAdd(t+1,span);
         }
     }
 }

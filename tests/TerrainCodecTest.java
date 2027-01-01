@@ -60,6 +60,35 @@ public final class TerrainCodecTest {
         System.out.println("PASS signed faces, slope, biome tint, water media and alpha");
     }
 
+    static void leafPanels() {
+        int id=dev.spectralgi.api.LeafOptics.OAK.apply(0x4a000104);
+        int[][] unit={{0,0,0},{0,0,1},{1,0,1},{1,0,0}};
+        for (int shape=0;shape<6;shape++) for(int turn=0;turn<4;turn++) for(int side:new int[]{1,-1}) {
+            ByteBuffer a=mem(128),b=mem(80);
+            for(int k=0;k<4;k++) {
+                int[] p=unit[(turn+side*k)&3];
+                int x=p[0]*32768,y=0,z=p[2]*32768;
+                if(shape==1) y=x/4;
+                if(shape==2) x/=2;
+                if(shape==3) y=8192;
+                if(shape==4) y=z/4-x/8;
+                if(shape==5) { y=x; x=0; }
+                vertex(a,b,x,y,z,p[0]*1024,p[2]*1024,-1);
+            }
+            int expected=shape==0 || shape==5?id:id|512;
+            TerrainCodec.Atlas lookup=(u,v,fallback)->id;
+            byte[] vanilla=TerrainCodec.vanilla(a.flip(),1,32,0,16,12,4,lookup);
+            byte[] sodium=TerrainCodec.compact(b.flip(),4,lookup);
+            check(Arrays.equals(vanilla,sodium),"inconsistent leaf flags");
+            int m=ByteBuffer.wrap(vanilla).order(ByteOrder.nativeOrder()).getInt(96);
+            check(m==expected && dev.spectralgi.api.LeafOptics.attached(m|1024)==dev.spectralgi.api.LeafOptics.OAK,
+                    "leaf geometry or optical identity lost");
+            check(dev.spectralgi.api.LeafOptics.NONE.apply(m|1024)==((expected & 0xff00ffff)|1024),
+                    "clearing the profile changed geometry");
+        }
+        System.out.println("PASS transformed foliage, both windings, both terrain layouts");
+    }
+
     static void codec() {
         Random random=new Random(712);
         int n=3333;
@@ -110,6 +139,7 @@ public final class TerrainCodecTest {
         return quads;
     }
     public static void main(String[] args) throws Exception {
+        leafPanels();
         codec();
         colors();
         for(String dir:args) {

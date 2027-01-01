@@ -1,3 +1,38 @@
+# SpectralGI 0.6.0
+
+[Download](https://spectralgi.logicneko.com/#download) · [Player manual](docs/manual.md) · [中文手册](docs/manual.zh-CN.md)
+
+Install `spectralgi-0.6.0.jar` in the Fabric instance and move any older
+SpectralGI jar out of `mods`. Keep 0.6.0 with new captures that use custom
+material detail, vertex normals or a larger lunar diameter.
+
+* [High-resolution packs](docs/materials.md#large-block-packs) can keep a compact
+  base image and promote nearby material sets within a fixed pool. The renderer
+  shares repeated panels, preserves non-cube leaf geometry and uses normals
+  authored by the pack. [Animated blocks](docs/testing.md#cost-of-updating-animated-blocks)
+  update the colour pages without resending unchanged LabPBR maps.
+* [Adaptive photos](docs/water.md#choosing-a-photo-estimator) choose guided camera
+  paths for water views and sunlit leaf canopies. The full estimator
+  selection remains available.
+* [Live water](docs/transport-validation.md) concentrates a fixed number of
+  sunlight samples near the camera when close to water at high sun. Glass
+  shadows and transmitted photons can skip unrelated surface attributes.
+* [The Moon](docs/daylight.md#angular-size-and-exposure) defaults to 3.2°
+  in a fresh configuration. Choose 5.72° to match the width of the original
+  sprite, or 0.52° for a view from Earth. Total moonlight stays independent
+  of disc size. Existing captures and explicit settings keep their angles.
+* [RGB export](docs/reconstruction.md#export-nonnegative-linear-rgb) writes a
+  nonnegative scene-linear view after denoising and weather. Native film and
+  checkpoints retain signed values. The converter accepts existing captures.
+* [Extension API 3](docs/extensions.md#author-a-material-once) adds material
+  instances and a vertex normal API. [Kiln](examples/kiln/README.md) builds
+  two independent Fabric extensions. [Evening Ginkgo](examples/ginkgo/README.md)
+  includes a tree generator, supported fan leaves at four texture sizes,
+  a [rotatable tree study](examples/ginkgo/README.md#follow-a-leaf-to-its-trunk)
+  and examples for cloud placement, lamp power and highlight control.
+* [Inspect a pack](tools/materials/README.md#inspect-a-resource-pack-before-loading-a-world)
+  to estimate texture storage and check custom leaf models before starting the game.
+
 # SpectralGI 0.5.0
 
 [Download](https://spectralgi.logicneko.com/#download) · [Player manual](docs/manual.md) · [中文手册](docs/manual.zh-CN.md)

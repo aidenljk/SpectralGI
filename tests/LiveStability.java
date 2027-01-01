@@ -17,7 +17,9 @@ public final class LiveStability {
     private final int[] size;
     private final float gain;
     private final int medium;
-    private static final int FLAGS = 15 | NativeBridge.SPECTRAL_WALK | NativeBridge.SPECTRAL_BALANCED;
+    private static final int FLAGS = Integer.getInteger("flags",15 | NativeBridge.SPECTRAL_WALK | NativeBridge.SPECTRAL_BALANCED);
+    private static final int BOUNCES = Integer.getInteger("bounces",12);
+    private static final int GRID = Integer.getInteger("grid",320);
 
     private LiveStability(SceneSnapshot scene, int width, int mode) {
         this.width = width;
@@ -30,6 +32,41 @@ public final class LiveStability {
         buffer = ByteBuffer.allocateDirect(12 * width * height).order(ByteOrder.nativeOrder());
         size = mode < 0 ? new int[]{width, height} : NativeBridge.dlss(width, height, mode);
         if (size == null) throw new IllegalStateException("Requested reconstruction unavailable");
+    }
+
+    // Average log brightness over each block and measure its variance
+    // across a fixed view. Include partial border blocks in proportion
+    // to their pixel count. The second moment includes slow drift.
+    static final class Stability {
+        final int width,height,side;
+        final double[] mean;
+        double energy;
+        int n;
+        Stability(int w,int h,int k) {
+            width=w; height=h; side=k;
+            mean=new double[((w+k-1)/k)*((h+k-1)/k)];
+        }
+        void add(float[] pixels) {
+            double inv=1./++n;
+            int cell=0;
+            for(int y=0;y<height;y+=side) for(int x=0;x<width;x+=side) {
+                int xmax=Math.min(x+side,width),ymax=Math.min(y+side,height);
+                int count=(xmax-x)*(ymax-y);
+                double v=0;
+                if(side==1) v=pixels[y*width+x];
+                else {
+                    for(int r=y;r<ymax;r++) for(int i=x;i<xmax;i++) v+=pixels[r*width+i];
+                    v/=count;
+                }
+                double delta=v-mean[cell];
+                mean[cell]+=inv*delta;
+                energy+=count*delta*(v-mean[cell++]);
+            }
+        }
+        double variance() {
+            if(n<2) throw new IllegalStateException();
+            return energy/(width*(double)height*(n-1));
+        }
     }
 
     private static final class Change {
@@ -113,18 +150,52 @@ public final class LiveStability {
         }
     }
 
-    private void measure(int frames) {
+    // Diagnostic output only. Keep bottom row first, just like the
+    // reconstructed HDR input. No clamping or display grade after log.
+    static void saveMean(Path path,double[] mean) throws java.io.IOException {
+        ByteBuffer raw=ByteBuffer.allocate(65536).order(ByteOrder.LITTLE_ENDIAN);
+        try(var file=java.nio.channels.FileChannel.open(path,java.nio.file.StandardOpenOption.CREATE_NEW,
+                                                       java.nio.file.StandardOpenOption.WRITE)) {
+            for(int base=0;base<mean.length;) {
+                raw.clear();
+                while(base<mean.length && raw.hasRemaining()) raw.putFloat((float)mean[base++]);
+                raw.flip();
+                while(raw.hasRemaining()) file.write(raw);
+            }
+        }
+    }
+
+    private void measure(int frames) throws java.io.IOException {
         float[] view = camera.clone(), previous = camera.clone();
         float[] current = new float[width*height], last = new float[width*height];
+        var stable=new Stability[]{new Stability(width,height,1),new Stability(width,height,16)};
         var still = new Change();
         var turn = new Change();
+        boolean series=Boolean.getBoolean("series");
+        String crossFile=System.getProperty("changeFile");
+        float[] crossing=crossFile==null?null:new float[width*height];
         for (int frame = -96; frame <= frames*2; ++frame) {
             boolean moving = frame > frames;
             if (moving) rotate(view,.125*Math.sin(2*Math.PI*(frame-frames)/frames));
-            NativeBridge.renderAt(0,size[0],size[1],view,FLAGS,12,320,medium);
+            NativeBridge.renderAt(0,size[0],size[1],view,FLAGS,BOUNCES,GRID,medium);
             if (frame<0) continue;
             read(current);
-            if (frame>0) compare(moving ? turn : still,view,previous,current,last,moving);
+            if (frame>0 && !moving) for(var h:stable) h.add(current);
+            if (frame>0) {
+                var s=moving?turn:still;
+                double sq=s.square,mean=s.sum;
+                long n=s.count,j=s.jumps,b=s.bright;
+                compare(s,view,previous,current,last,moving);
+                if(series) System.out.printf(Locale.ROOT,"DELTA %d %s %d %.9g %.9g %d %d%n",
+                        frame,moving?"turn":"still",s.count-n,(s.sum-mean)/(s.count-n),
+                        Math.sqrt((s.square-sq)/(s.count-n)),s.jumps-j,s.bright-b);
+                if(!moving && crossing!=null) {
+                    for(int i=0;i<last.length;i++) {
+                        float d=last[i]-current[i];
+                        crossing[i]+=d*d;
+                    }
+                }
+            }
             var swap = previous;
             previous = view;
             view = swap;
@@ -134,6 +205,17 @@ public final class LiveStability {
         }
         System.out.printf(Locale.ROOT,"%d x %d -> %d x %d, %d lights, gain %.4f%n",
                 size[0],size[1],width,height,NativeBridge.lightCount(),gain);
+        System.out.printf(Locale.ROOT,"Flags %d bounces %d grid %d frames %d DLSS %b%n",
+                FLAGS,BOUNCES,GRID,frames,NativeBridge.dlssActive());
+        for(var h:stable) System.out.printf(Locale.ROOT,"Fixed %d variance %.9g rms %.7f%n",
+                h.side,h.variance(),Math.sqrt(h.variance()));
+        if(crossing!=null) {
+            double[] power=new double[crossing.length];
+            for(int i=0;i<power.length;i++) power[i]=crossing[i]/frames;
+            saveMean(Path.of(crossFile),power);
+        }
+        String meanFile=System.getProperty("meanFile");
+        if(meanFile!=null) saveMean(Path.of(meanFile),stable[0].mean);
         still.report("Still");
         turn.report("Turn");
     }
@@ -143,6 +225,8 @@ public final class LiveStability {
         int width = Integer.getInteger("width",960);
         int frames = Integer.getInteger("frames",96);
         int mode = Integer.getInteger("mode",2);
+        if(BOUNCES<1 || BOUNCES>32 || GRID<0 || GRID>2048)
+            throw new IllegalArgumentException("Use 1..32 bounces and a 0..2048 photon grid");
         if (width < 128 || width > 4096 || width%16 != 0 || frames < 8 || frames > 4096 || mode < -1 || mode > 3)
             throw new IllegalArgumentException("Use a multiple of 16 from 128 to 4096, 8..4096 frames and mode -1..3");
         var scene = SceneSnapshot.load(Path.of(args[0]));

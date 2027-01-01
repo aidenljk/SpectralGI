@@ -81,6 +81,92 @@ __device__ V sourceColor(const DisplayArgs& a,int x,int y,float& alpha) {
     alpha=a.albedo[at].w;
     return finitePost(color3(a.denoised[at]));
 }
+// Only an existing bright, directly visible sky sample is eligible. Recover
+// the gain removed by reconstructionInput from the same terrain, cloud
+// transmission and subpixel aperture as backdrop::disc. A ratio, never an
+// additive replacement: dark limbs and foreground silhouettes stay dark.
+static __device__ __noinline__ V lunarPixel(const DisplayArgs& a,int x,int y,V c,bool glow) {
+    const auto& m=a.moon;
+    const int rx=min(a.width-1,int((x+.5f)*a.width/float(a.outW)));
+    const int ry=min(a.height-1,int((y+.5f)*a.height/float(a.outH)));
+    const float e=exposureOf(a);
+    if(!(luminance(c)*e>.065f && e*m.region.reference>m.region.target)) return c;
+    const V d=rayDirectionSized(m.camera,x+.5f,y+.5f,a.outW,a.outH);
+    const float mask=lunar::weight(m.region,d);
+    if(!(mask>0.f)) return c;
+    // The depth plane is point sampled. RR pixels on a silhouette can
+    // still contain a very bright fraction of the sky next to that point.
+    // Only admit such edges when the signal has the colour of the beam.
+    if(a.compositeDepth[ry*a.width+rx]<raster::skyThreshold) {
+        const V key=color3(*m.key);
+        if(!(maximum(c)*e>1.f && maximum(key)>0.f)) return c;
+        const V diff=c*(1.f/maximum(c))-key*(1.f/maximum(key));
+        if(dot3(diff,diff)>.025f) return c;
+        bool edge=false;
+        for(int j=max(0,ry-1);j<=min(a.height-1,ry+1);++j)
+            for(int i=max(0,rx-1);i<=min(a.width-1,rx+1);++i)
+                if(a.compositeDepth[j*a.width+i]>=raster::skyThreshold) edge=true;
+        if(!edge) return c;
+    }
+    // Outside the beam and the reconstruction filter there is no
+    // clipped disc signal to recover. Only the smooth toe applies.
+    if(mask<1.f)
+        return lunar::bracket(m.region,c,e,a.rolloff,1.f,glow,mask);
+    const float om=lunar::aperture(m.disc.axis.w);
+    const float footprint=m.camera[12]*(1.f/a.outH+m.camera[13]/a.outW);
+    const auto sample=backdrop::moonBeam(m.shadow,read3(m.camera),d,footprint);
+    const float peak=maximum(color3(*m.key))*e/(2.f*PI*om);
+    // A resolved topographic texel needs the same single sample as
+    // the backdrop. Avoid 36 redundant probes at high magnification.
+    const float r=m.region.radius;
+    const V delta=d-m.region.axis;
+    if(r>MOON_SIDE*footprint && !sample.resample &&
+       dot3(delta,delta)<(r-footprint)*(r-footprint)) {
+        const float b=peak*sample.eval(m.shadow,m.disc,d);
+        const float recovery=b/fmaxf(64.f,maximum(c)*e);
+        return lunar::bracket(m.region,c,e,a.rolloff,fmaxf(1.f,recovery),glow,mask);
+    }
+    float original=0.f,limited=0.f;
+    constexpr int side=6;
+    #pragma unroll 1
+    for(int i=0;i<side*side;++i) {
+        const V ray=rayDirectionSized(m.camera,x+(i%side+.5f)/side,y+(i/side+.5f)/side,a.outW,a.outH);
+        if(!lunar::occulted(m.disc,ray)) continue;
+        const float b=peak*sample.eval(m.shadow,m.disc,ray);
+        original+=b;
+        limited+=fminf(b,64.f);
+    }
+    // A neighbouring pixel can contain only a lit cloud. Its smooth
+    // exposure must continue all the way to the illuminated limb.
+    const float recovered=original/fmaxf(limited,maximum(c)*e*(side*side));
+    return lunar::bracket(m.region,c,e,a.rolloff,fmaxf(1.f,recovered),glow,mask);
+}
+// Develop the measured water highlight separately from the light on
+// its neighbours. The walk stores the visible part of the lunar beam
+// in the otherwise unused fourth component of the RGB sum. It never
+// enters the linear image, light meter, RR or denoising guides.
+static __device__ __noinline__ V lunarGlint(const DisplayArgs& a,int x,int y,V c,bool glow) {
+    const auto& m=a.moon;
+    const float exposure=exposureOf(a);
+    if(!(luminance(c)*exposure>.065f && exposure*m.reflected.reference>m.reflected.target)) return c;
+    const float fx=(x+.5f)*a.width/float(a.outW)-.5f,fy=(y+.5f)*a.height/float(a.outH)-.5f;
+    const int ix=int(floorf(fx)),iy=int(floorf(fy));
+    const float u=fx-ix,v=fy-iy;
+    // A guide fraction, never the noisy radiance itself. Reuse the colour
+    // already reconstructed by the display path. Keep foreground lights
+    // separate, even in pixels where the pool also receives a lamp.
+    float glint=0.f,all=0.f;
+    #pragma unroll
+    for(int i=0;i<4;++i) {
+        const int rx=max(0,min(a.width-1,ix+(i&1))),ry=max(0,min(a.height-1,iy+(i>>1)));
+        const F4 s=m.returns[ry*a.width+rx];
+        const float w=(i&1?u:1.f-u)*(i&2?v:1.f-v);
+        glint+=w*s.w;
+        all+=w*luminance(color3(s));
+    }
+    if(!(glint>0.f && all>0.f)) return c;
+    return lunar::reflection(m.reflected,c,exposure,a.rolloff,glint/all,glow);
+}
 // Pyramid levels are float4 (16-byte loads; w unused).
 __device__ V texel4(const float4* img,int at) { const float4 v=img[at]; return vec(v.x,v.y,v.z); }
 __device__ V bilinear4(const float4* img,int w,int h,float fx,float fy) {
@@ -295,11 +381,13 @@ template<bool grade> __device__ __forceinline__ void displayPixels(const Display
     const int x=blockIdx.x*blockDim.x+threadIdx.x, y=blockIdx.y*blockDim.y+threadIdx.y;
     const bool inside=x<a.outW && y<a.outH;
     float alpha=0.f;
-    const V c=inside?sourceColor(a,x,y,alpha):gray(0.f);
+    V c=inside?sourceColor(a,x,y,alpha):gray(0.f);
     // Exposure follows the reconstructed image (sparse 1/16 subset, centre weighted).
     // Reconstructed sky/leaf mixtures do not have the albedo of either surface.
     if(inside && a.histogram && !(x&3) && !(y&3)) vote(a,x,y,c,alpha);
     if(!inside) return;
+    if(lunar::inFrame(a.moon.region,x,y)) c=lunarPixel(a,x,y,c,false);
+    if(a.moon.returns && luminance(c)*exposureOf(a)>.065f) c=lunarGlint(a,x,y,c,false);
     const int at=y*a.outW+x;
     const float mean=a.exposureState?a.exposureState[1]:0.f;   // metered mean luminance (exposure pass)
     const float night=lookNightScene(mean,a.look.night);
@@ -332,13 +420,15 @@ template<bool grade> __device__ __forceinline__ void displayPixels(const Display
     }
 }
 
-extern "C" __global__ void display(DisplayArgs a) { displayPixels<false>(a); }
-extern "C" __global__ void displayGraded(DisplayArgs a) { displayPixels<true>(a); }
+// The lens and lunar helpers take a shared read-only block. Keep its
+// address in launch parameter space across the out-of-line calls.
+extern "C" __global__ void display(const __grid_constant__ DisplayArgs a) { displayPixels<false>(a); }
+extern "C" __global__ void displayGraded(const __grid_constant__ DisplayArgs a) { displayPixels<true>(a); }
 
 // ---------------------------------------------------------------- Bloom pyramid (light look)
 // Level 0 (half display size): the part of each pixel above the bloom threshold (display-relative, 2x2 box).
 // any: set when some pixel is above it (warp-aggregated); the later passes do nothing without it.
-extern "C" __global__ void bloomSource(DisplayArgs a,float4* dst,int dw,int dh,unsigned* any) {
+extern "C" __global__ void bloomSource(const __grid_constant__ DisplayArgs a,float4* dst,int dw,int dh,unsigned* any) {
     const int x=blockIdx.x*blockDim.x+threadIdx.x, y=blockIdx.y*blockDim.y+threadIdx.y;
     const bool inside=x<dw && y<dh;
     V sum=gray(0.f);
@@ -347,7 +437,10 @@ extern "C" __global__ void bloomSource(DisplayArgs a,float4* dst,int dw,int dh,u
         for(int k=0;k<4;++k) {
             const int sx=min(a.outW-1,2*x+(k&1)), sy=min(a.outH-1,2*y+(k>>1));
             float alpha;
-            const V c=sourceColor(a,sx,sy,alpha)*e;
+            V sample=sourceColor(a,sx,sy,alpha);
+            if(lunar::inFrame(a.moon.region,sx,sy)) sample=lunarPixel(a,sx,sy,sample,true);
+            if(a.moon.returns && luminance(sample)*e>.065f) sample=lunarGlint(a,sx,sy,sample,true);
+            const V c=sample*e;
             sum=sum+lookExcess(c,LOOK_SKY_THRESHOLD+(LOOK_BLOOM_THRESHOLD-LOOK_SKY_THRESHOLD)*sat(alpha),a.rolloff);
         }
         dst[y*dw+x]=make_float4(sum.x*.25f,sum.y*.25f,sum.z*.25f,0.f);

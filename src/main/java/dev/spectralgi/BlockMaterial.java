@@ -21,6 +21,7 @@ public final class BlockMaterial {
     }
 
     static int sprite(int kind, boolean emits, int diffusion, int finish, Pigment pigment, LeafOptics leaf) {
+        if (kind == 0 && !emits && leaf != LeafOptics.NONE) kind = LEAVES;
         // A pack light uses the same geometry, photon and visibility paths as
         // other area lights. Preserve dielectric interfaces and leaf volumes.
         if (emits) {
@@ -35,6 +36,27 @@ public final class BlockMaterial {
     /** Leaf sprites: kind 4 with the FOLIAGE bit (native scene.cuh foliageTested) when the quad is a cutout (fancy
      *  leaves); in the solid layer (fast leaves) they stay opaque. */
     private static final int FOLIAGE = 1 << 8;
+    // Layout flags on foliage only. Keep the optical profile and pigment bytes independent.
+    static final int LEAF_MESH = 1 << 9, LEAF_MAP = 1 << 10;
+
+    // A solid twig within a cutout block can share the same placement
+    // as its foliage. Only the leaf faces receive the FOLIAGE bit.
+    // For baked, unprofiled panels only. The native partitioner can
+    // choose a pivot from the whole run even when it spans several cells.
+    static final int MODEL_START = 1 << 15;
+
+    static boolean panel(int word) {
+        return (word & 0x3ff) == 0x304 || (word & 0xff7ffb) == LEAF_MESH;
+    }
+
+    static int leafMap(int m) {
+        return (m & 65535) == FOLIAGE ? m | LEAF_MAP : m;
+    }
+
+    static int leafCutout(int m, boolean model) {
+        if ((m & 0xffffff) != 4) return m;
+        return m | FOLIAGE | LEAF_MAP | (model ? LEAF_MESH : 0);
+    }
     private static final int LEAVES = -1, PACK_LAMP = -2;
     private static final int AUTHORED = 1 << 17;
 
@@ -102,6 +124,6 @@ public final class BlockMaterial {
         if ((m & 255) != 0) return m;
         if (defaultKind == 4) return m | 4;
         if (defaultKind != 0) return defaultKind;
-        return (m & 65535) == FOLIAGE ? m & 0xff000000 : m;
+        return (m & 0xf9ff) == FOLIAGE ? m & 0xff000000 : m;
     }
 }

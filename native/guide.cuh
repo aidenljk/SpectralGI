@@ -125,7 +125,10 @@ SG int guideInsert(V p) {
     unsigned s=hash32(k)&OFF.guideMask;
     for (int probe=0;probe<16;++probe) {
         const unsigned prev=atomicCAS(OFF.guideKeys+s,0u,k);
-        if (prev==0u) { OFF.guideAccC[size_t(s)*GUIDE_STRIDE+65]=size; return int(s); }
+        if (prev==0u) {
+            if(OFF.guideAccC) OFF.guideAccC[size_t(s)*GUIDE_STRIDE+65]=size;
+            return int(s);
+        }
         if (prev==k) return int(s);
         s=(s+1u)&OFF.guideMask;
     }

@@ -270,3 +270,57 @@ the far side of thick ice. The fixed angular basis ties this moment to
 the other two. It cannot fit them all independently.
 [ice_direction.cpp](../../tests/native/ice_direction.cpp) also checks
 reciprocity, non-negativity, integrated flux and the conditional mixture.
+
+## Inspect a resource pack before loading a world
+
+[inspect_pack.py](inspect_pack.py) needs Python 3.10+ and its standard
+library. Use a Java Edition 1.21.1 pack ZIP with `pack.mcmeta` at its
+root. The script reads PNG headers, JSON metadata and model references
+without extracting the ZIP, decoding pixel planes or starting Minecraft.
+Run from the repository root.
+
+```powershell
+python -B tools/materials/inspect_pack.py Garden.zip
+python -B tools/materials/inspect_pack.py Garden.zip --budget 48 --atlas 1024 512
+.\tools\Inspect-Pack.ps1 Garden.zip -Budget 48 -Log .\latest.log -English
+python -B tools/materials/inspect_pack.py Garden.zip --budget 48 --log latest.log --json
+```
+
+The PowerShell wrapper accepts `-Python` or `SPECTRALGI_PYTHON` and
+prints a Chinese summary by default. Use `--zh` with the Python tool for
+the same summary. With `--log` supply the log from the same resource
+stack and budget. The last block stitch gives its actual dimensions.
+The reported full-size source count, smallest tile size, slot count and
+whole MiB capacity are independent checks. The output contains no raw
+log lines. Use `--atlas W H` for a hypothetical layout instead.
+
+* `--budget` matches `-Dspectralgi.detailPoolMiB` at startup. Auto
+  (`-1`) waits for 32 × 1024² eligible texels. A positive budget opts in
+  smaller packs as well. A budget of zero keeps the original stitch.
+  The script applies [the same whole-row arithmetic](../../src/main/java/dev/spectralgi/DetailLayout.java)
+  as the live loader, including the 512 rows reserved for entities. A
+  slot has the size of the smallest eligible texture. Four 256 px slots
+  fit one 512 px texture. The actual occupied set changes as you move.
+* A static 1024² tile with two RGBA companion maps is 12 MiB before page
+  sharing. A 4096² animation with 1024² frames decodes to 64 MiB of RGBA
+  but uses one 4 MiB frame in the colour atlas. These sums count texels.
+  They omit packing gaps, stock assets, mip levels, geometry and scratch
+  space. They cannot predict a total RAM footprint or frame time.
+* `leaf_states` follows distinct models in variants or multipart entries.
+  `leaf_overrides` also finds direct replacements such as
+  `models/block/oak_leaves.json`. Parents can live in another namespace.
+  Counts describe declarations in the ZIP. A reference to a vanilla
+  parent outside the pack is normal. Follow up with a
+  [capture check](../../examples/ginkgo/README.md#check-a-capture) for
+  the actual rotated geometry, joints and material assignments.
+* Only conventional `textures/block` PNGs in this one ZIP are considered.
+  Pack overlays, filters, custom atlas sources, runtime model providers,
+  shader displacement, other packs and the built-in asset layer can change
+  the result. The script expects strict JSON. On a model parse failure it
+  retains potential companions. Use `--keep-companions` to mirror
+  `-Dspectralgi.keepCompanions=true`. It checks the IHDR and animation
+  layout, leaving pixel validity to the game.
+
+Run `python -B -m unittest discover -s tests -p 'test_inspect_pack.py'`
+to cover thresholds, companion maps, animation, parent links, layout,
+log comparison and malformed headers.

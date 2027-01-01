@@ -28,17 +28,25 @@ struct LightCut {
     SG float potential(float power,float distance2,float floor2) {
         return power/((floor2+distance2)*(1.f+distance2*(1.f/196.f)));
     }
+    SG float boxDistance2(const LightNode& node,V d) {
+        const float scale=sqrtf(node.center.w)*(1.f/1023.f);
+        const unsigned b=node.extent;
+        const float x=fmaxf(0.f,fabsf(d.x)-float(b&1023u)*scale);
+        const float y=fmaxf(0.f,fabsf(d.y)-float((b>>10)&1023u)*scale);
+        const float z=fmaxf(0.f,fabsf(d.z)-float(b>>20)*scale);
+        return x*x+y*y+z*z;
+    }
     SG Entry entry(const LightNode* nodes,unsigned i,V p,float floor2) {
         const LightNode& node=nodes[i];
         if(!node.child) return {i,-1.f};
         const V d=p-color3(node.center);
         const float spread=node.center.w+floor2;
-        // Distance to the bounding sphere gives nearby small clusters
-        // a chance to split even when a distant group has many faces.
+        // A long underground seam can enclose an above-ground receiver
+        // in its sphere. Split the range that actually approaches the
+        // cell, even when one torch shares a parent with the seam.
         const float distance2=dot3(d,d);
-        const float gap=fmaxf(0.f,sqrtf(distance2)-sqrtf(node.center.w));
         const float priority=sqrtf(node.power)*spread/(spread+distance2);
-        return {i,priority/(floor2+gap*gap+.04f*node.center.w)};
+        return {i,priority/(floor2+boxDistance2(node,d))};
     }
     SG float build(const LightNode* nodes,V p,float floor2,LightSlot* slots) {
         Entry cut[LIGHT_SLOTS];
@@ -93,6 +101,11 @@ SG float globalEmitterProbability(int i) {
 }
 SG int emitterAt(unsigned word,int first,int end) {
     int a=first,b=end-1;
+    if(params.groupedLights==LIGHT_INDEXED) {
+        const auto range=params.emitterCdf+params.emitterCount+(word>>LIGHT_INDEX_SHIFT);
+        a=max(a,int(range[0]));
+        b=min(b,int(range[1]));
+    }
     while(a<b) {
         const int mid=a+(b-a)/2;
         if(params.emitterCdf[mid]<word) a=mid+1;

@@ -23,6 +23,7 @@ public final class Headless {
           warmup [--transport spectral|rgb] [--pack <pack.sgi|none>] [--dispersion on|off]
               Prepare and exercise the live OptiX programs without a scene. Defaults to spectral with dispersion.
           inspect <scene.sgscene> [--camera-medium probe]
+          rgb <image.exr> <new.exr|new.pfm|new.npy>
           develop <image.exr|frame.aov> <new.png> [--view <scene.sgscene|frame.aov>] [--exposure multiplier]
               [--display classic|perceptual] [--look on|off] [--pack <post.sgi|none>] [--weather <weather.exr>]
               [--denoiser none|oidn] [--albedo <image.exr> --normal <image.exr>] [--normal-space world|view]
@@ -51,8 +52,9 @@ public final class Headless {
               [--focus blocks --f-stop N] [--sensor-width mm] [--blades N] [--blade-angle degrees] [--squeeze ratio]
               [--height-fog density,baseY,falloff,g] [--water-turbidity value] [--volumes on|off]
               [--dispersion on|off] [--water-dispersion on|off] [--filter-radius 0.5..2.5]
+              Adaptive or unbiased only: [--adaptive-water on|off] [--adaptive-canopy on|off]
               Path and branched only: [--light-samples 1..16] [--manifold on|off]
-              [--output full|png|exr] [--exposure captured|multiplier]
+              [--output full|png|exr] [--color-exr on|off] [--exposure captured|multiplier]
               [--keep-film on|off] [--resume-from <checkpoint.bin>]
               [--pause-file <path>]  Pause a resumable photo after a complete pass when this file exists.
           cinema <recording-directory> <new-name> [--fps N] [--denoiser temporal|oidn|none] [--pack <pack.sgi|none>]
@@ -60,6 +62,7 @@ public final class Headless {
               Uses base.sgscene with optional track.txt, focus.txt, weather.txt, frames.bin.gz and textures.bin.gz.
               [--track poses.txt] [--focus-track focus.txt] [--weather-track weather.txt]
               [--first-frame N] [--end-frame N] [--resume on|off] [--output full|png|exr|aov] [--aov on|off]
+              [--color-exr on|off]   Extra nonnegative linear RGB sequence, off by default.
               [--shutter-angle 0..360] [--time-samples 1..256] [--interpolate on|off]
               An open shutter defaults to 9 times. --samples is the full budget per time.
               Ranges are zero-based, end exclusive. Resume checks an existing take before writing.
@@ -72,7 +75,7 @@ public final class Headless {
         Bake, preview, sequence, photo and cinema also accept --display classic|perceptual,
         --cloud-radius 0|6..14 (micrometres) or --cloud-ice 0..1 (smooth fraction)
         --sky turbidity|off (1..12), --sun x,y,z,daylight,moon (strengths 0..1), --moon-phase -1..7,
-        --moon-diameter degrees (0.1..4),
+        --moon-diameter degrees (0.1..6.5, game 3.2, vanilla width 5.72, Earth 0.52),
         --night stars,aurora (strengths 0..8), --stellar-sky on|off,
         --aerial on|off, --rough-diffuse on|off, --rough-glass on|off, --natural-water on|off,
         --wet-surfaces on|off, --height-fog density,baseY,falloff,g|off, --convection on|off, --whitecaps 0..3
@@ -128,6 +131,14 @@ public final class Headless {
             return;
         }
         if (!Files.isRegularFile(source)) throw new IOException("Missing capture " + source);
+        if (mode.equals("rgb")) {
+            done(options);
+            Path out = Path.of(args[2]).toAbsolutePath();
+            if (Files.exists(out)) throw new IOException("Output already exists " + out);
+            FilmImage.convertRgb(source, out);
+            System.out.println(out);
+            return;
+        }
         if (mode.equals("develop")) {
             develop(source, Path.of(args[2]).toAbsolutePath(), options);
             return;
@@ -323,6 +334,14 @@ public final class Headless {
         String integrator = take(options, "integrator", "adaptive");
         s.adaptive = integrator.equals("adaptive") || integrator.equals("unbiased");
         s.adaptiveMerging = integrator.equals("adaptive");
+        if (options.containsKey("adaptive-water")) {
+            if (!s.adaptive) throw new IllegalArgumentException("--adaptive-water needs --integrator adaptive or unbiased");
+            s.adaptiveWater = toggle(options,"adaptive-water");
+        }
+        if (options.containsKey("adaptive-canopy")) {
+            if (!s.adaptive) throw new IllegalArgumentException("--adaptive-canopy needs --integrator adaptive or unbiased");
+            s.adaptiveCanopy = toggle(options,"adaptive-canopy");
+        }
         if (integrator.contains(":")) {
             if (s.devices != OfflineSettings.Devices.GPU)
                 throw new IllegalArgumentException("An extension uses GPU ray queries. Choose --device gpu");
@@ -373,6 +392,11 @@ public final class Headless {
             case "png" -> job.settings.exr = false;
             case "exr" -> job.settings.png = false;
             default -> throw new IllegalArgumentException("Expected --output full, png or exr");
+        }
+        if (options.containsKey("color-exr")) {
+            job.settings.colorExr = toggle(options, "color-exr");
+            if (!job.settings.exr && job.settings.colorExr)
+                throw new IllegalArgumentException("--color-exr on needs --output full or exr");
         }
         boolean keep = toggle(options, "keep-film");
         String film = options.remove("resume-from");

@@ -10,7 +10,7 @@ Run in the project root after building the renderer. Use a fresh output name and
 
 ```powershell
 python tools/build-example.py prism-path
-$renderer = 'build/libs/spectralgi-0.5.0.jar'
+$renderer = 'build/libs/spectralgi-0.6.0.jar'
 $provider = 'build/examples/prism-path.jar'
 $main = 'dev.spectralgi.Headless'
 $cp = "$renderer;$provider"
@@ -343,7 +343,7 @@ film coordinates measured from the bottom left, a wavelength in nm and
 optionally a graphics pack. Run from the project root with Java 21.
 
 ```powershell
-$renderer = 'build/libs/spectralgi-0.5.0.jar'
+$renderer = 'build/libs/spectralgi-0.6.0.jar'
 $probe = 'examples/queries/ScatteringSlice.java'
 java --enable-native-access=ALL-UNNAMED -cp $renderer $probe lake.sgscene 0.5 0.35 550
 java --enable-native-access=ALL-UNNAMED -cp $renderer $probe lake.sgscene 0.5 0.35 550 examples/packs/temper.sgi

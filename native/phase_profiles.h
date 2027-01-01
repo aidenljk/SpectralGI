@@ -11,13 +11,10 @@
 #include <cmath>
 
 namespace phaseTable {
-template<size_t Bands,size_t Angles,size_t Rank,size_t Rows,class Transform>
-void expand(size_t radius,const float (&scale)[Rank],const short (&weights)[Rank][Rows],
-            const short (&basis)[Rank][Angles],float (&table)[Bands][Angles],
-            F4 (&rgb)[Angles],Transform reconstruct,bool ice=false) {
-    static_assert(Bands==95 && Rows%Bands==0);
-    constexpr size_t sizes=Rows/Bands;
-    V observer[Bands]{};
+template<size_t Bands>
+inline std::array<V,Bands> observerWeights(bool ice) {
+    static_assert(Bands==95);
+    std::array<V,Bands> observer{};
     for(int k=0;k<470;++k) {
         const float band=ice?cloudDrops::iceBand(360.5f+k):0.f;
         const int a=ice?int(band):k/5;
@@ -26,6 +23,16 @@ void expand(size_t radius,const float (&scale)[Rank],const short (&weights)[Rank
         observer[a]=observer[a]+w*(1.f-t);
         observer[a+1]=observer[a+1]+w*t;
     }
+    return observer;
+}
+
+template<size_t Bands,size_t Angles,size_t Rank,size_t Rows,class Transform>
+void expand(size_t radius,const float (&scale)[Rank],const short (&weights)[Rank][Rows],
+            const short (&basis)[Rank][Angles],float (&table)[Bands][Angles],
+            F4 (&rgb)[Angles],Transform reconstruct,bool ice=false) {
+    static_assert(Bands==95 && Rows%Bands==0);
+    constexpr size_t sizes=Rows/Bands;
+    const auto observer=observerWeights<Bands>(ice);
     V integrated[Angles]{};
     for(size_t l=0;l<Bands;++l) {
         auto& row=table[l];
@@ -59,8 +66,8 @@ using Tables=std::array<CloudProfile,profiles>;
 using IceTables=std::array<CloudProfile,2>; // rough, smooth
 
 template<size_t N,class Scale,class Weights,class Basis,class Grid>
-inline void decode(std::array<CloudProfile,N>& tables,const Scale& scale,const Weights& weights,
-                   const Basis& basis,Grid grid,bool ice) {
+inline void decodeOne(CloudProfile& profile,size_t r,const Scale& scale,const Weights& weights,
+                      const Basis& basis,Grid grid,bool ice) {
     static_assert(sizeof(weights[0])/sizeof(short)==N*wavelengths);
     // Integrate the linearly interpolated phase over solid angle.
     // These are the exact weights for the nonuniform polar grid.
@@ -72,16 +79,21 @@ inline void decode(std::array<CloudProfile,N>& tables,const Scale& scale,const W
         area[j-1]+=2.*pi*(std::cos(a)-mean);
         area[j]+=2.*pi*(mean-std::cos(b));
     }
-    for(size_t r=0;r<N;++r)
-        phaseTable::expand(r,scale,weights,basis,tables[r].phase,tables[r].neutral,[&](auto& row){
-            double sum=0.;
-            for(int j=0;j<angles;++j) {
-                row[j]=std::exp(row[j]);
-                sum+=row[j]*area[j];
-            }
-            const float norm=float(1./sum);
-            for(float& x:row) x*=norm;
-        },ice);
+    phaseTable::expand(r,scale,weights,basis,profile.phase,profile.neutral,[&](auto& row){
+        double sum=0.;
+        for(int j=0;j<angles;++j) {
+            row[j]=std::exp(row[j]);
+            sum+=row[j]*area[j];
+        }
+        const float norm=float(1./sum);
+        for(float& x:row) x*=norm;
+    },ice);
+}
+
+template<size_t N,class Scale,class Weights,class Basis,class Grid>
+inline void decode(std::array<CloudProfile,N>& tables,const Scale& scale,const Weights& weights,
+                   const Basis& basis,Grid grid,bool ice) {
+    for(size_t r=0;r<N;++r) decodeOne<N>(tables[r],r,scale,weights,basis,grid,ice);
 }
 
 inline void expand(Tables& tables) {

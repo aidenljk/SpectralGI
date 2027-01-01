@@ -174,6 +174,7 @@ Renderer::LinkedLive Renderer::linkLive(LiveModule kind,bool background) const {
     stages.numAttributeValues = 2;
     stages.pipelineLaunchParamsVariableName = "params";
     stages.usesPrimitiveTypeFlags = OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
+    stages.allowOpacityMicromaps = panelSubdivision>0;
     char log[8192]{};
     size_t logSize = sizeof(log);
     auto result = createModule(optix, &compiler, &stages, ptx, bytes, log, &logSize, &module, background?backgroundThreads():32u);
@@ -276,24 +277,29 @@ Renderer::OfflinePipeline::~OfflinePipeline() {
     if (module) optixModuleDestroy(module);
 }
 
-// Adaptive needs the large VCM and tile programs even if it will
-// eventually select only one technique. Reconnection, when requested,
-// has the longest cold link. Only the owner publishes headers to the SBT.
+// Only an undecided or photon-based plan needs VCM. A water camera
+// with dispersion can overlap the two long cold links without loading
+// any light-path program. Only the owner publishes headers to the SBT.
 void Renderer::prepareAdaptive(bool reconnect) {
     if(bank->familyPtx[Bdpt].empty() || !offlineImage) return; // legacy monolithic program
     constexpr Family rest[]={Vcm, AdaptiveTiles, Film};
     const auto available=compilerMemory();
     const char* jobs=std::getenv("SPECTRALGI_COMPILER_JOBS");
     const unsigned cores=std::thread::hardware_concurrency();
+    const bool cameraOnly=offline.adaptiveMerging==5;
+    auto needed=[&](Family f) {
+        return !(cameraOnly && f==Vcm) && !bank->compiled[f];
+    };
     auto fits=[&](Family f) {
-        if(bank->compiled[f]) return false;
+        if(!needed(f)) return false;
         size_t peer=0;
-        for(auto g:rest) if(g!=f && !bank->compiled[g]) peer=std::max(peer,bank->familyPtx[g].size());
+        for(auto g:rest) if(g!=f && needed(g)) peer=std::max(peer,bank->familyPtx[g].size());
         return compiler::overlap(jobs,cores,available,bank->familyPtx[f].size(),peer);
     };
     // A smaller machine can overlap VCM with tiles, then link Reconnect
     // by itself. Never keep a speculative module past the first request.
-    const Family worker=reconnect && fits(Reconnect)?Reconnect:Vcm;
+    const Family rc=reconnectFamily();
+    const Family worker=reconnect && fits(rc)?rc:Vcm;
     if(worker==Vcm && !fits(Vcm)) return;
     const auto code=bank->familyPtx[worker];
     try {
@@ -304,7 +310,7 @@ void Renderer::prepareAdaptive(bool reconnect) {
         if(logLevel && std::atoi(logLevel)>=3)
             std::fprintf(stderr,"[SpectralGI] Linking Adaptive programs in two jobs with %llu MiB available\n",
                          static_cast<unsigned long long>(available>>20));
-        for(auto f:rest) if(f!=worker && !bank->compiled[f])
+        for(auto f:rest) if(f!=worker && needed(f))
             publishFamily(f,linkSpecialized(f,bank->familyPtx[f],bank->boundMask,true));
         publishFamily(worker,job.get());
     } catch(const std::exception& e) {
@@ -312,6 +318,15 @@ void Renderer::prepareAdaptive(bool reconnect) {
         // everything published and reports any persistent link error.
         std::fprintf(stderr,"[SpectralGI] Retrying offline compilation serially: %s\n",e.what());
     }
+}
+
+Renderer::Family Renderer::reconnectFamily() const {
+    // The selection must hold for the entire film, including later
+    // iterations where a previously empty photon grid becomes usable.
+    if(allowsCameraMerging() || bank->compiled[Reconnect] || bank->familyPtx[CameraReconnect].empty())
+        return Reconnect;
+    static const bool enabled=hostOption::integer("SPECTRALGI_CAMERA_RECONNECT",1)!=0;
+    return enabled?CameraReconnect:Reconnect;
 }
 
 void Renderer::preparePrograms(int mode,bool reconnect) {
@@ -322,7 +337,7 @@ void Renderer::preparePrograms(int mode,bool reconnect) {
         static const bool specialize=hostOption::integer("SPECTRALGI_OFFLINE_SPECIALIZE",1)!=0;
         if(specialize) {
             auto& pinned=banks[2];
-            if(!pinned.boundMask && !banks[1].compiled[AdaptiveTiles]) {
+            if(!pinned.boundMask && !banks[1].compiled[AdaptiveTiles] && !banks[1].compiled[CameraTiles]) {
                 pinned.familyPtx=banks[1].familyPtx;
                 pinned.boundMask=shaders.mask;
             }
@@ -335,7 +350,7 @@ void Renderer::preparePrograms(int mode,bool reconnect) {
     }
     // Forced path tracing without photons has no bidirectional launches.
     const bool plain=mode==7 && offline.adaptiveMerging==5;
-    if(mode==7 && !plain && !bank->compiled[AdaptiveTiles]) prepareAdaptive(reconnect);
+    if(mode==7 && (!plain || reconnect) && !bank->compiled[AdaptiveTiles]) prepareAdaptive(reconnect);
     compileFamily(Film); // camera guides and iteration accumulation
     switch (mode) {
     case 2: compileFamily(Bdpt); break;
@@ -343,9 +358,32 @@ void Renderer::preparePrograms(int mode,bool reconnect) {
     case 5: compileFamily(Sppm); break;
     case 6: compileFamily(Mlt); break;
     case 7:
+        // The small module folds out photon merging, reconnection and
+        // the multi-sample reduction. Reuse an already compiled general
+        // kernel rather than adding a cold link to a running session.
+        if(plain && !reconnect && !bank->compiled[AdaptiveTiles] && !bank->familyPtx[CameraTiles].empty() &&
+           cameraSequence(cameraTileSamples()) &&
+           hostOption::integer("SPECTRALGI_CAMERA_TILES",1)) {
+            try {
+                compileFamily(CameraTiles);
+                break;
+            } catch(const std::exception& e) {
+                std::fprintf(stderr,"[SpectralGI] Using general Adaptive kernel: %s\n",e.what());
+            }
+        }
         if(!plain) compileFamily(Vcm);
         compileFamily(AdaptiveTiles);
-        if (reconnect) compileFamily(Reconnect);
+        if(reconnect) {
+            if(reconnectFamily()==CameraReconnect) {
+                try {
+                    compileFamily(CameraReconnect);
+                    break;
+                } catch(const std::exception& e) {
+                    std::fprintf(stderr,"[SpectralGI] Using general reconnection kernel: %s\n",e.what());
+                }
+            }
+            compileFamily(Reconnect);
+        }
         break;
     }
 }
@@ -398,14 +436,16 @@ Renderer::LinkedFamily Renderer::linkSpecialized(Family family,std::string_view 
 
 Renderer::LinkedFamily Renderer::linkFamily(Family family,std::string_view ptx,bool monolithic,bool background,graphics::Mask stageMask) const {
     const bool interactive=family>=LiveSpectrum;
-    static constexpr const char* labels[]={"pt","bdpt","vcm","sppm","mlt","adaptive","reconnection","queries","manifold","film","interactive","monochrome"};
+    static constexpr const char* labels[]={"pt","bdpt","vcm","sppm","mlt","adaptive","reconnection","queries","manifold","film","camera tiles","camera reconnection","interactive","monochrome"};
     static constexpr struct Entry { Family family; const char* name; } entries[]={
         {Core,"offline"}, {Bdpt,"bdpt"}, {Film,"accumulate"}, {Vcm,"vcmLight"}, {Vcm,"vcmCamera"},
         {Sppm,"sppmCamera"}, {Sppm,"sppmGrid"}, {Sppm,"sppmPhoton"}, {Sppm,"sppmUpdate"},
         {Mlt,"mltSample"}, {Mlt,"mltPublish"}, {Film,"mediumAt"},
         {AdaptiveTiles,"guideBuild"}, {AdaptiveTiles,"tilePT"}, {Vcm,"tileBidir"},
         {AdaptiveTiles,"tileStats"}, {AdaptiveTiles,"tileFold"}, {Reconnect,"reconFold"}, {Reconnect,"tilePTRecon"},
-        {Queries,"queries"}, {Manifold,"manifold"}, {Film,"guides"}, {LiveSpectrum,"spectral"}, {Bdpt,"bdptLight"}, {SingleSpectrum,"transmit"}
+        {Queries,"queries"}, {Manifold,"manifold"}, {Film,"guides"}, {LiveSpectrum,"spectral"}, {Bdpt,"bdptLight"}, {SingleSpectrum,"transmit"},
+        {CameraTiles,"guideBuild"}, {CameraTiles,"tilePT"},
+        {CameraReconnect,"reconFold"}, {CameraReconnect,"tilePTRecon"}
     };
     static_assert(std::size(entries)==OfflinePrograms && std::size(labels)==FamilyCount);
     const auto start=std::chrono::steady_clock::now();
@@ -420,6 +460,7 @@ Renderer::LinkedFamily Renderer::linkFamily(Family family,std::string_view ptx,b
     stages.numPayloadValues=1; stages.numAttributeValues=2;
     stages.pipelineLaunchParamsVariableName="params";
     stages.usesPrimitiveTypeFlags=OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE;
+    stages.allowOpacityMicromaps=panelSubdivision>0;
     char log[8192]{}; size_t logSize=sizeof(log);
     // A bound value must match the actual parameter block on every launch.
     // Only the stage mask is static. All expression data, offsets and
@@ -443,7 +484,7 @@ Renderer::LinkedFamily Renderer::linkFamily(Family family,std::string_view ptx,b
                    "optixProgramGroupCreate (offline)",log);
         return count++;
     };
-    for (int k=0;k<OfflinePrograms;++k) if ((monolithic && entries[k].family<LiveSpectrum) || entries[k].family==family) {
+    for (int k=0;k<OfflinePrograms;++k) if ((monolithic && entries[k].family<CameraTiles) || entries[k].family==family) {
         std::string name=std::string("__raygen__")+entries[k].name;
         OptixProgramGroupDesc desc{};
         desc.kind=OPTIX_PROGRAM_GROUP_KIND_RAYGEN;

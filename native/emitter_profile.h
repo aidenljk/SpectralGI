@@ -2,6 +2,7 @@
 // Host proposal for textured area lights. No change to scene geometry,
 // shadow any-hits, ray-query area, or the way a hit evaluates emission.
 #include "shared.h"
+#include "material_pages.h"
 #include "lamp_mask.h"
 #include "torch_profile.h"
 #include "srgb.h"
@@ -61,6 +62,7 @@ struct Atlas {
     int width,height,rows;
     const unsigned char* texels;
     const unsigned char* alpha;
+    const materialPage::Plane* spec{};
 };
 struct Profile {
     float mean{};          // base luminance per unit area of the ORIGINAL face
@@ -89,7 +91,7 @@ inline Profile measure(const Atlas& atlas,Bounds b,unsigned mode,unsigned tint) 
         const size_t i=size_t(y)*w+x;
         const auto* p=atlas.texels+4*i;
         if((mode&lamp::Cutout) && p[3]<96) return 0.f;
-        const unsigned a=atlas.alpha?atlas.alpha[i]:0u;
+        const unsigned a=atlas.spec ? atlas.spec->at(unsigned(i))>>24 : atlas.alpha ? atlas.alpha[i] : 0u;
         const float r=p[0]*(1.f/255.f)*tr,g=p[1]*(1.f/255.f)*tg,z=p[2]*(1.f/255.f)*tb;
         const float peak=std::max({r,g,z});
         const float weight=lamp::mask(peak,mode,a);

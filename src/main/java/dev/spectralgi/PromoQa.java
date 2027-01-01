@@ -25,7 +25,8 @@ final class PromoQa {
     static final boolean ENABLED = !FILE.isEmpty();
     /** -Dspectralgi.qaPromoScout=true: real-time screenshots only (no RTX OFF shot, no snapshot) - to look for views. */
     static final boolean SCOUT = Boolean.getBoolean("spectralgi.qaPromoScout");
-    private record Shot(String name, int time, String[] commands, int settleMs, int recordMs, String[] events, boolean lightning) {}
+    private record Shot(String name, int time, String[] commands, int settleMs, int recordMs,
+                        String[] events, boolean lightning, String[] recordingEvents) {}
     private static List<Shot> shots;
     private static int index, frame, state, lastCount = -1;
     private static long start, stableSince, phase;           // nanoTime: waits are in seconds (the game may run at 150 fps)
@@ -43,7 +44,8 @@ final class PromoQa {
                 shots.add(new Shot(f[0].trim(), Integer.parseInt(f[1].trim()), f[2].split(";"), (int)(Float.parseFloat(f[3].trim()) * 1000),
                         f.length > 4 ? (int)(Float.parseFloat(f[4].trim()) * 1000) : 0,
                         f.length > 5 ? f[5].split(";") : new String[0],
-                        f.length > 6 && "lightning".equals(f[6].trim())));
+                        f.length > 6 && "lightning".equals(f[6].trim()),
+                        f.length > 7 ? f[7].split(";") : new String[0]));
             }
             dir = Path.of(System.getProperty("spectralgi.qaDir", "promo"));
             Files.createDirectories(dir);
@@ -229,7 +231,7 @@ final class PromoQa {
                             Cinema.startRecording(12, 1280, 800);
                             SpectralClient.LOG.info("PROMO: recording started in {} ms", (System.nanoTime()-before)/1_000_000L);
                         } catch (Exception e) { SpectralClient.LOG.warn("PROMO: recording failed", e); }
-                        state = 5; frame = 0; phase = System.nanoTime();
+                        triggered = false; state = 5; frame = 0; phase = System.nanoTime();
                     } else {
                         try {
                             int radius = Math.clamp(Integer.getInteger("spectralgi.qaCaptureRadius", 16), 1, 16);
@@ -292,6 +294,11 @@ final class PromoQa {
                 }
             }
             case 5 -> {                    // a cinema recording (base snapshot + per-frame stream)
+                // Optional eighth field exercises motion and edits after the base snapshot.
+                if (!triggered && Cinema.recording() && since(phase)*1000 >= s.recordMs()*.25) {
+                    triggered = true;
+                    for (String event : s.recordingEvents()) if (!event.isBlank()) command(client,event);
+                }
                 if (since(phase) * 1000 >= s.recordMs()) {
                     try {
                         SpectralClient.LOG.info("PROMO: recording {}", Cinema.stopRecording());

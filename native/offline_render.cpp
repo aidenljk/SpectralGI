@@ -3,6 +3,7 @@
 #include "atmosphere/grid.h"
 #include "transport/photon_packets.h"
 #include "transport/recon_support.h"
+#include "transport/camera_coverage.h"
 
 namespace sgi {
 
@@ -74,7 +75,8 @@ void Renderer::prepareOffline(int w,int h,const OfflineParams& settings,const Ca
     // The analytic root finders assume a planar intersection and Jacobian.
     // Trace the displaced surface normally, retaining the solar proposal.
     if (water.count) offline.manifold=offline.reconnect=0;
-    reconOutsideFilm=false;
+    reconOutsideFilm=reconSmallView=false;
+    reconWaterShare=-1.f;
     if(offline.reconnect && !queries) {
         // Check geometry before compiling the optional OptiX family. This
         // is deliberately independent of occlusion, colour and visibility
@@ -92,11 +94,72 @@ void Renderer::prepareOffline(int w,int h,const OfflineParams& settings,const Ca
             if(reconOutsideFilm) offline.reconnect=0;
         }
     }
-    if (queries) compileFamily(Queries);
-    else if(!cpuOnly) preparePrograms(settings.integrator,offline.reconnect!=0);
     rebuildScene();
     offline.cameraMedium=waterAtEye(camera,offline.cameraMedium);
     offlineCamera=camera;
+    // For automatic queue jobs choose between two complete estimators before
+    // linking the expensive optional pipeline. A fixed, pinhole visibility
+    // guide never observes radiance, variance or the path sampler's sequence.
+    // Include water seen through glass in this estimate. Thin-lens support
+    // and beauty rays are always traced with the original lens settings.
+    const bool automatic=offline.integrator==7 && !queries && !cpuOnly && offline.adaptiveMerging<2 &&
+            (adaptiveSeconds>0 || adaptiveSamples>0);
+    const bool daylightCanopy=automatic && adaptiveCanopyCamera && !offline.cameraMedium &&
+            live && live==livePipelines[OfflineTables].get() &&
+            camera[C_UNDERWATER]<.5f && camera[C_SUN+1]>0.f && camera[C_DAYLIGHT]>.5f;
+    cameraCoverage::Survey view;
+    float coverage=-1.f;
+    auto waterCoverage=[&]() {
+        if(coverage<0.f) {
+            std::array<float,96*54> distance;
+            std::array<unsigned char,96*54> visible;
+            offlineWaterPath(distance.data(),96,54,daylightCanopy?visible.data():nullptr);
+            if(daylightCanopy) view.read(visible.data(),int(visible.size()));
+            const auto wet=std::count_if(distance.begin(),distance.end(),[](float d) {return d>0.f;});
+            coverage=float(wet)/distance.size();
+        }
+        return coverage;
+    };
+    if (offline.reconnect==1 && automatic && hostOption::integer("SPECTRALGI_RECON_CULL",1) &&
+            !hostOption::value("SPECTRALGI_RECONNECT") && !hostOption::integer("SPECTRALGI_RECON_PILOT",0) &&
+            !hostOption::value("SPECTRALGI_RECON_TILE") && !hostOption::value("SPECTRALGI_RECON_HALO")) {
+        const double threshold=std::clamp(hostOption::real("SPECTRALGI_RECON_COVERAGE",.20),0.,1.);
+        if (threshold>0) {
+            // Only an unbent primary crossing from air starts reconnection.
+            reconWaterShare=offline.cameraMedium==0u?waterCoverage():0.f;
+            reconSmallView=reconWaterShare<threshold;
+            if(reconSmallView) offline.reconnect=0;
+        }
+    }
+    // A camera-only pass retains the full scattering and spectral model.
+    // It has no photon radius, no partition of refracted paths, and never
+    // discards image iterations to estimate the cost of merging. Choose
+    // once per frame before loading VCM. Leave unbudgeted calls alone.
+    waterCameraShare=-1.f;
+    if(automatic && adaptiveWaterCamera && hostOption::integer("SPECTRALGI_WATER_CAMERA",1)) {
+        const bool inside=offline.cameraMedium?(offline.cameraMedium&255u)==3u:camera[19]>.5f;
+        const float share=inside?1.f:waterCoverage();
+        if(share>=std::clamp(hostOption::real("SPECTRALGI_WATER_COVERAGE",.02),.0,1.)) {
+            waterCameraShare=share;
+            offline.adaptiveMerging=5;
+        }
+    }
+    canopyCameraShare=-1.f;
+    if(daylightCanopy && waterCameraShare<0.f) {
+        const float wet=waterCoverage();
+        if(view.canopy(wet)) {
+            canopyCameraShare=view.fraction();
+            offline.adaptiveMerging=5;
+        }
+    }
+    // A retained film can move across either coverage threshold.
+    // Rebuild the estimator's plan and storage, retaining the image
+    // moments, completed count and absolute sampler iteration.
+    if(offline.integrator==7 && adaptive.ready &&
+       (adaptive.merging!=offline.adaptiveMerging || adaptive.reconSetting!=offline.reconnect))
+        adaptive.ready=false;
+    if (queries) compileFamily(Queries);
+    else if(!cpuOnly) preparePrograms(settings.integrator,offline.reconnect!=0);
     selectLights(camera);
     prepareSky(camera,true,w,h);
     std::copy(prev.begin(),prev.end(),offline.prevCamera);
@@ -527,9 +590,12 @@ void Renderer::PhotonStorage::prepare(Device& gpu,OfflineParams& p,unsigned entr
     p.causticCell2=8.f*p.radius;
     p.causticHead2=caustics && footprint?heads(coarseHead):nullptr;
     p.causticNext2=caustics && footprint?array(coarseNext,entries):nullptr;
-    p.causticMediumCapacity=caustics?entries:0;
-    p.causticMedium=caustics?array(mediumList,entries):nullptr;
-    p.causticMediumCount=caustics?counter(mediumCount):nullptr;
+    // A VCM camera vertex may also use the list on all-bidirectional
+    // iterations. Its connections need no PT hash grids or merge radius.
+    const bool mediumPairs=caustics || (p.bidirMode==1 && p.volumes && p.volumeConnections);
+    p.causticMediumCapacity=mediumPairs?entries:0;
+    p.causticMedium=mediumPairs?array(mediumList,entries):nullptr;
+    p.causticMediumCount=mediumPairs?counter(mediumCount):nullptr;
     p.mediumCell=2.f*p.mediumRadius;
     p.mediumHead=caustics && p.mediumRadius>0.f?heads(mediumHead):nullptr;
 }
@@ -651,13 +717,16 @@ void Renderer::readOverflow(unsigned* out) {
 }
 // Resume of a paused job: the sums it had reached, its pass count and iteration index (seeds and radius schedules
 // continue from there, so no random numbers repeat); the Adaptive state starts over (its guides retrain).
-void Renderer::resumeOffline(const float* sum,const float* sumSq,const float* albedo,const float* normal,int pass,int iteration) {
+void Renderer::resumeOffline(const float* sum,const float* sumSq,const float* albedo,const float* normal,
+                             const float* motion,int pass,int iteration) {
+    require(offlineW>0 && offlineH>0 && offline.sum,"offline renderer is not prepared");
     const size_t bytes=size_t(offlineW)*offlineH*sizeof(F4);
     CU(cuStreamSynchronize(gpu.stream)); // prepareOffline uses asynchronous clears on a nonblocking stream.
     if (sum) CU(cuMemcpyHtoD(oSum.get(),sum,bytes));
     if (sumSq) CU(cuMemcpyHtoD(oSumSq.get(),sumSq,bytes));
     if (albedo) CU(cuMemcpyHtoD(oAlbedo.get(),albedo,bytes));
     if (normal) CU(cuMemcpyHtoD(oNormal.get(),normal,bytes));
+    if (motion) CU(cuMemcpyHtoD(oMotion.get(),motion,bytes));
     offline.pass=unsigned(std::max(0,pass)); bidirIterations=std::max(0,iteration);
     adaptive.ready=false; mltReady=false;
     if (offline.integrator==7) adaptive.imageIterations=pass;   // set again when the Adaptive state starts
@@ -862,9 +931,7 @@ offline::CpuScene Renderer::exportCpuScene() {
         c.quads.back()=spray.parcels;
         c.offsets.back()={0.f,0.f,0.f};
     }
-    if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) {
-        down(c.spec,specAtlas,size_t(pbrWidth)*pbrHeight); down(c.normal,normalAtlas,size_t(pbrWidth)*pbrHeight);
-    }
+    if (pbrWidth==atlasWidth && pbrHeight==atlasHeight && pbrWidth>0) c.materials=materials;
     c.emitters=emitterHost;
     down(c.cells,lightCells,size_t(LIGHT_SLOTS)*LIGHT_CELLS);
     if(localLighting) down(c.lightPower,lightPower,LIGHT_CELLS);

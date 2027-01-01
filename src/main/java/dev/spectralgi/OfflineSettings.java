@@ -25,6 +25,10 @@ public final class OfflineSettings {
     boolean adaptive = true;
     /** Adaptive estimator: true = consistent (VCM merging allowed: every caustic), false = unbiased only (PT, BPT). */
     boolean adaptiveMerging = true;
+    /** Use guided camera paths for water views in budgeted Adaptive jobs. */
+    public boolean adaptiveWater = true;
+    /** Reuse the visibility survey for daylight views through foliage in budgeted jobs. */
+    public boolean adaptiveCanopy = true;
     /** Tests only (property adaptiveForce): 2 all tiles path traced (with caustic merging), 3 all BPT-style, 4 all VCM,
      *  5 all path traced without caustic merging; 0 = adaptive. */
     int adaptiveForce = 0;
@@ -65,7 +69,8 @@ public final class OfflineSettings {
     int giRange = 8;                    // chunks of scene captured around the camera
     int seed = 1;
     public Lens lens = Lens.PINHOLE;
-    boolean exr = true, png = true;
+    boolean exr = true, png = true, colorExr = true; // Extra nonnegative RGB plane for still photos only.
+    boolean cinemaColorExr; // A second float sequence can be large. Opt in independently.
     // Display of the PNGs (never the EXRs, which stay physical radiance), always at the capture's exposure: look = with
     // the light look of the real-time display (bloom of strong light, night look of weak light; Look), off (default) =
     // plain pixels.
@@ -106,6 +111,20 @@ public final class OfflineSettings {
         out[31] = lens.bladeAngle();
         out[32] = lens.squeeze();
         out[33] = previousFocus;
+        return out;
+    }
+
+    /** Budget of one queue frame or shutter stratum. Add this only after weather and
+     * lens parameters. Direct API callers keep the unbudgeted calibration sequence. */
+    float[] withBudget(float[] path) {
+        if (!adaptive || (timeLimit <= 0 && samples <= 0)) return path;
+        boolean water = adaptiveWater && adaptiveForce == 0;
+        boolean canopy = adaptiveCanopy && adaptiveForce == 0;
+        float[] out = java.util.Arrays.copyOf(path, canopy ? 40 : water ? 39 : 38);
+        out[36] = Math.max(0, timeLimit);
+        out[37] = Math.max(0, samples);
+        if (water) out[38] = 1;
+        if (canopy) out[39] = 1;
         return out;
     }
 
@@ -175,6 +194,8 @@ public final class OfflineSettings {
     Properties save() {
         Properties p = new Properties();
         p.setProperty("mode", adaptive ? "ADAPTIVE" : "MANUAL"); p.setProperty("adaptiveMerging", "" + adaptiveMerging);
+        p.setProperty("adaptiveWater", "" + adaptiveWater);
+        p.setProperty("adaptiveCanopy", "" + adaptiveCanopy);
         if (external()) p.setProperty("photoIntegrator", provider);
         if (adaptiveForce != 0) p.setProperty("adaptiveForce", "" + adaptiveForce);
         p.setProperty("integrator", integrator.name()); p.setProperty("denoiser", denoiser.name()); p.setProperty("devices", devices.name());
@@ -192,6 +213,8 @@ public final class OfflineSettings {
         p.setProperty("timeSamples", Integer.toString(shutter.samples()));
         p.setProperty("interpolate", Boolean.toString(interpolate));
         p.setProperty("seed", "" + seed); p.setProperty("exr", "" + exr); p.setProperty("png", "" + png); p.setProperty("fps", "" + fps);
+        p.setProperty("colorExr", "" + colorExr);
+        if (cinemaColorExr) p.setProperty("cinemaColorExr","true");
         p.setProperty("look", "" + look); p.setProperty("shaderPack", shaderPack);
         if (!lens.equals(Lens.PINHOLE)) {
             p.setProperty("focusDistance", "" + lens.focus());
@@ -218,6 +241,8 @@ public final class OfflineSettings {
         String mode = p.getProperty("mode");
         s.adaptive = mode != null && mode.equals("ADAPTIVE");
         s.adaptiveMerging = b(p, "adaptiveMerging", s.adaptiveMerging);
+        s.adaptiveWater = b(p, "adaptiveWater", s.adaptiveWater);
+        s.adaptiveCanopy = b(p, "adaptiveCanopy", s.adaptiveCanopy);
         s.adaptiveForce = i(p, "adaptiveForce", 0);
         s.strict = b(p, "strict", s.strict); s.samples = i(p, "samples", s.samples); s.timeLimit = i(p, "timeLimit", s.timeLimit);
         s.noiseThreshold = f(p, "noiseThreshold", s.noiseThreshold);
@@ -232,6 +257,8 @@ public final class OfflineSettings {
         s.mergeRadius = f(p, "mergeRadius", s.mergeRadius); s.mergeAlpha = f(p, "mergeAlpha", s.mergeAlpha); s.largeStep = f(p, "largeStep", s.largeStep);
         s.width = i(p, "width", s.width); s.height = i(p, "height", s.height); s.giRange = i(p, "giRange", s.giRange);
         s.seed = i(p, "seed", s.seed); s.exr = b(p, "exr", s.exr); s.png = b(p, "png", s.png); s.fps = i(p, "fps", s.fps);
+        s.colorExr = b(p, "colorExr", s.colorExr);
+        s.cinemaColorExr = b(p, "cinemaColorExr", s.cinemaColorExr);
         s.look = b(p, "look", s.look);
         double angle = Double.parseDouble(p.getProperty("shutterAngle","0"));
         s.shutter = new Shutter(angle,i(p, "timeSamples", angle == 0 ? 1 : 9));

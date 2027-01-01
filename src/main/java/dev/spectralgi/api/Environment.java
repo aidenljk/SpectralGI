@@ -134,7 +134,16 @@ public final class Environment {
     /** Original cone, 2 acos(1 - 1.03e-5) in degrees. */
     public static final float LEGACY_MOON_DIAMETER = .5200997f;
 
-    /** Set angular diameter in degrees (0.1 to 4). The incident beam
+    /** A mid-sized disc for a fresh game configuration. Recorded cameras retain their cone. */
+    public static final float GAME_MOON_DIAMETER = 3.2f;
+
+    /** Matches the width of the bright portion of the vanilla full-moon sprite. */
+    public static final float VANILLA_MOON_DIAMETER = 5.72f;
+    /** Typical angular diameter seen from Earth. */
+    public static final float EARTH_MOON_DIAMETER = .52f;
+    public static final float MAX_MOON_DIAMETER = 6.5f;
+
+    /** Set angular diameter in degrees (0.1 to 6.5). The incident beam
      * power stays fixed. Reflections, penumbrae, the phase texture,
      * star occultation and light sampling all use the same disc. */
     public Environment moonDiameter(float degrees) {

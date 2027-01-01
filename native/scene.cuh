@@ -1,4 +1,5 @@
 #pragma once
+#include "material_address.h"
 // Scene access shared by the GPU programs (pathtrace.cu) and the CPU workers of the offline renderer:
 // `params` is the OptiX launch parameter block on the GPU and a host Params with host pointers on the CPU.
 // OptiX-only programs (trace, hit programs, table builders) are compiled with SPECTRALGI_OPTIX.
@@ -61,6 +62,10 @@ constexpr unsigned VIS_PRIMARY=1u, VIS_SECONDARY=2u, VIS_LOOK=4u, RAY_LIGHT=255u
 constexpr unsigned RAY_PROBE=VIS_PRIMARY|VIS_SECONDARY;
 // Material bit of kind-4 cutouts: leaf blocks (fancy leaves; Materials.java). kind() is unchanged (low byte).
 constexpr unsigned FOLIAGE=1u<<8;
+// Flags on foliage cutouts. LEAF_MESH describes actual geometry, LEAF_MAP the surface response.
+// A cube with a high-resolution normal map can still use paired-face visibility.
+constexpr unsigned LEAF_MESH=1u<<9, LEAF_MAP=1u<<10;
+SG bool canopy(unsigned m) { return (m&0x7ffu)==(FOLIAGE|4u); }
 // Foliage light model. A fancy leaf block is drawn as a cube whose six faces each carry the leaf texture; a light ray
 // through it crossed two of them, so a canopy n blocks deep let through h^(2n) of the light (h ~ .35, the texture's hole
 // fraction): 2 blocks deep ~1.5%, practically no sun flecks, near-black tree shadows. Light rays now test ONE face per
@@ -75,6 +80,7 @@ constexpr unsigned FOLIAGE=1u<<8;
 // this the block a ray started in was free, and the underside of every one-layer canopy got almost the full sun through
 // translucency - brighter than the sunlit top (white leaf undersides). Both ends of such a connection see the same face.
 SG bool foliageTested(const Quad& q,V o,V d,float t,float limit) {
+    if (q.material&LEAF_MESH) return true;
     const V a=vec(q.v[0].x,q.v[0].y,q.v[0].z), b=vec(q.v[1].x,q.v[1].y,q.v[1].z), c=vec(q.v[2].x,q.v[2].y,q.v[2].z);
     const V n=cross3(b-a,c-a);
     const float an[3]={fabsf(n.x),fabsf(n.y),fabsf(n.z)}, nn[3]={n.x,n.y,n.z};
@@ -111,7 +117,8 @@ SG Hit trace(V o,V d,float limit=FAR_RAY,unsigned flags=OPTIX_RAY_FLAG_NONE,unsi
     Hit h={-1.f,0,0,__float_as_uint(limit)};
     if(!params.scene) return h;
     unsigned length=h.uv;                       // payload: the ray's length for the any-hit program
-    optixTraverse(params.scene,o,d,TRACE_NEAR,limit,0.f,mask,flags,0,1,0,length);
+    // GAS records differ only in their any-hit flags. All of them address the same hit program.
+    optixTraverse(params.scene,o,d,TRACE_NEAR,limit,0.f,mask,flags,0,0,0,length);
     if(optixHitObjectIsHit()) {
         h.t=optixHitObjectGetRayTmax();
         h.primitive=optixHitObjectGetPrimitiveIndex();
@@ -130,9 +137,19 @@ SG int atlasIndex(float u,float v) {
     int y=min(params.atlasHeight-1,max(0,int(v*rows)));
     return y*params.atlasWidth+x;
 }
+SG unsigned specTexel(int at) {
+    return materialPage::read(params.specAtlas,unsigned(at),params.materialLayout,1u);
+}
+SG unsigned normalTexel(int at) {
+    return materialPage::read(params.normalAtlas,unsigned(at),params.materialLayout,2u);
+}
+SG unsigned albedoTexel(int at) {
+    return materialPage::read(reinterpret_cast<const unsigned*>(params.atlas),unsigned(at),
+                              params.materialLayout,materialPage::Albedo);
+}
 SG unsigned texel(float u,float v) {
     if(!params.atlas || params.atlasWidth<=0) return 0xffffffffu;
-    return reinterpret_cast<const unsigned*>(params.atlas)[atlasIndex(u,v)];
+    return albedoTexel(atlasIndex(u,v));
 }
 SG void quadUv(const Quad& q,unsigned tri,float b,float c,float& u,float& v) {
     const Vertex &a=q.v[0], &p=q.v[1+tri], &w=q.v[2+tri];
@@ -141,6 +158,15 @@ SG void quadUv(const Quad& q,unsigned tri,float b,float c,float& u,float& v) {
 }
 SG V quadTint(const Quad& q,unsigned tri,float b,float c) {
     return rgbaVertex(q.v[0].rgba)*(1.f-b-c)+rgbaVertex(q.v[1+tri].rgba)*b+rgbaVertex(q.v[2+tri].rgba)*c;
+}
+// See api/VertexNormals. Use the existing 100-byte quad, retaining UVs, a
+// pigment, exact axis directions and the upper bits reserved against contacts.
+SG V cornerDirection(unsigned code) {
+    return vec(code&1023u,(code>>10)&1023u,(code>>20)&1023u)-gray(511.f);
+}
+SG V interpolatedNormal(const Vertex& a,const Vertex& b,const Vertex& c,float v,float w,V ng) {
+    const V ns=unit(cornerDirection(a.rgba)*(1.f-v-w)+cornerDirection(b.rgba)*v+cornerDirection(c.rgba)*w);
+    return dot3(ns,ng)>.001f?ns:ng;
 }
 SG unsigned textureAt(const Quad& q,unsigned tri,float b,float c) {
     float u,v; quadUv(q,tri,b,c,u,v);
@@ -161,7 +187,7 @@ SG float leafPatch(int at,V& sum) {
     sum=gray(0.f);
     for(int j=0;j<2;++j) for(int i=0;i<2;++i) {
         const int index=min(y+j,params.atlasHeight-1)*stride+min(x+i,stride-1);
-        const unsigned c=reinterpret_cast<const unsigned*>(params.atlas)[index];
+        const unsigned c=albedoTexel(index);
         if((c>>24)>=96) { sum=sum+rgbaVertex(c); count+=1.f; }
     }
     return count;
@@ -188,7 +214,7 @@ extern "C" __global__ void __anyhit__trace() {
     float u,v; quadUv(q,i&1,b.x,b.y,u,v);
     const unsigned alpha=texel(u,v)>>24;
 #ifdef SPECTRALGI_REALTIME
-    if(kind(q.material)==4 && (q.material&FOLIAGE) && optixGetRayVisibilityMask()==(VIS_PRIMARY|VIS_LOOK) &&
+    if(canopy(q.material) && optixGetRayVisibilityMask()==(VIS_PRIMARY|VIS_LOOK) &&
        !(params.flags&REFERENCE) && !params.leafOff && params.atlas) {
         const float blend=leafMinification(optixGetRayTmax());
         // Keep the expected area of each 2x2 patch. Majority voting plugged the
@@ -219,7 +245,7 @@ extern "C" __global__ void __anyhit__trace() {
 SG float emissionScale(unsigned m) { return encodedEmission(m); }
 // Mode bit 0 retains cutout visibility. Bit 1 selects LabPBR alpha instead of a luminance mask.
 SG float emissionMask(V srgb,unsigned mode,int at) {
-    const unsigned a=(mode&lamp::Authored) && params.specAtlas ? params.specAtlas[at]>>24 : 0u;
+    const unsigned a=(mode&lamp::Authored) && params.specAtlas ? specTexel(at)>>24 : 0u;
     return lamp::mask(maximum(srgb),mode,a);
 }
 SG bool stockTorch(unsigned mode,float scale) {
@@ -228,11 +254,12 @@ SG bool stockTorch(unsigned mode,float scale) {
 }
 SG wick::Head torchHead(const Quad& q) {
     const int rows=params.atlasUvHeight>0?params.atlasUvHeight:params.atlasHeight;
-    return wick::find(q,reinterpret_cast<const unsigned*>(params.atlas),params.atlasWidth,params.atlasHeight,rows);
+    return wick::find(q,reinterpret_cast<const unsigned*>(params.atlas),params.atlasWidth,params.atlasHeight,rows,
+                      params.materialLayout);
 }
 SG V torchColor(wick::Head h,unsigned label,float scale) {
     const int i=wick::index(h,params.atlasWidth,label);
-    const V rgb=rgbaVertex(reinterpret_cast<const unsigned*>(params.atlas)[i]);
+    const V rgb=rgbaVertex(albedoTexel(i));
     return linear(rgb)*(scale*lamp::mask(maximum(rgb),lamp::Torch|lamp::Cutout,0u));
 }
 // Hit and connection evaluation must use the same atlas coordinates and
@@ -290,12 +317,14 @@ SG unsigned contactOf(const Quad& q) {
 SG float glassAlpha(const Surface& s,float u,float t) {
     float value=0.f;
     if((unsigned(params.camera[C_FEATURES])&ROUGH_SOLIDS) && params.specAtlas)
-        value=float(255u-(params.specAtlas[atlasIndex(u,t)]&255u))*(1.f/255.f);
+        value=float(255u-(specTexel(atlasIndex(u,t))&255u))*(1.f/255.f);
     return graphics::frost(value,s.material,s.point,s.ng,u,t);
 }
 // Fixed branches are selected only by callers that checked the material
 // word. Medium probes need the plane and contact without texture work.
-enum class SurfaceRead { Full, Diffusion, Filter, Boundary };
+// Light paths need transmission, coverage and the geometric plane.
+// The opaque BSDF is evaluated later at the receiver.
+enum class SurfaceRead { Full, Diffusion, Filter, Boundary, Transmission };
 template<SurfaceRead Read=SurfaceRead::Full> SG Surface unpack(Hit h,V origin,V dir) {
     const Quad& q=params.sections[h.instance][h.primitive>>1];
     unsigned tri=h.primitive&1, m=q.material, k=Read==SurfaceRead::Filter?7u:
@@ -348,6 +377,11 @@ template<SurfaceRead Read=SurfaceRead::Full> SG Surface unpack(Hit h,V origin,V 
         }
         return s;
     }
+    if constexpr (Read==SurfaceRead::Transmission) {
+        // Drops, solid dielectric boundaries and water were handled
+        // above. Keep the pane caps, frosted surfaces and thin filters.
+        if(k!=1 && k!=2 && k!=7) return s;
+    }
     if(k==SPRAY_MATERIAL) {
         // The parcel encloses many tiny scattering droplets. Its projected
         // streak is shaded as a smooth ellipsoid under the incident light.
@@ -384,11 +418,20 @@ template<SurfaceRead Read=SurfaceRead::Full> SG Surface unpack(Hit h,V origin,V 
     float u,t;
     quadUv(q,tri,v,w,u,t);
     unsigned tex=texel(u,t);
-    V tint=quadTint(q,tri,v,w);
+    const bool corners=(m&0x00fffffbu)==0x006e6000u;
+    V tint;
+    if(corners) {
+        tint=gray(1.f);
+        s.ns=interpolatedNormal(a,b,c,v,w,n);
+    } else tint=quadTint(q,tri,v,w);
+    if (params.panels && h.instance>=params.panelBase) {
+        const auto& model=params.panels[h.instance-params.panelBase];
+        if (model.flat) tint=rgbaVertex(model.tint);
+    }
     V srgb=rgbaVertex(tex)*tint;
 #ifdef SPECTRALGI_REALTIME
     float leafLod=0.f;
-    if(k==4 && (m&FOLIAGE) && !params.leafOff && !(params.flags&REFERENCE) && params.atlas) {
+    if(Read!=SurfaceRead::Transmission && canopy(m) && !params.leafOff && !(params.flags&REFERENCE) && params.atlas) {
         const V vEye=s.point-read3(params.camera);
         leafLod=leafMinification(sqrtf(dot3(vEye,vEye)));
         V sum;
@@ -429,6 +472,7 @@ template<SurfaceRead Read=SurfaceRead::Full> SG Surface unpack(Hit h,V origin,V 
         s.coverage=sat((texAlpha-.7f)*(1.f/.3f));
         if(s.coverage<=0.f) return s;
     }
+    if constexpr (Read==SurfaceRead::Transmission) return s;
     const int at=atlasIndex(u,t);
     if(k==5) {
         const unsigned mode=lamp::mode(m);
@@ -436,7 +480,7 @@ template<SurfaceRead Read=SurfaceRead::Full> SG Surface unpack(Hit h,V origin,V 
         const V base=albedo*(scale*mask);
         s.emission=mask>0.f && stockTorch(mode,scale)?torchRadiance(q,u,t,scale,base):graphics::emission(base,u,t);
     }
-    unsigned spec=params.specAtlas?params.specAtlas[at]:0x00000a28u;
+    unsigned spec=params.specAtlas?specTexel(at):0x00000a28u;
     // A moving model can share an atlas texel between different parts.
     // The cutout marker carries smoothness and the bare metal tag in
     // the upper half word. Reuse the generated LabPBR decode below.
@@ -454,7 +498,7 @@ template<SurfaceRead Read=SurfaceRead::Full> SG Surface unpack(Hit h,V origin,V 
         s.pigment=(m>>24)&31u;
 #endif
     if(params.normalAtlas) {
-        unsigned nt=params.normalAtlas[at];
+        unsigned nt=normalTexel(at);
         float x=(nt&255u)*(2.f/255.f)-1.f, y=((nt>>8)&255u)*(2.f/255.f)-1.f;
         s.albedo=s.albedo*(((nt>>16)&255u)*(1.f/255.f));   // material AO
         if(fabsf(x)+fabsf(y)>.02f) {
@@ -462,14 +506,15 @@ template<SurfaceRead Read=SurfaceRead::Full> SG Surface unpack(Hit h,V origin,V 
             float du1=b.u-a.u,dv1=b.v-a.v,du2=c.u-a.u,dv2=c.v-a.v, det=du1*dv2-du2*dv1;
             if(fabsf(det)>1e-12f) {
                 V T=(e1*dv2-e2*dv1)*(1.f/det), B=(e2*du1-e1*du2)*(1.f/det);
-                T=unit(T-n*dot3(n,T));
-                V Bo=cross3(n,T);
+                T=unit(T-s.ns*dot3(s.ns,T));
+                V Bo=cross3(s.ns,T);
                 if(dot3(Bo,B)<0.f) Bo=-Bo;
-                s.ns=unit(T*x+Bo*y+n*sqrtf(sat(1.f-x*x-y*y)));
+                const V mapped=unit(T*x+Bo*y+s.ns*sqrtf(sat(1.f-x*x-y*y)));
+                if(!corners || dot3(mapped,n)>.001f) s.ns=mapped;
             }
         }
     }
-    if(k==4 && (m&FOLIAGE) && !params.leafOff) {
+    if(canopy(m) && !params.leafOff) {
         // Leaf orientation. A fancy leaf block stands for a volume of leaves, but it is drawn as six sheets whose texels
         // all faced the cube's sides: a vertical side got no sun at noon (neither reflected nor through its translucency
         // lobe, both around the face normal), the inside of a block - seen through every hole - only light that came in
@@ -517,6 +562,10 @@ template<SurfaceRead Read=SurfaceRead::Full> SG Surface unpack(Hit h,V origin,V 
             }
         }
 #endif
+    }
+    // A pack's bent panels and tangent-space maps have already supplied the shading normal.
+    // Keep the same two-sided scattering and transmission energy as the procedural canopy.
+    if(k==4 && (m&FOLIAGE) && !params.leafOff) {
         s.leaf=true;
         // The leaf texture is what a leaf REFLECTS (vanilla shows it as the lit leaf); a real leaf transmits about as much
         // as it reflects (green: R ~ T ~ .1-.15). Reading the texture as reflection + transmission together halved the

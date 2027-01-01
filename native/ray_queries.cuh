@@ -8,6 +8,11 @@ SG void describe(Output& out,const Surface& s,bool front,const Wavelengths& w) {
     out.material=s.material;
     out.instance=s.instance;
     out.quad=s.quad;
+    if (params.panels && s.instance>=params.panelBase) {
+        const auto& model=params.panels[s.instance-params.panelBase];
+        out.instance=model.section;
+        out.quad+=model.first;
+    }
     out.area=0.f;
     if(kind(s.material)==5) {
         // Geometric area is independent of emitter selection, UV cropping

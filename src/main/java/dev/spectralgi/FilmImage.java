@@ -21,6 +21,28 @@ public record FilmImage(int width, int height, int channels, float[] pixels) {
     /** Read a SpectralGI uncompressed float RGB EXR, including negative samples. */
     public static FilmImage rgb(Path path) throws IOException { return ExrWriter.read(path, 3); }
 
+    /**
+     * Convert a final linear Rec.709 RGB image to nonnegative HDR. Preserves positive luminance and
+     * in-gamut pixels, including values above one. Does not modify the signed source or apply exposure.
+     */
+    public FilmImage nonnegativeRgb() {
+        require(3);
+        float[] result = new float[pixels.length];
+        LinearRgb.convert(pixels, 0, result, width * height);
+        return new FilmImage(width, height, 3, result);
+    }
+
+    /** Export to a new float EXR, PFM or top-left NumPy H x W x RGB array, one row at a time. */
+    public void saveRgb(Path out) throws IOException {
+        require(3);
+        LinearRgb.save(out, width, height, LinearRgb.image(width, height, pixels));
+    }
+
+    /** Stream a signed SpectralGI RGB EXR into a new nonnegative EXR, NPY or PFM. */
+    public static void convertRgb(Path source, Path out) throws IOException {
+        ExrWriter.convertRgb(source, out);
+    }
+
     /** Read a SpectralGI premultiplied weather EXR. */
     public static FilmImage weather(Path path) throws IOException { return ExrWriter.read(path, 4); }
 

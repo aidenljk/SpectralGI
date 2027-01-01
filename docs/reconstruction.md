@@ -3,7 +3,72 @@
 The response to one wavelength can have negative linear RGB components. For instance, a camera
 that records only X has a *negative* green response. Clipping that channel before averaging
 adds energy and can turn a saturated cyan pool grey. The path integrators, film sums and
-reference EXRs retain the signs. Only the inputs to a neural image filter change coordinates.
+reference EXRs retain the signs. The neural filter has a working space of
+its own. Use [nonnegative linear RGB](#export-nonnegative-linear-rgb) for
+tools that expect positive image data.
+
+## Export nonnegative linear RGB
+
+With EXR output on, new photos include **`color.exr`** by default. It is
+the scene-linear image after optional denoising and weather composition,
+before exposure, bloom, the display transform and shader pack post.
+`render.txt` records the source layer and transform. Keep the original
+`beauty.exr`, signed `denoised.exr` and compositing layers for further work.
+
+* Photos accept `--color-exr off`. PNG-only output skips all EXRs.
+* Movies can request `--color-exr on` for `frame-NNNNN-color.exr`. It is
+  off by default. One extra 3840 × 2160 float RGB layer occupies about
+  95 MiB per frame. The still and movie settings are independent.
+* For an existing SpectralGI RGB EXR, choose a new output path. The
+  converter needs Java 21 or newer and runs without a GPU.
+
+```powershell
+$rgb = @('-cp','build/libs/spectralgi-0.6.0.jar','dev.spectralgi.Headless','rgb')
+java @rgb beauty.exr linear.exr
+java @rgb denoised.exr pixels.npy
+java @rgb composite.exr linear.pfm
+```
+
+The [PowerShell batch converter](../tools/Convert-LinearRgb.ps1) accepts a list of files
+or a pipeline. Run from the release folder or a built checkout. Use `-WhatIf` for a
+dry run. The script checks all output names up front. A corrupt input stops the
+batch and leaves any files already converted. Each Java process uses at most
+64 MiB of heap. Use `-Jar` for a specific mod build and `-Java` for its runtime.
+
+```powershell
+.\tools\Convert-LinearRgb.ps1 -InputFile beauty.exr,denoised.exr -OutDirectory .\positive -Format npy
+Get-ChildItem .\renders -Recurse -File -Filter beauty.exr | .\tools\Convert-LinearRgb.ps1 -WhatIf
+```
+
+The default is a sibling with the suffix `-rgb.exr`. With an explicit output
+directory each basename must be unique. The input format is uncompressed,
+32-bit scanline RGB as written by SpectralGI. A NumPy array is
+little-endian float32, top row first, with shape `(height,width,3)`
+and channel order RGB. PFM uses the bottom row first. The Java
+`FilmImage.rgb(path)` reader returns the signed bottom-up source.
+Use `nonnegativeRgb()` for a converted copy or `saveRgb(path)` to export.
+For an existing file, `FilmImage.convertRgb(source, destination)`
+and the `rgb` command only keep a scanline and the EXR offset table
+in memory. They write a temporary file and publish the destination
+after checking all scanlines. Choose a new output path.
+Avoid running the conversion on normals, masks or signed differences.
+
+```python
+import numpy as np
+image = np.load("pixels.npy", mmap_mode="r", allow_pickle=False)
+assert np.isfinite(image).all() and (image >= 0).all()
+red = image[..., 0]
+```
+
+The conversion targets the renderer's linear Rec.709 primaries. It
+preserves in-gamut pixels including highlights above 1. If a channel
+is negative, compute `m = min(R,G,B)` and
+`Y = 0.2126 R + 0.7152 G + 0.0722 B`. For positive Y the new triple
+is `(RGB − m) × Y / (Y − m)`. This is the first boundary on the line
+from the neutral point at the same luminance towards the original colour.
+Nonpositive Y becomes black. Use the signed file if later stages will
+change primaries, mix exposures or average frames. The mapping is
+nonlinear and a later colour matrix can introduce negatives again.
 
 ## Working space
 
@@ -101,7 +166,7 @@ A film and the settings used to display it can be kept separately. The
 Java 21 or newer and run from the checkout in PowerShell.
 
 ```powershell
-$head = @('--enable-native-access=ALL-UNNAMED','-cp','build/libs/spectralgi-0.5.0.jar','dev.spectralgi.Headless','develop')
+$head = @('--enable-native-access=ALL-UNNAMED','-cp','build/libs/spectralgi-0.6.0.jar','dev.spectralgi.Headless','develop')
 java @head denoised.exr still.png --view harbour.sgscene --look on
 java @head beauty.exr proof.png --view harbour.sgscene --denoiser oidn --weather weather.exr --display perceptual
 java @head frame.aov close.png --exposure 1.45 --pack examples/packs/lens.sgi

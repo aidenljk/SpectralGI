@@ -26,33 +26,43 @@ JAVA = (("ObserverTest", "-DcpuOnly=true"), ("PigmentTest", "-DcpuOnly=true"),
         ("dev.spectralgi.api.WavelengthSamplerTest",),
         ("GraphicsProgramTest", "-Dparser=true"), ("dev.spectralgi.FogVolumeTest",), ("dev.spectralgi.SnowCoatingTest",), ("dev.spectralgi.LivePackTest",), ("WindTrackTest",), ("dev.spectralgi.WeatherTrackTest",), ("dev.spectralgi.ClimateWindowTest",), ("SceneFormatTest",), ("dev.spectralgi.LiveDisplayTest",),
         ("dev.spectralgi.FrameStreamTest", "-Xmx32m", "-XX:MaxDirectMemorySize=12m"),
-        ("dev.spectralgi.CheckpointStreamTest", "-Xmx128m"), ("dev.spectralgi.OfflineDefaultsTest",), ("dev.spectralgi.JobArchiveTest",), ("dev.spectralgi.RecordingWriterTest",), ("dev.spectralgi.CinemaLockTest",),
+        ("dev.spectralgi.CheckpointStreamTest", "-Xmx128m"), ("dev.spectralgi.OfflineDefaultsTest",), ("dev.spectralgi.JobArchiveTest",), ("dev.spectralgi.RecordingWriterTest",), ("dev.spectralgi.RecordingDeltasTest",), ("dev.spectralgi.CinemaLockTest",),
         ("dev.spectralgi.CameraTrackTest",), ("dev.spectralgi.FrameMotionTest",), ("dev.spectralgi.ShutterFilmTest",), ("dev.spectralgi.FilmScriptTest",),
         ("dev.spectralgi.ReferenceEnvironmentTest",), ("dev.spectralgi.FrameBudgetTest",), ("dev.spectralgi.ResolutionTest",),
-        ("dev.spectralgi.FrameBlocksTest",), ("BubbleColumnsTest",), ("MineralLightTest",),
-        ("TerrainCodecTest",), ("dev.spectralgi.TorchCaptureTest",), ("dev.spectralgi.TorchFlameTest",),
+        ("dev.spectralgi.FrameBlocksTest",), ("BubbleColumnsTest",), ("MineralLightTest",), ("LanternPrintTest",),
+        ("FootprintTest",),
+        ("TerrainCodecTest",), ("dev.spectralgi.ContactBoundaryTest",), ("dev.spectralgi.TorchCaptureTest",), ("dev.spectralgi.TorchFlameTest",),
         ("dev.spectralgi.TorchCaptureTest", "-Dspectralgi.torchFlame=false"),
         ("FilmFrameTest",), ("dev.spectralgi.FilmImageTest",), ("dev.spectralgi.FilmStatisticsTest",),
         ("dev.spectralgi.StarGuideTest",), ("dev.spectralgi.BoatTrailTest",), ("dev.spectralgi.WaterPatchTest",),
          ("dev.spectralgi.EntityAtlasTest",), ("dev.spectralgi.NativeCacheTest",), ("dev.spectralgi.FocusTrackTest",), ("dev.spectralgi.SectionSweepTest",), ("dev.spectralgi.HorizonTileTest",),
         ("dev.spectralgi.DistantMeshTest",), ("dev.spectralgi.LandscapeExtentTest",),
         ("dev.spectralgi.TerrainEdgeTest",), ("dev.spectralgi.RegionChunkReaderTest",),
-        ("MaterialMapTest",), ("dev.spectralgi.ModelPaletteTest",), ("dev.spectralgi.ModelMeshTest",),
+        ("MaterialMapTest",), ("MaterialGraphTest", "-Xmx32m"), ("dev.spectralgi.MaterialIndexTest", "-Xmx32m"),
+        ("dev.spectralgi.MaterialTilesTest", "-Xmx32m"), ("dev.spectralgi.PanelPackingTest",),
+        ("dev.spectralgi.LinearRgbTest", "-Xmx16m"), ("dev.spectralgi.DetailLayoutTest",), ("AngularDiscTest",),
+        ("dev.spectralgi.DetailFilterTest","-Xmx32m"),
+        ("dev.spectralgi.ModelPaletteTest",), ("dev.spectralgi.ModelMeshTest",),
         ("PackExamplesTest",), ("PackFileTest",), ("dev.spectralgi.PostChainTest",))
-GPU = (("OpticsCheck",), ("ExposureTest",), ("NativeBoundaryTest",), ("NativeLifetimeTest",), ("dev.spectralgi.FilmSpaceTest",),
+GPU = (("OpticsCheck",), ("ExposureTest",), ("NativeBoundaryTest",), ("NativeLifetimeTest",), ("dev.spectralgi.LiveMaterialTest",), ("dev.spectralgi.FilmSpaceTest",),
        ("dev.spectralgi.WaterPathTest",), ("dev.spectralgi.LandscapeUploadTest",),
        ("dev.spectralgi.FilmImageTest", "-Ddevelop=true"),
        ("dev.spectralgi.EntityAtlasTest", "-Dgpu=true"), ("GeometryLifetimeTest",),
        ("GraphicsProgramTest",), ("dev.spectralgi.FogVolumeTest", "-Dnative=true"), ("dev.spectralgi.SnowCoatingTest", "-Dnative=true"), ("ObserverTest",), ("PigmentTest",), ("LeafOpticsTest",), ("HeightFogTest",), ("TerminalSegmentTest",),
        ("dev.spectralgi.ShutterRenderTest",), ("dev.spectralgi.ShutterRenderTest", "-Dcpu=true"),
        ("dev.spectralgi.CinemaIntegratorTest",), ("dev.spectralgi.RecordingReplayTest",), ("dev.spectralgi.LiveTimingTest",),
-       ("dev.spectralgi.AdaptiveLifecycleTest",), ("dev.spectralgi.AdaptiveMovieTest",), ("dev.spectralgi.AdaptiveStartupTest",),
+       ("dev.spectralgi.GuideHistoryTest",), ("dev.spectralgi.AdaptiveLifecycleTest",),
+       ("dev.spectralgi.AdaptiveMovieTest",), ("dev.spectralgi.AdaptiveStartupTest",),
        ("dev.spectralgi.ReconSupportTest",), ("dev.spectralgi.ReconBoundaryTest",),
        ("dev.spectralgi.ReconForegroundTest", "-Dcloud=true"),
        ("dev.spectralgi.CameraGlintTest",), ("dev.spectralgi.DirectDiskTest",),
        ("dev.spectralgi.WaterImageTest",), ("dev.spectralgi.PoolBoundaryTest",),
        ("dev.spectralgi.CinemaIntegratorTest", "-Dspectralgi.cinemaRr=1"),
-       ("RayQueryTest",), ("PaneSeamTest",), ("ManifoldParity",),
+       ("RayQueryTest",), ("VertexNormalsTest",), ("PanelQueryTest",),
+       ("dev.spectralgi.PanelOpacityTest",), ("dev.spectralgi.TextureResidencyTest",),
+       ("dev.spectralgi.LiveDetailTest",),
+       ("dev.spectralgi.LunarPrintTest",),
+       ("PaneSeamTest",), ("ManifoldParity",),
        ("ManifoldParity", "-Dcpu=true", "-Ddisp=true", "-Dlevel=319.9",
         "-Dwidth=48", "-Dheight=30", "-Druns=6", "-Dsamples=96"),
        ("ReflectedSunTest",), ("TankSunTest",), ("PoolWallTest",), ("ShoreSunTest",),
@@ -161,6 +171,9 @@ def java_case(args, base, java, cp, sequence, inputs):
     # Keep outputs isolated while using one verified DLL set per report.
     env.setdefault("SPECTRALGI_NATIVE_CACHE", str(base / "native-cache"))
     env.pop("SPECTRALGI_READ_SAMPLE", None)
+    if name in ("dev.spectralgi.TextureResidencyTest", "dev.spectralgi.PanelOpacityTest"):
+        env.setdefault("SPECTRALGI_TEXTURE_STREAM", "2")
+        env["SPECTRALGI_MATERIAL_LOG"] = "1"
     if name == "dev.spectralgi.ReconForegroundTest":
         env.update(SPECTRALGI_RECONNECT="1", SPECTRALGI_RECON_PILOT="0")
     if name == "dev.spectralgi.WaterImageTest":
@@ -308,7 +321,8 @@ def main():
         files = sorted(TESTS.glob("*.java")) + sorted((TESTS / "terrain").glob("*.java"))
         files.append(ROOT / "tools/OpticsCheck.java")
         selected = {case[0] for case in jvm}
-        for folder, name in (("bubble-columns", "BubbleColumns"), ("mineral-light", "MineralLight")):
+        for folder, name in (("bubble-columns", "BubbleColumns"), ("mineral-light", "MineralLight"),
+                             ("ginkgo", "LanternPrint")):
             if name + "Test" in selected:
                 files.extend([TESTS / "examples" / (name + "Test.java"),
                               ROOT / "examples" / folder / (name + ".java")])

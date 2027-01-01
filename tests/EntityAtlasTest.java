@@ -36,7 +36,19 @@ public final class EntityAtlasTest {
         require(Arrays.equals(shelf.place("c", texture(8, 1, -3)), new int[]{0, 3, 8, 1}), "Shelf wrap");
         require(shelf.rows == 4 && shelf.patches.size() == 3, "Unexpected patch count");
         ByteBuffer src = bytes(8 * 4 * 4).putInt(0, 32).position(19);
-        ByteBuffer atlas = EntityAtlas.append(src, 8, 4, 4, 17);
+        ByteBuffer atlas = EntityAtlas.plane(8, 4, 4, 17);
+        atlas.put(0,src,0,8*4*4);
+        require(atlas.position()==0 && atlas.remaining()==8*8*4, "Wrong plane size");
+        require(EntityAtlas.blockRgbaBytes(16384,16384)==1<<30, "Maximum staging size");
+        try {
+            EntityAtlas.blockRgbaBytes(32768,16384);
+            throw new AssertionError("Accepted an unrepresentable atlas");
+        } catch (IllegalArgumentException expected) {
+            require(expected.getMessage().contains("32768x16384"), "Missing dimensions");
+        }
+        require(EntityAtlas.availableRows(16384,16384)==0, "Maximum area");
+        require(EntityAtlas.availableRows(8192,32767)==0, "Incomplete entity row group");
+        require(EntityAtlas.availableRows(32768,8184)==8, "Wide block atlas");
         require(src.position() == 19 && atlas.getInt(0) == 32, "Block atlas changed");
         EntityAtlas.apply(atlas, 8, 4, shelf.patches);
         for (int y = 0; y < 4; ++y) for (int x = 0; x < 8; ++x) {
@@ -127,7 +139,7 @@ public final class EntityAtlasTest {
         NativeBridge.loadOffline();
         try {
             NativeBridge.offlineReset();
-            ByteBuffer atlas = EntityAtlas.append(bytes(8 * 4 * 4), 8, 4, 4, 0xff404040);
+            ByteBuffer atlas = EntityAtlas.plane(8, 4, 4, 0xff404040);
             NativeBridge.offlineAtlas(8, 8, atlas);
             NativeBridge.offlineAtlasRows(4);
             ByteBuffer floor = bytes(100);

@@ -74,7 +74,7 @@ struct Projector {
     std::vector<Rule> rules;
     std::vector<Row> synthesize{angles};
 
-    Projector() {
+    explicit Projector(double aperture) {
         // At 360 nm and r = 56 um we need fewer than 1056 amplitude
         // coefficients. Check the exact order before each integration.
         for(int size:{128,256,384,512,640,768,960,1152,1408,1728,nodes})
@@ -82,11 +82,11 @@ struct Projector {
         // The average of P_n over a uniform source cap is its zonal
         // convolution multiplier. Fold in (2n+1)/(4 pi) for synthesis.
         std::array<double,nodes+1> limb{};
-        legendre(1.-disc,nodes+1,[&](int n,double p){ limb[n]=p; });
+        legendre(1.-aperture,nodes+1,[&](int n,double p){ limb[n]=p; });
         for(int i=0;i<angles;i++) {
             const double x=std::cos(degrees(i)*mie::pi/180.);
             legendre(x,nodes,[&](int n,double p) {
-                const double scale=n==0?1.:(limb[n-1]-limb[n+1])/disc;
+                const double scale=!aperture?2*n+1:n==0?1.:(limb[n-1]-limb[n+1])/aperture;
                 synthesize[i][n]=p*scale/(4.*mie::pi);
             });
         }
@@ -154,8 +154,8 @@ Output calculate(const Projector& grid,double nm,int steps,bool uniform) {
 } // namespace
 
 int main(int argc,char** argv) {
-    if(argc<2 || argc>8) {
-        std::fputs("cloud output.f64 [threads [radii [first-nm [step-nm [count [uniform]]]]]]\n",stderr);
+    if(argc<2 || argc>9) {
+        std::fputs("cloud output.f64 [threads [radii [first-nm [step-nm [count [uniform [diameter-deg]]]]]]]\n",stderr);
         return 1;
     }
     const int jobs=argc>2?std::atoi(argv[2]):4;
@@ -164,10 +164,14 @@ int main(int argc,char** argv) {
     const double step=argc>5?std::atof(argv[5]):5.;
     const int count=argc>6?std::atoi(argv[6]):wavelengths;
     const bool uniform=argc>7 && std::atoi(argv[7])!=0;
+    // A zero diameter records the point response for a runtime cap.
+    const double degrees=argc>8?std::atof(argv[8]):0.;
+    if(!(degrees>=0. && degrees<=6.5)) return 1;
+    const double s=std::sin(degrees*mie::pi/720.);
     if(jobs<1 || jobs>256 || steps<8 || count<1 || !(step>0 && start>=360. && start+step*(count-1)<=830.))
         return 1;
     auto now=std::chrono::steady_clock::now();
-    const Projector grid;
+    const Projector grid(argc>8?2.*s*s:disc);
     std::atomic<int> next{0};
     std::vector<Output> data(count);
     std::vector<std::thread> workers;

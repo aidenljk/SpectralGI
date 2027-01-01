@@ -22,6 +22,248 @@ maps in a [material callback](extensions.md#ship-a-fabric-extension).
 * Alpha values 1 through 254 contribute emission. Both endpoints are dark. The emitting quads also
   participate in explicit light sampling where the geometry supports it.
 
+## Large block packs
+
+[Inspect an unfamiliar ZIP](../tools/materials/README.md#inspect-a-resource-pack-before-loading-a-world)
+to count potential detail pages, animation grids and replacements for leaf
+models. A matching client log supplies the actual atlas dimensions.
+
+[Evening Ginkgo](../examples/ginkgo/README.md) is a working 128–1024 px
+pack and a test garden. Two leaf textures and a bark tile serve every
+ginkgo in the scene. Each leaf cluster has four sticks and eleven
+double-sided cards. Every painted stem starts on a joint, even after the
+blockstate has rotated the model. The ordinary leaves of naturally
+generated trees keep their original models. Fallen and floating fans
+sample parts of the same leaf textures.
+
+The renderer separates the shared texture, the placement of a model
+and the lighting of each hit. One 1024 × 1024 albedo, specular and normal
+set has 12 MiB of RGBA texels. Repeating that block uses the same set.
+The [Kiln examples](../examples/kiln/README.md) generate colour textures
+and bake optical parameters using [graph instances](extensions.md#author-a-material-once).
+
+For a large collection, the block stitcher uses a 128 × 128 version of
+each eligible texture. The selected full maps occupy a separate part of
+the same atlas. Terrain uploads redirect the existing UVs once. A ray
+can read the atlas without asking the streaming system for a page.
+The source pack stays intact. The ordinary Minecraft block atlas sees
+the lower resolution version for streaming textures, including when
+rendering with the vanilla pipeline.
+
+| Launch option | Behaviour |
+| --- | --- |
+| `-Dspectralgi.detailPoolMiB=-1` | Automatic. Enter streaming at 32 × 1024² eligible source texels. Allow up to 240 MiB for full-resolution rows. |
+| `-Dspectralgi.detailPoolMiB=96` | Stream eligible sprites even in a small pack. Reserve at most 96 MiB for the extra rows. |
+| `-Dspectralgi.detailPoolMiB=0` | Keep the original sizes in the stitch. |
+| `-Dspectralgi.detailRadius=-1` | Automatic range, in blocks. Set 1–512 for a fixed range or 0 to consider all loaded sections. |
+| `-Dspectralgi.keepCompanions=true` | Keep paired `_s` and `_n` files in the albedo stitch as well. Useful for textures referenced only by runtime code. |
+| `-Dspectralgi.textureWorkers=2` | Limit concurrent image decodes during reload. The default is one worker per three logical CPUs, capped at four and one per GiB of maximum heap, with at least one. Manual range 1–8. |
+| `-Dspectralgi.detailUploadMicros=900` | Target render-thread submission time per frame. Use 1–10000 microseconds for strips of up to 131072 texels, or 0 for an entire sprite. A strip may overrun the target. |
+| `-Dspectralgi.detailView=false` | Select detail by distance alone. See [the turning test](testing.md#turning-in-a-room-with-a-full-texture-pool). |
+| `-Dspectralgi.detailDepth=false` | Disable near-field correction for cutout masks that disagree with the raster proxy. |
+| `-Dspectralgi.detailLog=true` | Report the published sprite, slot and pending count. |
+| `-Dspectralgi.detailTimings=true` | Log render-thread CPU time in microseconds, including packing, binding and submitting sections. GPU execution follows submission. This option can produce large logs. |
+
+The budget covers extra RGBA rows for the three planes together.
+It excludes the base atlas, entity area, decoder, scene and acceleration
+structures. A row must fit its entire width. At 2048 pixels wide a row
+of 1024 textures costs 24 MiB. The same square can hold one 1024,
+four 512 or sixteen 256 tiles, including mixtures of smaller sizes.
+If the budget or atlas height cannot hold a row, eligible sprites stay
+at stitch resolution. This applies even to a 1 MiB budget. Use zero to
+disable the size reduction. An unscaled atlas can exceed the scene limit
+of 268,435,456 texels or 32,768 pixels on either axis. The client checks
+both before allocating its upload buffer.
+
+* The loader handles static, square, external block PNGs of 256, 512
+  and 1024 pixels. Smaller sprites including 128 stay native. Other shapes
+  and animated sprites follow the ordinary loader, including square
+  grids and timelines that repeat one frame. Filtering settings and a
+  single whole-image frame in `.png.mcmeta` keep the sprite eligible.
+  In that case only the 128 px stitch omits the frame declaration,
+  so an explicit 1024 px frame still works. See the
+  [mixed animation check](testing.md#single-frame-material-declarations-and-animated-grids).
+  [Animation tests](testing.md#cost-of-updating-animated-blocks) cover
+  1024 × 1024 frames within a 4096 × 4096 sheet. During interactive
+  playback the renderer reads the rectangle given by the game's upload
+  callback, including its row stride. It copies the new pixels before
+  returning. A paused reference view keeps a private copy of only the
+  last frame for each animated sprite. Returning to live rendering
+  applies these copies before tracing the next view.
+  Unreferenced pairs of LabPBR maps are read directly. The loader scans
+  model JSON first to preserve suffixes used as actual colours.
+* The base filter averages colour in linear light with alpha weights.
+  Binary cutouts get coverage control. The PBR loader reuses a small ring
+  of buffers and consumes results in atlas order so two simultaneous
+  decodes cannot change the winner of an edit. During play, a single
+  worker decodes a requested full tile, including normals and optical parameters, into a reusable
+  buffer. The render thread publishes it only when the upload succeeds.
+  Close surfaces take priority. A slot stays immutable until every
+  referencing section moves to its fallback or leaves the scene.
+* When eligible textures outnumber the available slots, the live camera
+  first filters sections by distance to their bounding boxes. The automatic
+  range is twice the distance at which a front-facing block projects to
+  128 display pixels. It rounds up to a multiple of eight within 32–512
+  blocks, so zooming in can bring more sections into range. A section
+  stays active for another 12 blocks on exit to prevent flicker. A range
+  of zero removes the distance gate while keeping the memory limit.
+* Within this range, a compact bit mask records which four-block cells
+  use each sprite. The closest cell sets the priority. A cell well outside
+  the view gets a penalty which can at most triple its effective distance.
+  This lets a nearby surface behind the camera retain detail in a reflection.
+  A small head turn, a step or a change to the field of view need not
+  evict anything. The waiting tile must have a clear advantage over
+  all occupants of the space it needs. The pool size does not change.
+* A still chooses its own set with the same view preference and saves
+  the texels and ordinary UVs together. A recording uses distance at the
+  first frame and freezes these assignments, so
+  a newly visible material may remain at stitch resolution. Texture
+  promotions alone never enter the recorded stream of geometry changes.
+  Either file opens on another machine without the source pack.
+* Specular and normal textures can share identical 16 × 16 pages after a
+  full byte comparison. Noisy authored maps can be almost entirely
+  unique. Their memory use can approach the dense representation.
+
+### Cutout depth at close range
+
+A coarse mask can leave tiny visible green pixels in the holes in a
+full-resolution leaf. At full traced coverage the compositor accepts
+the traced depth at blocks marked by resident, promoted cutouts near
+the eye. It checks 27 sections, spanning the eye's own 16³ section
+and its neighbours. The complete mask occupies 13.5 KiB. A mesh edit,
+an outstanding upload or retirement of a slot removes its eligibility.
+The ordinary terrain depth test remains in effect outside that mask,
+including at the edge of the traced world. The correction requires the
+main, matching-size depth attachment and OpenGL 4.5 or
+[ARB_texture_barrier](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_texture_barrier.txt).
+The mask is at block resolution. It cannot distinguish two independent
+mods drawing different surfaces inside the same marked block.
+
+A recorded section uses the fixed movie atlas. The recorder compares
+its final terrain bytes, including medium, tint and UV changes. While
+the detached base is saving it can compare directly against the source.
+The background writer then releases these views and retains a SHA-256
+digest per section. Rebuilding an unchanged neighbour adds no terrain
+delta. New sections, real edits, removal and reinsertion retain their
+order. Entity updates and explicit public `RecordingWriter.create` calls
+keep their existing semantics.
+
+### Highlights in the 128 px fallback
+
+A sharp normal map carries information about highlight width. A plain
+average can turn a brushed surface into a mirror. The filter uses the
+[composite texture principle](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/ECompositeTextureMode)
+with an adaptation for LabPBR. It recovers the complete unit normal from
+the two tangent components and averages the vectors with alpha weights.
+The missing squared length `v = 1 - dot(mean, mean)` estimates the spread
+inside each footprint. For perceptual roughness `r`, the output is
+`(r^4 * (1 - v) + v)^(1/4)`. Constant normals retain their original gloss.
+
+A polished surface can contain an isolated steep scratch. If a direction
+occupies a fraction `f > 0.5` of visible area, the filter blends the mean
+towards that direction by `2f - 1` before normalization and multiplies
+`v` by `(2 - 2f)^2`. A weighted vote finds the candidate, then a second
+pass checks the fraction. Ambient occlusion and height remain linear.
+This is an approximation to a footprint with many normal directions.
+A single isotropic lobe cannot resolve multiple separate reflections.
+
+For metallic surfaces the filter maintains separate counts for named
+metals. A mixture of two IDs must never select an unrelated third metal.
+Transparent padding has zero weight. The emission reducer treats the
+LabPBR sentinel 255 as dark and carries fractional emission into the
+next occupied cell. The selected full texture bypasses all these reductions.
+
+### Shape-changing leaves
+
+For cutout leaves the captured quads define the geometry. A leaf block
+can use a sprite from a different namespace. The owner block tag can
+identify the plain cutout in that case. Explicit panels keep their own
+shape, orientation and UVs. Ordinary cubic leaves retain their existing
+foliage treatment. Solid fast leaves have no cutout coverage.
+
+A face can be in the next block or outside the section. On the render
+thread, the atlas owner indexes the leaf models for the current world,
+including every weighted child of a standard model and each matching
+multipart component. A corner must agree in position and UV after one
+common integer translation. Cyclic permutations and reversed winding
+are allowed. The tolerance is 1.5 compact vertex units (1.5 / 32768).
+The translated block must still match the source leaf type. This test
+classifies a face. It never snaps the mesh to the template.
+
+Untinted boxes using a fully opaque single-frame sprite can form a
+woody support. All four corners must meet at least three faces of the
+same sprite. The support keeps the solid or cutout layer supplied by
+the terrain builder. It receives no leaf transmission. This convention
+works across the seven directional lists of one model. A branch drawn
+as a flat cutout on a shared translucent leaf sprite is ambiguous. Give
+it a separate opaque box for the woody response.
+
+The index holds at most 32,768 non-cubic candidate faces, visits up to
+eight nesting levels and asks custom generators for one deterministic
+variant. Dynamic or unrecognised meshes still come from the captured
+vertex buffers, with a block lookup from the face centre as a fallback.
+Add `-Dspectralgi.detailTimings=true` to check the index size, skipped
+block types and build time in the client log.
+
+If a model supplies both windings for a renderer with back-face culling,
+one two-sided panel can serve both sides. The section builder compares
+adjacent panels in opposite cyclic order. It requires exactly matching
+positions, UVs, colour bytes and material, one flat tint and an affine
+chart on a parallelogram. A warped face, a mirrored UV seam or a different
+back texture stays separate. The first face defines the tangent frame.
+The reduced count is used by uploads, snapshots, recordings and hit IDs.
+Set `-Dspectralgi.keepLeafBacks=true` before loading a world to retain
+both face IDs, for example when comparing with a previous capture.
+
+A compact terrain builder may deliver the supports in separate batches
+by culling direction. For matched leaf models the section writer gathers
+their faces into one run per owning block. Solid supports follow the
+baked model order, with capture order breaking ties. Sheets retain their
+relative order for the opposite-winding test. Grouping never changes
+the corners, UVs or diagonal of a face. A ray query identifies the face
+in this captured section, so use snapshot-local IDs when debugging.
+
+The native builder shares a triangle acceleration structure for repeated
+panel models only when the translation reconstructs every original
+position exactly. Flat tints can vary per copy. Packed face identities
+are retained by the ray query API. Sections with little repetition or
+unsupported data use the ordinary triangle path. On supported devices,
+an opacity micromap can resolve uniform parts of a mask. Mixed regions
+still test the actual texture. Translated pieces with identical triangle
+UVs at the same subdivision can reuse their classified opacity bits.
+For an inferred model without an explicit leaf profile, the first
+panel can carry a run-start bit (`0x8000`). The builder proposes a
+translation from the mean of all corners in that run. Legacy sections
+can use the centre of each face. The exact reconstruction check applies
+to both. A run may include a solid support (`0x200`), a cutout support
+(`0x204`) or a leaf (`0x704`). Inspect the low 8 bits for the surface
+kind. The high pigment byte is independent of the run-start bit.
+
+A CPU cache keeps up to 64 triangle masks. On the GPU, triangles can
+index a common pattern and separate models can share a micromap array
+when its subdivision level and all packed bytes agree. A patch to the
+atlas clears overlapping CPU masks and turns off the affected placements'
+micromaps. Those placements retain the triangles and consult the current
+alpha value at each hit. Ordinary opaque and uninstanced cutout faces can
+change texture coordinates while retaining their acceleration structure.
+A change of geometry, material, contact data or a UV-dependent panel
+requires a rebuild. Use `SPECTRALGI_PANEL_INSTANCES=0` to compare unshared
+terrain and `SPECTRALGI_PANEL_OMM_BAKE=0` to compare without the bake.
+
+The [tree study](../examples/ginkgo/README.md#follow-a-leaf-to-its-trunk)
+lets you inspect a baked model and its joints in a browser.
+The [capture checker](../examples/ginkgo/verify_capture.py) reads a
+snapshot through the public scene loader. It checks each baked cluster
+against the rotations and variants allowed by the pack and counts
+coincident stem pivots with their multiplicities. This catches an extra
+card replacing a missing one at a different joint. It also checks the
+leaf role of each fan and the positions of the woody support faces in
+both solid and cutout layers.
+
+This path operates on the baked terrain mesh. External geometry added
+only by a shader at draw time needs its own mesh provider. To author a
+smooth mesh in a scene, see [corner normals](extensions.md#author-a-material-once).
+
 ## Optical constants
 
 The [source table, bibliography and bake](../tools/materials/README.md) cover Fe, Au, Al, Cr, Cu,

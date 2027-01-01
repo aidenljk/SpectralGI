@@ -54,6 +54,11 @@ record CinemaPlan(int first, int end, boolean exr, boolean png, boolean aov, boo
             case "aov" -> aov = true;
             default -> throw new IllegalArgumentException("Expected --output full, png, exr or aov");
         }
+        if (options.containsKey("color-exr")) {
+            boolean enabled=Headless.toggle(options,"color-exr");
+            if (enabled && !exr) throw new IllegalArgumentException("--color-exr on needs --output full or exr");
+            settings.cinemaColorExr=enabled;
+        }
         return new CinemaPlan(first,end,exr,png,aov,resume,pose,focus,weather,shutter,interpolate);
     }
 

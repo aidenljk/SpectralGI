@@ -3952,3 +3952,269 @@ were 20.84 and 20.68 ms, then 77.88 and 77.21 ms respectively.
 This bounds the observed cost on one RTX 5060 Laptop GPU in a
 stationary capture. Traversal and drawing distant chunks in Minecraft
 are outside this timing.
+
+## 2027-01-01 • Adaptive path selection under trees
+
+The pilot for Adaptive can consume most of the budget for a short film
+under a tree. A dry daylit canopy has many visible thin surfaces and a
+large sky source. Local bidirectional tests bought little here. Reuse
+the 96 × 54 water survey to count the first visible materials. The code
+in [camera_coverage.h](../native/transport/camera_coverage.h) requires
+at least 10% actual leaf hits and 0.5% unobstructed openings above the
+horizon. Fewer than 2% of the rays can hit glass or show water. At most
+1% can see emitters. Also require daylight above 0.5, the sun above the
+horizon, and the camera in air. A miss, a generic alpha mask and the wood
+of a leaf model do not count as leaves. Classifications use a pinhole
+survey without reading any of the radiance samples.
+
+[Fixed-time test](testing.md#selecting-camera-paths-for-a-still) on an
+RTX 5060 Laptop GPU (621.47), 480 × 270, same build, same scene, same
+transport. Switch Canopy paths off for A, on for B. Each arm has four
+independent seeds in two groups. Pair the seeds across arms and run
+A–B–B–A. The time cap is per seed after warmup. Compare signed raw
+films with the mean of four other plain path films at 512 spp each
+(1024 each for shade). Each relative error uses the absolute luminance
+difference divided by the nonnegative reference luminance plus 5% of
+its image mean, then averaged over pixels and trials. Variance is the
+mean of unbiased per-pixel sample variances over the four films.
+
+| Shot | Cap | First iteration ms A → B | Image iterations A → B | Y variance change | Relative error A → B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ginkgo shade | 12 s | 1694 → 34 | 89 → 730.5 | −57.3% | 17.65% → 11.34% |
+| Dense grove | 6 s | 888 → 28 | 59.75 → 439.25 | −77.6% | 11.25% → 6.31% |
+| Ginkgo fork | 6 s | 1036 → 32 | 55.5 → 374 | −88.3% | 16.36% → 9.37% |
+| Fern close-up | 6 s | 563 → 20 | 124 → 835.5 | −59.5% | 3.63% → 2.62% |
+| Fern in dim rain | 6 s | 540 → 557 | 127.75 → 123.75 | +0.8% | 4.10% → 4.15% |
+
+The last row is a negative control. Both arms ran the ordinary tiled
+pilot. The 6 s runs ranged from 5.98 to 6.04 s in mean GPU time.
+Image iterations count completed film passes and exclude measuring
+work. A change in iteration count alone cannot establish a change in
+error. A finite camera-path reference shares implementation choices
+with B and is itself noisy. Standard deviations of the four reference
+image means were 0.010–0.039% of their respective means. These timings
+say little about a long run on a rare caustic. Turn the shortcut off
+for a direct comparison there. CPU, manual and forced strategies keep
+their own estimators.
+
+### Separating geometry, light and the print
+
+The [garden](../examples/ginkgo/README.md) checks both its authored
+elements and exported geometry. The seed 37 layout has 1,137 connected
+wood blocks, 2,796 sprays, 30,756 double-sided fan cards and 67,104
+support faces on those sprays. The test follows final block writes,
+model rotations and the painted stem at the bottom of each card. A
+separate capture test checks the multiplicity at each support, the
+actual corners and the surface labels across solid and cutout layers.
+For two versions of Sodium, changing the layer of the supports left the
+same wood and leaf scattering labels.
+
+At 1600 × 900 and 128 samples, compare the garden's `bough` capture
+under one exposure. Moving only the cloud field 280 blocks along the wind
+left a break behind the moon. The measured near-lamp box is x=342..565,
+y=644..818 in the developed PNG. It contained 4,223 pixels with all three
+channels at least 235. Lowering the actual lantern by three stops removed
+them, but also reduced the 95th percentile of encoded luma over the
+foliage (x=0..571, y=0..504) from 109.4 to 63.3. A full-frame logarithmic
+shoulder on its own reduced lunar texture contrast. Keeping the light
+source and applying a foreground curve with `LanternPrint` removed those
+bright pixels with foliage at 108.9. The standard deviation over the lunar
+patch (x=1039..1072, y=413..448) changed from 9.9 to 10.0. These are
+appearance checks on the 8-bit print. They say nothing about path
+convergence or absolute lunar radiance. The curve lives in the optional
+example. It leaves the EXRs intact.
+
+### Related design choices in Unreal Engine 5.9
+
+| Reference | What to inspect in SpectralGI |
+| --- | --- |
+| [Epic's texture streaming overview](https://dev.epicgames.com/documentation/en-us/unreal-engine/texture-streaming-overview-for-unreal-engine) | View-dependent requests, a budget and priorities. [DetailAtlas](../src/main/java/dev/spectralgi/DetailAtlas.java) holds a 128 px fallback and complete selected triplets. Indirect rays can see off-camera blocks, so facing only biases priority. |
+| [Instanced meshes](https://dev.epicgames.com/documentation/unreal-engine/instanced-static-mesh-component-in-unreal-engine?lang=en-US) | Split shared geometry from placement. Require exact triangle reconstruction and preserve individual tint, material and face queries. See [shape-changing leaves](materials.md#shape-changing-leaves). |
+| [Material instances](https://dev.epicgames.com/documentation/en-us/unreal-engine/instanced-materials-in-unreal-engine) | Compile a parameterized parent once and vary a small set of parameters per instance. SpectralGI evaluates the [material graph](extensions.md#author-a-material-once) while baking the texture. Camera, shadow and photon rays all read the resulting maps. |
+| [Single Layer Water](https://dev.epicgames.com/documentation/unreal-engine/single-layer-water-shading-model-in-unreal-engine) | Classify the relevant work before launching a special pass. Here the offline camera survey also sees through glass. The [renderer](water.md#choosing-a-photo-estimator) traces transport including submerged paths. The survey has no authority to reject a ray or truncate a path. |
+| [Sky Atmosphere](https://dev.epicgames.com/documentation/en-us/unreal-engine/sky-atmosphere-component-in-unreal-engine) | Separate atmospheric transport tables and the image of the light source. Compare the [sky](daylight.md) with the [lunar display response](../native/atmosphere/lunar_print.h). Changing a print cannot change the irradiance of a surface. |
+
+These comparisons describe design decisions. The timings in this log are for SpectralGI running on its own test scenes. There is no Unreal runtime dependency or cross-engine speed claim.
+
+### Reading a surface on a shadow or photon path
+
+The live RGB [shadow test](../native/live/lighting.cuh) and
+[solar photons](../native/live/photons.cuh) use
+`unpack<SurfaceRead::Transmission>`. Shading at the opaque receiver
+happens later. The solar walk still needs the actual plane, contact,
+upper triangle, foam coverage, thin-film colour, pane relief and frost.
+The early return for a tinted frame is **after** decoding its coverage.
+[The host test](../tests/native/transmission_read.cpp) checks 180,224
+pairs including contacts, dry and wet panes, filters and a wake tile.
+
+The following development experiment isolated just that read on one
+fixed live RGB program. Both arms used the same experimental solar
+launch, the two light samplers and the same queue. A third arm outlined
+the BSDF evaluator and a fourth did both. Each ran the seven scenes
+then repeated them in reverse program and scene order. Use
+[StageScan](../tools/qa/StageScan.java), 194 frames, first third warmup,
+flags 783, five scattering events, grid 320, 960 × 540 to 1920 × 1080
+with DLSS on an RTX 5060 Laptop GPU. Times are means of two GPU
+percentiles per scene, in ms.
+
+| View | Full p50 | Short read p50 | Full p90 | Short read p90 |
+| --- | ---: | ---: | ---: | ---: |
+| Shallows from above | 17.69 | 17.38 | 19.95 | 19.19 |
+| Submerged shelf | 19.93 | 19.75 | 21.83 | 21.71 |
+| Window | 25.97 | 25.40 | 27.86 | 28.62 |
+| Pier | 15.71 | 15.61 | 17.80 | 17.64 |
+| Cabin | 22.57 | 21.81 | 25.37 | 23.89 |
+| Harbour | 16.10 | 15.92 | 18.01 | 17.85 |
+| Garden, below canopy | 23.22 | 22.70 | 25.80 | 25.12 |
+
+The average of the seven p50 changes was −1.74%. The p90 rose in the
+window shot. Small differences can be clock variation. In eight other
+paired readbacks of 384 frames at 480 × 270 the largest mean absolute
+difference in the temporal mean of linear luminance was less than
+0.000003% of the corresponding frame mean. Use pre-history output for
+this check. A snapshot of the DLSS display also includes frame timing.
+
+Outlining `evalBsdf` saved some first-link time. The combined experiment
+used a 4,818,408-byte fixed module and first prepared the program in
+47.7 s. The short read alone used 6,227,260 bytes and 76.7 s. In that
+experiment the combined version increased the two walks' live state
+from 512/544 to 608/608 bytes and saved only 0.70% averaged across the
+seven views. Kept the short read with inline BSDF evaluation.
+
+### Where a water photon lands
+
+In [the interactive map](../native/live/photon_launch.cuh) the core
+centre uses the horizontal coordinates of the eye plus two blocks
+along the camera. The map centre still looks ahead nine blocks. A
+10-block interval at most 1.9 times as dense along each axis costs
+samples on either side. The projected flux follows the actual
+stratum area, including any rounding when dividing the three
+intervals. This leaves the footprint, number of rays, radius and
+memory allocation alone. The grid check covers 21,896
+configurations, including sub-threshold grids and very uneven splits.
+
+A receiver two blocks below the launch plane shifts the important
+part of the square by two times the cotangent of the solar elevation.
+At low sun a porch view regressed by 16.3% in region variance.
+The concentration now falls smoothly to zero as that shift goes
+from two to five blocks. A high viewpoint had a different failure.
+The target under the camera covers little of the picture. Restore
+uniform spacing when separation from the surface increases from
+five to seven and a half blocks. Use the existing water index for
+this test, including a nearby level if the pool is terraced.
+
+Kept [pre-history samples](../tests/TransportVariance.java) at
+480 × 270 for 384 frames in eight views and 384 × 216 for 256 frames
+in seven more after 32 warmup frames per view, RGB,
+five bounces, 320 × 320 photons. Temporal power of the mean of
+16 × 16 blocks of compressed luminance changed by −71.4% looking
+down, −36.0% underwater, −59.0% in the bay and −19.3% at the channel.
+With 16-frame averaging the changes were −64.9%, −25.0%, −52.1%
+and −14.4%. Eleven other views changed by less than 0.1%.
+The largest absolute change of frame mean linear Y was 0.082%.
+The finite-radius estimator remains biased. Averaged energy alone
+cannot establish local accuracy.
+
+A separate sweep at 320 × 180 varied the vertical solar direction
+from 0.32 through 0.99 for 192 frames each in eight scenes. With only
+the sun correction, 27/88 cases improved by over 5% on the 16 × 16
+measure and 4/88 regressed by over 5%, all at the elevated arrival.
+The height correction retained the 27 improvements and removed all
+four regressions. The worst increase was 4.0% in the bay. The
+largest absolute change in mean linear Y was 0.24%. These runs
+isolate variance, with presentation and frame interval excluded.
+
+### Animated frames at high resolution
+
+[The animation callback](../src/main/java/dev/spectralgi/SpectralClient.java)
+uses a read-only window into the current upload, with the sheet's
+stride. A 1024-wide vertical strip can also use one contiguous copy.
+A deferred frame still needs ownership until reference accumulation
+ends. A borrowed window never survives its callback. The renderer
+keeps its own snapshot bytes and the CUDA upload is always fenced.
+The [JNI bounds check](../native/host.cpp) includes every gap except
+the one after the final row. Equal outer rows can be skipped without
+changing the animation clock.
+
+There were two independent costs on the renderer side.
+
+* On a regular atlas eight consecutive 1024 × 1024 updates could
+  request 32 MiB of pinned pages. The same ring now receives at most
+  1 MiB per request from this path. Other uses of that ring can have
+  larger high-water marks. In a sweep of up to eight simultaneous
+  frames, trying 1, 2 and 4 MiB slices in both orders, 1 MiB with
+  contiguous copies did best. Using two 2 MiB slots made 512 × 512
+  updates wait.
+* In a live high-resolution pool, a colour edit could resend all
+  three maps. [Residency](../native/texture_residency.h) now keeps the
+  subset of edited slots that need the paired material maps. A colour
+  animation on either side of a simultaneous detail upload leaves the
+  latter's mask intact. A new slot or a rebuilt table still publishes
+  every map.
+
+[AtlasTime](testing.md#cost-of-updating-animated-blocks) on the same
+RTX 5060 Laptop GPU. Compare checkpoint builds within 0.6 development
+in A B B A order. Packed A predates the animation changes. Wide A
+already accepts the source stride and resends all three resident maps.
+Each arm has two runs, each with 96 measured frames per case (80 wide)
+after 20 warmups. Values are the average of two p50 or p95 frame
+times in ms including a 32 × 32 render and a blocking linear readback.
+The inputs are prepared direct buffers. This omits both the former
+game-side copy and the vanilla texture upload.
+
+| Atlas | Frame size × count | A p50 | B p50 | A p95 | B p95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Pool | 128 × 8 | 0.465 | 0.353 | 0.655 | 0.518 |
+| Pool | 512 × 8 | 3.332 | 1.608 | 3.955 | 1.943 |
+| Pool | 1024 × 8 | 13.320 | 7.562 | 15.059 | 8.747 |
+| Pool, wide | 1024 × 8 | 13.574 | 8.161 | 15.939 | 10.587 |
+| Plain | 128 × 4 | 0.298 | 0.310 | 0.506 | 0.516 |
+| Plain | 512 × 8 | 1.137 | 1.142 | 1.550 | 1.492 |
+| Plain | 1024 × 8 | 6.581 | 5.425 | 7.030 | 6.082 |
+
+The small plain-atlas cases show little benefit, with some increases.
+The 4096 × 2048 benchmark reserves 1536 more rows for the pool case
+and references the complete block area. A more selective view can be
+cheaper. Do not extrapolate these differences to an entire game frame.
+
+[LiveMaterialTest](../tests/LiveMaterialTest.java) exercises the bottom
+right of a sheet, bad strides, short buffers and the final pixel.
+[ReferenceDeltaTest](../tests/ReferenceDeltaTest.java) samples the fifth
+slice after overwriting the source, using the RGB and spectral modes.
+[LiveDetailTest](../tests/LiveDetailTest.java) mixes changes to the
+base and detail planes on the GPU. The [cache test](../tests/native/texture_residency.cpp)
+covers duplicate edits, both orderings and compaction.
+
+### Inspecting the generated tree and a third-party ZIP
+
+[Evening Ginkgo's optional study](../examples/ginkgo/README.md#follow-a-leaf-to-its-trunk)
+recovers the foreground tree by walking the actual block writes back to
+their foundation. The exporter requires the captured UVs to map to exact
+copies of the source colour tiles. It keeps the captured inset and corner
+positions. A browser uses a directional preview and a small shadow map.
+The wind-280 bough capture gave 12,373 quads and 3,421 double-sided
+cards. The study can isolate the nine blades on a single card, the four
+joints of the terminal shoot, its parent arm and the whole tree.
+
+A radius threshold crossing a diagonal blade could expose one isolated
+texel for a single step. Delay each early blade pixel until its first
+four-connected neighbour appears. The reveal map is auxiliary. Both
+the original and the augmented generator produced byte-identical ZIPs
+for the four sizes. Replaying 101 integer percentages at each size and
+both leaf colours gave 808 connected masks. The exporter also checks
+the four-connected components at every possible new minimum. A fresh
+component must contain a texel with no earlier neighbour.
+
+[The pack inspector](../tools/materials/README.md#inspect-a-resource-pack-before-loading-a-world)
+reads only headers and JSON before a game is started. A matching client
+log later supplies the actual dimensions for the whole-row calculation.
+Eleven isolated launch logs agreed on companion count and detail layout.
+With 299 eligible 1024 px tiles and a 4096 × 2048 base, a 1 MiB budget
+allowed zero tiles. A 48 MiB budget allowed four. Automatic selection
+allowed twenty. The pack also names a specular file directly in a model.
+Removing both companions indiscriminately would hide that texture.
+The mixed-size test had 39 eligible sprites, 32 slots of 256 px and
+room for two complete 1024 px squares in a 24 MiB row. An animated
+4096 px sheet with 1024 px frames kept its timeline, beside nine
+static candidates and eight 1024 px slots in a 96 MiB pool. These byte
+counts concern the three extra planes before GPU page sharing.

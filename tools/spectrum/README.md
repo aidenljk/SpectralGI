@@ -214,6 +214,52 @@ test](../../tests/CloudSpectrumTest.java) checks the sign of the
 smooth-minus-rough contrast at seven angles, for 450, 550 and 665 nm,
 through both finite and infinite segments under sunlight and moonlight.
 
+## Cloud scattering under a finite Moon
+
+The solar tables already include a fixed angular disc. For a Moon with
+an adjustable diameter, start from the point response to avoid integrating
+the source twice. Run the liquid and ice generators above first. The last
+two arguments on the first line select the nonuniform radius grid and
+a zero-diameter source. Omitting the diameter keeps the fixed solar cap.
+
+```powershell
+./cloud.exe cloud_point.f64 7 131072 360 2.5 189 0 0
+python tools/spectrum/encode_cloud.py cloud_point.f64 --point
+python tools/spectrum/encode_ice.py grid.f64 --point --check check.f64 --midpoints between.f64
+python tools/qa/validate.py native --only cloud_optics --only lunar_print --only cloud_shadow
+```
+
+The encoders write [liquid](../../native/cloud_source_data.h) and
+[ice](../../native/ice_source_data.h) tables of rank 24 and 48.
+The last two ice inputs are optional and only evaluate interpolation.
+Here are the point-response errors before averaging over the disc.
+Relative L2 sums squared residuals over the whole array, then divides
+the Euclidean norm by that of the reference. The maximum uses the
+relative error at each individual angle and wavelength.
+
+| Validation set | Relative L2 | Maximum relative error |
+| --- | ---: | ---: |
+| Liquid, 94 reserved wavelengths | 0.0000948 | 0.001330 |
+| Ice, 94 reserved wavelengths | 0.0001143 | 0.018923 |
+| Ice, 188 additional midpoints | 0.0001014 | 0.022692 |
+
+[The host kernel](../../native/atmosphere/cloud_source.h) integrates
+piecewise-linear angular basis functions against the visible arc of a
+spherical cap. It uses a three-point Gauss rule on each overlapping
+interval and the same weights across wavelengths. It normalises the
+result over the sphere before projecting into linear RGB. A narrow
+spectral peak can give a signed primary at this step. Keep that signed
+contribution for transport and apply the selected output transform
+at the end.
+
+Point responses are decoded on demand. The renderer caches the kernel
+by angular size and crystal or liquid family, then interpolates between
+the necessary profiles. Under moonlight the cloud calculation uses a
+uniform disc. The visible Moon has phase and terrain detail. Legacy
+snapshots with a zero angular field retain their original fixed cap.
+The GPU [cloud test](../../tests/CloudSpectrumTest.java) also checks
+finite and distant clouds under the 3.2° disc.
+
 ## Lunar surface and broadband response
 
 Use the [NASA CGI Moon Kit](https://science.nasa.gov/svs/cgi-moon-kit/).

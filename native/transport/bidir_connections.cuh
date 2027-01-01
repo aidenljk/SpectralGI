@@ -171,3 +171,7 @@ template<class T> V connect(const T& tracer,const State& st,const Hitinfo& hi,co
 #endif
     return color;
 }
+
+#if defined(SPECTRALGI_OPTIX) && (defined(SG_VCM) || !defined(SG_SPLIT))
+#include "volume_connections.cuh"
+#endif

@@ -7,6 +7,7 @@ import dev.spectralgi.api.Pigment;
 import dev.spectralgi.api.Environment;
 import dev.spectralgi.api.GraphicsProgram;
 import dev.spectralgi.api.MaterialTexture;
+import dev.spectralgi.api.MaterialGraph;
 import dev.spectralgi.api.PackFile;
 import dev.spectralgi.api.SpectralExtension;
 import dev.spectralgi.api.SpectralIntegrator;
@@ -170,21 +171,39 @@ final class GraphicsBridge {
         return current;
     }
 
-    record Edit(Provider provider, MaterialMode mode) {}
+    record Edit(Provider provider, MaterialMode mode, MaterialGraph.Instance graph) {}
     static List<Edit> material(String id) {
         if (providers.isEmpty()) return List.of();
         List<Edit> edits = new ArrayList<>();
         for (var p : providers) if (!p.failed) {
             try {
                 var mode = Objects.requireNonNull(p.extension.material(id));
-                if (mode != MaterialMode.SKIP) edits.add(new Edit(p, mode));
+                var graph = Objects.requireNonNull(p.extension.materialGraph(id)).orElse(null);
+                if (mode != MaterialMode.SKIP || graph != null) edits.add(new Edit(p, mode, graph));
             } catch (RuntimeException | LinkageError problem) { p.fail(problem); }
         }
         return edits;
     }
-    static boolean emitter(List<Edit> edits) {
-        for (var edit : edits) if (edit.mode == MaterialMode.EMITTER) return true;
+    static boolean emitter(List<Edit> edits, boolean hasS) {
+        for (var edit : edits) if (edit.mode == MaterialMode.EMITTER ||
+            edit.graph != null && edit.graph.writes(MaterialGraph.Output.EMISSION, hasS)) return true;
         return false;
+    }
+    static boolean subsurface(List<Edit> edits, boolean hasS) {
+        for (var edit : edits) if (edit.graph != null && edit.graph.writes(MaterialGraph.Output.SUBSURFACE, hasS))
+            return true;
+        return false;
+    }
+    /** Freeze the closed graphs on the render thread. A mixed callback
+     * chain must retain its declaration order and thread affinity. */
+    static List<MaterialGraph.Instance> pureGraphs(List<Edit> edits) {
+        if (edits.isEmpty()) return List.of();
+        var instances=new ArrayList<MaterialGraph.Instance>(edits.size());
+        for (var edit : edits) if (!edit.provider.failed) {
+            if (edit.mode!=MaterialMode.SKIP || edit.graph==null) return List.of();
+            instances.add(edit.graph);
+        }
+        return List.copyOf(instances);
     }
     private static int[] copy(IntBuffer buffer, int offset, int stride, int w, int h) {
         int[] result = new int[Math.multiplyExact(w, h)];
@@ -194,6 +213,10 @@ final class GraphicsBridge {
     static void texture(List<Edit> edits, String id, int w, int h, int offset, int stride, boolean hasS, boolean hasN,
                         IntBuffer a, IntBuffer s, IntBuffer n) {
         for (var edit : edits) if (!edit.provider.failed) {
+            // Only the closed renderer-owned graph can touch a strided atlas. Third-party
+            // callbacks still get isolated copies and cannot retain a reference into the atlas.
+            if (edit.graph != null) edit.graph.bake(w,h,offset,stride,hasS,hasN,a,s,n);
+            if (edit.mode == MaterialMode.SKIP) continue;
             var t = new MaterialTexture(id, w, h, hasS, hasN,
                     copy(a, offset, stride, w, h), copy(s, offset, stride, w, h), copy(n, offset, stride, w, h));
             try {

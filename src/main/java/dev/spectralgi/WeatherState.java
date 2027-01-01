@@ -40,7 +40,8 @@ final class WeatherState {
     static volatile boolean roughGlass = Settings.flag("roughGlass", true);
     static volatile boolean aerial = Settings.flag("aerialPerspective",true);
     static volatile boolean lunar = Settings.flag("lunarPhase", true);
-    static volatile float moonDiameter = Settings.number("moonDiameter", 1.25f, .1f, 4);
+    static volatile float moonDiameter = Settings.number("moonDiameter",
+            Environment.GAME_MOON_DIAMETER, .1f, Environment.MAX_MOON_DIAMETER);
     private static final boolean darkAdaptation = Settings.flag("darkAdaptation", true);
     static volatile boolean daylightBalance = Settings.flag("daylightBalance", true);
     static volatile boolean stellar = Settings.flag("stellarSky", true);

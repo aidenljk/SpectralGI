@@ -12,22 +12,23 @@ namespace sgi {
 // the dry variant for water displacement. Collapse faces in the index
 // buffer so lighting, material and subsurface ids remain unchanged.
 void Renderer::maskedSection(const Key& key,Section& section,bool dry) {
-    if (dry && section.water.original.size()==section.count) return;
+    const unsigned count=section.regularCount();
+    if (!count || (dry && section.water.original.size()==count)) return;
     const size_t row=4*sizeof(Vertex);
-    vertices.reserve(gpu,row*section.count);
+    vertices.reserve(gpu,row*count);
     CUDA_MEMCPY2D copy{};
     copy.srcMemoryType=copy.dstMemoryType=CU_MEMORYTYPE_DEVICE;
     copy.srcDevice=section.quads.get();
     copy.srcPitch=sizeof(Quad);
     copy.dstDevice=vertices.get();
     copy.dstPitch=copy.WidthInBytes=row;
-    copy.Height=section.count;
+    copy.Height=count;
     CU(cuMemcpy2DAsync(&copy,gpu.stream));
-    const size_t bytes=size_t(section.count)*6*sizeof(unsigned);
+    const size_t bytes=size_t(count)*6*sizeof(unsigned);
     water.dryIndices.reserve(gpu,bytes);
     auto staging=transfer(bytes);
     unsigned* out=reinterpret_cast<unsigned*>(staging.data());
-    for (unsigned i=0;i<section.count;++i) {
+    for (unsigned i=0;i<count;++i) {
         const unsigned a=i*4;
         const unsigned face[6]={a,a+1,a+2,a,a+2,a+3};
         std::memcpy(out+6*i,face,sizeof(face));
@@ -38,8 +39,8 @@ void Renderer::maskedSection(const Key& key,Section& section,bool dry) {
     if(section.seams) section.seams->suppress(hide);
     staging.to(water.dryIndices.get(),0,bytes);
     auto& handle=dry?section.dryHandle:section.handle;
-    handle=triangles(section.count,sizeof(Vertex),water.dryIndices.get(),section.geometryFlags,
-                     dry?section.dryGas:section.gas,Build::Static,compactSize(key,section,dry));
+    handle=triangles(count,sizeof(Vertex),water.dryIndices.get(),section.geometryFlags,
+                     dry?section.dryGas:section.gas,Build::Static,compactSize(key,section,dry),section.cutoutOffsets());
 }
 
 // Keep airborne parcels in a separate GAS after all persistent instances.
@@ -253,11 +254,16 @@ void Renderer::prepareWater(const CameraBlock& camera) {
     upload(launchParams,&p,sizeof(p));
     launch(WaterHeight,b.fine*(b.rate+1)*(b.rate+1),1);
     launch(WaterMesh,water.count,1);
+    const auto previousHandle=water.handle;
     water.handle=triangles(water.count,sizeof(Position),indices.get(),OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT,
                            water.gas,rebuild?Build::Dynamic:Build::Refit);
     water.previous=waves;
     std::copy_n(camera.data(),3,water.eye);
-    sceneDirty=true;
+    // A wave refit can move the child's bounds without changing any
+    // descriptor. This only applies inside one stable water window.
+    if (!sceneDirty && water.moving && refittableInstances && scene && previousHandle==water.handle)
+        waterBoundsDirty=true;
+    else sceneDirty=true;
 }
 
 // The Java medium comes from the unmodified game. Override only a water

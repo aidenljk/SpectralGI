@@ -208,7 +208,7 @@ def report(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scene", type=Path, nargs="+")
-    parser.add_argument("--jar", type=Path, default=ROOT / "build/libs/spectralgi-0.5.0.jar")
+    parser.add_argument("--jar", type=Path, default=ROOT / "build/libs/spectralgi-0.6.0.jar")
     parser.add_argument("--out", type=Path, required=True, help="a new scratch directory")
     parser.add_argument("--test", choices=ARMS)
     parser.add_argument("--candidate", type=Path, help="Compare a second jar with --jar, without changing sampler flags")

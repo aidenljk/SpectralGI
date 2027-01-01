@@ -33,26 +33,45 @@ final class ExrWriter {
     }
 
     private static void write(Path file, int width, int height, FloatBuffer data, int channels) throws IOException {
-        if (data.remaining() != RenderIO.bytes(width, height, channels)) throw new IOException("EXR pixel count");
+        write(file, width, height, data, channels, null, false);
+    }
+
+    static void writeColor(Path file, int width, int height, float[] rgb, boolean create) throws IOException {
+        writeColor(file, width, height, LinearRgb.image(width, height, rgb), create);
+    }
+
+    static void writeColor(Path file, int width, int height, LinearRgb.Rows rows, boolean create) throws IOException {
+        write(file, width, height, null, 3, rows, create);
+    }
+
+    private static void write(Path file, int width, int height, FloatBuffer data, int channels,
+                              LinearRgb.Rows convert, boolean create) throws IOException {
+        int values = RenderIO.bytes(width, height, channels);
+        if (convert == null && data.remaining() != values) throw new IOException("EXR pixel count");
         ByteBuffer h = header(width, height, channels).data();
         final int headerBytes = h.position();
         final long rowBytes = 8L + channels * 4L * width;
         final long first = headerBytes + 8L * height;
-        RenderIO.replace(file, false, out -> {
+        RenderIO.Writer writer = out -> {
             out.write(h.array(), 0, headerBytes);
             ByteBuffer table = ByteBuffer.allocate(8 * height).order(ByteOrder.LITTLE_ENDIAN);
             for (int y = 0; y < height; ++y) table.putLong(first + y * rowBytes);
             out.write(table.array());
             ByteBuffer row = ByteBuffer.allocate((int)rowBytes).order(ByteOrder.LITTLE_ENDIAN);
+            float[] mapped = convert == null ? null : new float[3 * width];
             for (int y = 0; y < height; ++y) {
                 row.clear(); row.putInt(y); row.putInt(channels * 4 * width);
                 int src = (height - 1 - y) * width;
+                if (mapped != null) convert.map(y, mapped);
                 for (int c = channels - 1; c >= 0; --c)
                     for (int x = 0; x < width; ++x)
-                        row.putFloat(data.get(data.position() + channels * (src + x) + c));
+                        row.putFloat(mapped == null ? data.get(data.position() + channels * (src + x) + c)
+                                                   : mapped[3 * x + c]);
                 out.write(row.array());
             }
-        });
+        };
+        if (create) RenderIO.create(file, writer);
+        else RenderIO.replace(file, false, writer);
     }
 
     private record Header(ByteBuffer data, int dimensions) {}
@@ -78,42 +97,72 @@ final class ExrWriter {
         return new Header(h, dimensions);
     }
 
-    /** Strictly the two layouts emitted here. In particular, never infer dimensions or channel order
-     * by reading backwards from EOF. Foreign attributes, compressed and tiled EXRs need an EXR library. */
+    /** Foreign attributes, compressed and tiled EXRs need an EXR library. */
     static FilmImage read(Path path, int channels) throws IOException {
-        Header layout = header(1, 1, channels);
-        int length = layout.data().position();
-        ByteBuffer buffer = ByteBuffer.allocate(length).order(ByteOrder.LITTLE_ENDIAN);
         try (FileChannel file = FileChannel.open(path)) {
+            Scanlines rows = new Scanlines(file, path, channels);
+            int stride = rows.w * channels;
+            float[] data = new float[stride * rows.h];
+            for (int y = 0; y < rows.h; y++)
+                rows.read(y, data, (rows.h - 1 - y) * stride);
+            return new FilmImage(rows.w, rows.h, channels, data);
+        }
+    }
+
+    static void convertRgb(Path path, Path out) throws IOException {
+        try (FileChannel file = FileChannel.open(path)) {
+            Scanlines rows = new Scanlines(file, path, 3);
+            LinearRgb.save(out, rows.w, rows.h, (y, data) -> {
+                rows.read(y, data, 0);
+                LinearRgb.convert(data, 0, data, rows.w);
+            });
+        }
+    }
+
+    /** Bound memory by one row and the offset table. Validate every
+     * offset before allowing PFM to consume scanlines bottom first. */
+    private static final class Scanlines {
+        final FileChannel file;
+        final int w, h, channels;
+        private final long first;
+        private final ByteBuffer row;
+        private int next;
+
+        Scanlines(FileChannel file, Path path, int channels) throws IOException {
+            this.file = file;
+            this.channels = channels;
+            Header layout = header(1, 1, channels);
+            int length = layout.data().position();
+            ByteBuffer buffer = ByteBuffer.allocate(length).order(ByteOrder.LITTLE_ENDIAN);
             fill(file, buffer);
-            int w = buffer.getInt(layout.dimensions()) + 1;
-            int h = buffer.getInt(layout.dimensions() + 4) + 1;
+            w = buffer.getInt(layout.dimensions()) + 1;
+            h = buffer.getInt(layout.dimensions() + 4) + 1;
             RenderIO.bytes(w, h, 16);
             if (!buffer.equals(header(w, h, channels).data().flip()))
                 throw new IOException("Expected a SpectralGI " + (channels == 1 ? "Y" : channels == 3 ? "RGB" : "RGBA") + " EXR: " + path);
 
             int rowBytes = 8 + 4 * channels * w;
-            long first = length + 8L * h;
+            first = length + 8L * h;
             if (file.size() != first + (long)rowBytes * h) throw new IOException("Invalid EXR file length");
             ByteBuffer table = ByteBuffer.allocate(8 * h).order(ByteOrder.LITTLE_ENDIAN);
             fill(file, table);
             for (int y = 0; y < h; y++)
                 if (table.getLong() != first + (long)y * rowBytes) throw new IOException("Invalid EXR offset " + y);
 
-            ByteBuffer row = ByteBuffer.allocate(rowBytes).order(ByteOrder.LITTLE_ENDIAN);
-            float[] data = new float[channels * w * h];
-            for (int y = 0; y < h; y++) {
-                fill(file, row);
-                if (row.getInt() != y || row.getInt() != rowBytes - 8)
-                    throw new IOException("Invalid EXR scanline " + y);
-                int start = channels * (h - 1 - y) * w;
-                for (int c = channels - 1; c >= 0; c--) for (int x = 0; x < w; x++) {
-                    float v = row.getFloat();
-                    if (!Float.isFinite(v)) throw new IOException("Nonfinite EXR value at " + x + "," + y);
-                    data[start + channels * x + c] = v;
-                }
+            row = ByteBuffer.allocate(rowBytes).order(ByteOrder.LITTLE_ENDIAN);
+        }
+
+        void read(int y, float[] data, int start) throws IOException {
+            if (y != next) file.position(first + (long)y * row.capacity());
+            fill(file, row);
+            next = y + 1;
+            if (row.getInt() != y || row.getInt() != row.capacity() - 8)
+                throw new IOException("Invalid EXR scanline " + y);
+            for (int c = channels - 1; c >= 0; c--) for (int x = 0; x < w; x++) {
+                float v = row.getFloat();
+                if (!Float.isFinite(v)) throw new IOException("Nonfinite EXR value at " + x + "," + y);
+                data[start + channels * x + c] = v;
             }
-            return new FilmImage(w, h, channels, data);
         }
     }
 

@@ -200,7 +200,7 @@ record SceneEdits(SceneEdits.CameraEdit view, String medium, String coverage, St
         }
         String diameter = options.remove("moon-diameter");
         if (diameter != null) {
-            float degrees = number("moon-diameter", diameter, .1f, 4);
+            float degrees = number("moon-diameter", diameter, .1f, Environment.MAX_MOON_DIAMETER);
             edits.add(env -> env.moonDiameter(degrees));
         }
     }

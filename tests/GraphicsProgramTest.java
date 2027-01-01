@@ -262,7 +262,13 @@ public final class GraphicsProgramTest {
             if(host) rejects(()->NativeBridge.programPost(damaged,new float[3],1,1),"native bubble overread");
         }
         check(max.length==Environment.MAX_CAMERA && Arrays.equals(max,pack.apply(max)),"all weather at capacity");
-        for(float invalid:new float[]{0,.09f,4.01f,Float.NaN,Float.POSITIVE_INFINITY}) {
+        for(float d:new float[]{Environment.EARTH_MOON_DIAMETER,4.01f,
+                Environment.GAME_MOON_DIAMETER,Environment.VANILLA_MOON_DIAMETER,Environment.MAX_MOON_DIAMETER}) {
+            float[] camera=Environment.from(max).moonDiameter(d).snapshot();
+            check(Environment.moonDiameter(camera)==d,"lunar diameter round trip");
+            if(host) NativeBridge.programPost(camera,new float[3],1,1);
+        }
+        for(float invalid:new float[]{0,.09f,6.51f,Float.NaN,Float.POSITIVE_INFINITY}) {
             rejects(()->Environment.from(v32).moonDiameter(invalid),"invalid lunar diameter");
             float[] damaged=Environment.from(extended).moonDiameter(.1f).snapshot();
             damaged[Environment.parameterCount(extended)]=invalid;

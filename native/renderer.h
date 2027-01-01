@@ -14,6 +14,9 @@
 #include "weather_record.h"
 #include "emitter_profile.h"
 #include "live/landscape.h"
+#include "panel_models.h"
+#include "panel_opacity.h"
+#include "texture_residency.h"
 
 #include <algorithm>
 #include <chrono>
@@ -38,6 +41,19 @@
 #include <vector>
 
 namespace sgi {
+
+// OptiX consumes immutable slices. Native callers can supply a private
+// string. A read-only Java mapping is held by NativeBridge for the whole
+// lifetime of the library, including background compiles and world reloads.
+struct ProgramData {
+    std::string storage;
+    const std::string_view bytes;
+    explicit ProgramData(size_t length):storage(length,'\0'),bytes(storage) {}
+    explicit ProgramData(std::string_view mapped):bytes(mapped) {}
+    ProgramData(const ProgramData&)=delete;
+    ProgramData& operator=(const ProgramData&)=delete;
+};
+using ProgramImage=std::shared_ptr<const ProgramData>;
 
 void installCelestialData(const char* stars,size_t bytes,const char* moon,size_t length,
                           const char* galaxy,size_t gridBytes);
@@ -78,8 +94,26 @@ struct LocalEmitter {
     unsigned outside{0xffffffffu};   // medium outside the face (0 air, water material word), 0xffffffff unknown
     bool flatTint{};
 };
+struct PanelMasks {
+    Buffer array;
+    std::vector<unsigned char> patterns;
+    unsigned level{};
+};
+struct PanelAsset {
+    panelModel::Model model;
+    std::shared_ptr<PanelMasks> opacity;
+    Buffer quads,gas;
+    panelOpacity::Rect coverage;
+    bool opacityDisabled{};
+    OptixTraversableHandle handle{};
+};
+struct PanelInstance {
+    panelModel::Copy copy;
+    std::shared_ptr<PanelAsset> asset;
+};
 struct Section {
     Buffer quads, gas, dryGas;
+    residency::Footprint textures;
     OptixTraversableHandle handle{},dryHandle{};
     uint64_t gasBuild{},dryBuild{};
     waterMesh::Sheet water;
@@ -87,6 +121,12 @@ struct Section {
     std::vector<waterMask::Volume> exclusions;
     std::unique_ptr<solidSeams::Layout> seams;
     unsigned geometryFlags{};
+    bool mixedCutouts{};
+    std::vector<PanelInstance> panels;
+    unsigned regularCount() const { return panels.empty()?count:panels.front().copy.first; }
+    CUdeviceptr cutoutOffsets() const {
+        return mixedCutouts ? quads.get()+size_t(regularCount())*sizeof(Quad) : 0;
+    }
     bool replaceWater{}, waterSides{};
     std::vector<LocalEmitter> lights;
     std::vector<windowSun::Pane> panes;
@@ -97,6 +137,7 @@ struct Section {
     Buffer previous;                 // traced entities: the quads' corners one frame ago (setSectionPrevious)
     unsigned previousQuads{};        // 0: none (the section's pixels then move with the camera only)
     uint64_t revision{};             // live content hash or unique offline build number
+    uint64_t shapeRevision{};        // live terrain with streamed detail, excluding eligible UVs
     std::vector<Quad> host;          // CPU workers (Embree), or explicit section diagnostics during replay
 };
 struct Position { float x, y, z; };
@@ -207,9 +248,11 @@ class Renderer {
 public:
     DisplayOptions display;
     Device gpu; // Must outlive every allocation and timer.
-    void initialize(std::shared_ptr<const std::string> image, bool offlineOnly);
-    void setAtlas(int width, int height, const unsigned char* pixels);
-    void updateAtlas(int x, int y, int width, int height, const unsigned char* pixels);
+    void initialize(ProgramImage image, bool offlineOnly);
+    void setAtlas(int width, int height, const unsigned char* pixels, int extra=0);
+    void copyAlbedo(int width,int height,int x,int y,int w,int h,int step,unsigned char* destination) const;
+    void copyPbr(int w,int h,unsigned char* spec,unsigned char* normal) const;
+    void updateAtlas(int x, int y, int width, int height, const unsigned char* pixels, size_t pitch=0);
     void setSection(Key key, const Quad* quads, unsigned count,const landscape::Face* packed=nullptr);
     void setTerrainEdge(int x,int z,int side,const unsigned char* distance);
     void setSectionPrevious(Key key, const float* positions, unsigned count);
@@ -231,7 +274,8 @@ public:
                 "entity patch outside reserved rows");
         updateAtlas(x,y,w,h,pixels);
     }
-    void setAtlasRows(int rows) { atlasUvRows=std::max(0,rows); lightsDirty=true; }
+    void setAtlasRows(int rows);
+    void uploadDetail(int x,int y,int side,const unsigned char* pixels,int first,int rows);
     // Medium around a point of the offline scene (keyframed cinema cameras; see mediumAt in offline.cuh).
     unsigned mediumAt(float x, float y, float z);
     // The free camera can ask for a probe after the current wave mesh
@@ -239,6 +283,8 @@ public:
     static constexpr unsigned ProbeCamera=~0u;
     unsigned frameMedium() const { return allEmitters?offline.cameraMedium:lastMedium; }
     void setPbr(int w, int h, const unsigned char* spec, const unsigned char* normal);
+    void setPbr(int w,int h,const materialPage::Slabs& spec,const materialPage::Slabs& normal);
+    void publishPbr(int w,int h,int extra,std::shared_ptr<materialPage::Images> next);
     float exposure();
     std::array<float,2> nightResponse() const;
     // Display units per radiance unit for this frame (manual exposure, else the last read-back adapted one): the scale
@@ -267,8 +313,8 @@ public:
     // ---- offline renderer (a second instance holds the snapshot scene; integrators in offline.cuh)
     bool allEmitters{};                     // light table over every emitter, global power CDF, hash
     std::vector<Emitter> emitterHost;
-    void attachOfflinePrograms(std::shared_ptr<const std::string> programs);
-    void initializeOffline(std::shared_ptr<const std::string> programs);
+    void attachOfflinePrograms(ProgramImage programs);
+    void initializeOffline(ProgramImage programs);
     void prepareOffline(int w,int h,const OfflineParams& settings,const CameraBlock& camera,const CameraBlock& prev,bool reset,bool cpuOnly,
                         bool queries=false,WeatherExposure exposure={});
     void queryRays(const ray::Input* input,ray::Output* output,unsigned count);
@@ -278,7 +324,7 @@ public:
     void readOverflow(unsigned* out);
     void aovPass(bool setup);
     bool offlinePrecipitation(float* layer,int w,int h);
-    void offlineWaterPath(float* out,int w,int h);
+    void offlineWaterPath(float* out,int w,int h,unsigned char* visible=nullptr);
     bool offlinePrecipitation(float* layer) { return offlinePrecipitation(layer,offlineW,offlineH); }
     size_t filmBytes() const {
         require(offlineW>0 && offlineH>0,"offline renderer is not prepared");
@@ -286,9 +332,15 @@ public:
     }
     int offlinePasses() const { return int(offline.pass); }
     int offlineIteration() const { return bidirIterations; }
-    void resumeOffline(const float* sum,const float* sumSq,const float* albedo,const float* normal,int pass,int iteration);
+    void resumeOffline(const float* sum,const float* sumSq,const float* albedo,const float* normal,
+                       const float* motion,int pass,int iteration);
     std::string adaptiveSummary() const;
+    bool cameraAdaptive() const { return offline.integrator==7 && offline.adaptiveMerging==5; }
     void setAdaptiveWarm(int warm) { adaptiveWarm=warm; }
+    void setAdaptiveBudget(float seconds,float samples,bool waterCamera,bool canopyCamera) {
+        adaptiveSeconds=seconds; adaptiveSamples=samples; adaptiveWaterCamera=waterCamera;
+        adaptiveCanopyCamera=canopyCamera;
+    }
     std::vector<float> starGuide();
     void readOffline(float* sum,float* sumSq,float* albedo,float* normal,float* motion);
     // Ray Reconstruction post-process of cinema frames: the next prepareOffline shifts the film by (sx, sy) pixels (the
@@ -362,7 +414,7 @@ private:
     LiveModule chooseLive(bool spectral,graphics::Mask mask) const;
     LinkedLive linkLive(LiveModule kind,bool background) const;
     void selectLive(LiveModule module);
-    std::shared_ptr<const std::string> liveImage;
+    ProgramImage liveImage;
     std::array<std::string_view,LiveModules> liveCode{};
     std::array<std::unique_ptr<LivePipeline>,LiveModules> livePipelines{};
     LivePipeline* live{};
@@ -477,7 +529,7 @@ private:
     diffusion::Graph diffusionGraph;
     uint64_t diffusionKey{};
     double diffusionX{},diffusionZ{};
-    std::array<float,11> shadowKey{};
+    std::array<float,12> shadowKey{};
     std::array<float,12> chartKey{};
     void preparePrecipitation(Params& p,int w,int h);
     void launchPrecipitation(const Params& p);
@@ -499,7 +551,8 @@ private:
     std::array<float,44> skyKey{};
     std::array<float,3> skyAnchor{};
     Buffer cloudProfile,cloudColour,cloudSingle;
-    float cloudProfileKey=0.f;
+    float cloudProfileKey=0.f,cloudDiscKey=0.f;
+    std::shared_ptr<cloudDrops::Aperture> cloudKernel;
     void prepareCelestialData(const CameraBlock& camera);
     void prepareSky(const CameraBlock& camera,bool fullQuality,int outputW,int outputH);
     void prepareSurface(const CameraBlock& camera);
@@ -570,6 +623,17 @@ private:
     uint64_t rendered{};
     double lastMs{};
     std::map<Key, Section> sections;
+    // Only resident section placements own GPU models. Evict on the last unload.
+    std::unordered_multimap<size_t,std::weak_ptr<PanelAsset>> panelCache;
+    panelOpacity::Cache panelMasks;
+    std::unordered_multimap<size_t,std::weak_ptr<PanelMasks>> opacityCache;
+    Buffer panelTable;
+    unsigned panelCount{},panelBase{};
+    int panelSubdivision{};
+    void invalidateOpacity(int x,int y,int w,int h);
+    bool buildPanelOpacity(PanelAsset& asset);
+    void instancePanels(Section& section,const Quad* data,size_t live);
+    std::shared_ptr<PanelAsset> panelAsset(panelModel::Model&& model);
     std::vector<waterMask::Volume> dryVolumes;
     Buffer dryTable;
     void collectDryVolumes();
@@ -610,7 +674,13 @@ private:
     CUdeviceptr compactSize(const Key& key,Section& section,bool dry);
     void finishCompaction();
     std::unordered_map<GLuint, CUgraphicsResource> pbos;
-    std::vector<unsigned char> cpuAtlas, emissionAlpha;
+    std::vector<unsigned char> cpuAtlas;
+    std::shared_ptr<materialPage::Images> materials;
+    bool detailMaps{};
+    residency::Cache textures;
+    unsigned residentMaps{};
+    void publishTextures();
+    void directTextures();
     lightProfile::Patches lampPatches;
     int atlasWidth{}, atlasHeight{}, emitterCount{}, width{}, height{}, lastFlags{-1}, lastBounces{}, lastGrid{};
     unsigned lastMedium{};
@@ -624,11 +694,13 @@ private:
     CameraBlock previous{};          // Camera relative to the floating origin (as sent by Java).
     double originX{}, originZ{};     // Floating origin (blocks): device coordinates are world - origin.
     // Each family gets an independent OptiX pipeline. A photo pays only for the estimators it uses.
-    enum Family { Core, Bdpt, Vcm, Sppm, Mlt, AdaptiveTiles, Reconnect, Queries, Manifold, Film, LiveSpectrum, SingleSpectrum, FamilyCount };
+    enum Family { Core, Bdpt, Vcm, Sppm, Mlt, AdaptiveTiles, Reconnect, Queries, Manifold, Film, CameraTiles,
+                  CameraReconnect, LiveSpectrum, SingleSpectrum, FamilyCount };
     Buffer queryInput,queryOutput;
     enum OfflineProgram { OPath, OBdpt, OAccumulate, OVcmLight, OVcmCamera, OSppmCamera, OSppmGrid, OSppmPhoton, OSppmUpdate,
                           OMltSample, OMltPublish, OMediumAt, OGuideBuild, OTilePT, OTileBidir, OTileStats, OTileFold,
-                          OReconFold, OTilePTRecon, OQueries, OManifold, OGuides, OSpectral, OBdptLight, OTransmit, OfflinePrograms };
+                          OReconFold, OTilePTRecon, OQueries, OManifold, OGuides, OSpectral, OBdptLight, OTransmit,
+                          OCameraBuild, OCameraPT, OCameraFold, OCameraConnect, OfflinePrograms };
     Buffer bReconImage, bReconOwn;      // wavelength reconnection: splats and own estimates of path-traced pixels
     Buffer bReconStats;                 // its diagnostics counters (SPECTRALGI_RECON_STATS)
     Buffer bReconTile, bReconTileCount; // per tile: runs the reconnection / reconnected samples while deciding that
@@ -664,7 +736,8 @@ private:
         double msFullPass=0;         // ms of a full (bidirectional) light pass (EMA), paths in fullPaths
         int fullPaths=0;
         double cBDcam=0;             // ms per bidirectional pixel, camera pass only (EMA)
-        int nextMeasure=28, period=8;  // next measuring iteration (relative); image iterations between them (8..64)
+        int trials=20, nextMeasure=28, period=8;  // first calibration, next probe and image iterations between probes
+        int probeShift=0;
         bool warm=false;               // started from the previous frame's state (cinema, offlineWarmAdaptive 1)
         float discAlpha=1.f;           // uniform share of the sun-disc mixture (1 = no disc table yet)
         // time accounting for the summary (render.txt): GPU ms of light passes, PT and bidirectional launches, the rest
@@ -684,6 +757,8 @@ private:
         std::string log;
     } adaptive;
     void startAdaptive();
+    static int cameraTileSamples();
+    bool cameraSequence(int samples) const;
     void adaptiveIteration();
     void adaptiveDecide();
     bool useWaterBeam() const {
@@ -692,6 +767,9 @@ private:
     }
     size_t adaptiveLightFloor(size_t pixels, bool caustics) const;
     int adaptiveWarm=0;                // next offline job: 0 cold, 1 continue guides + tile decisions (no measuring), 2 guides only
+    float adaptiveSeconds=0.f,adaptiveSamples=0.f;
+    bool adaptiveWaterCamera=false,adaptiveCanopyCamera=false;
+    float waterCameraShare=-1.f,canopyCameraShare=-1.f;
     void vcmPass(float radius,int lightPaths,bool camera=true);
     struct OfflinePipeline {
         OptixModule module{};
@@ -715,10 +793,14 @@ private:
     static int cameraSplits();
     bool transmissionReady();
     void prepareAdaptive(bool reconnect);
+    bool allowsCameraMerging() const { return offline.adaptiveMerging==1 || offline.adaptiveMerging==2; }
+    Family reconnectFamily() const;
     bool reconOutsideFilm=false;
+    bool reconSmallView=false;
+    float reconWaterShare=-1.f;
     void preparePrograms(int mode,bool reconnect);
     void compileFamily(Family family);
-    std::shared_ptr<const std::string> offlineImage;
+    ProgramImage offlineImage;
     struct OfflineBank {
         std::future<LinkedFamily> spectrum, transmission;
         graphics::Mask boundMask{};
@@ -761,12 +843,17 @@ private:
     CameraBlock offlineCamera{};
     WeatherExposure particleTime;
     OptixTraversableHandle scene{};
+    // Nonzero only for an IAS built with ALLOW_UPDATE. A new child,
+    // pointer, transform or mask always takes the full sceneDirty path.
+    unsigned refittableInstances{};
+    bool waterBoundsDirty{};
     bool waterSides{};
     Transfer transfer(size_t bytes) {
         Staging& s = uploads[uploadCursor++ % uploads.size()];
         s.prepare(gpu.stream, bytes);
         return Transfer(s);
     }
+    void uploadTexture(Buffer& buffer, const void* src, size_t bytes);
     void upload(Buffer& buffer, const void* src, size_t bytes) {
         if (!bytes) return;
         buffer.reserve(gpu, bytes);
@@ -778,7 +865,8 @@ private:
     enum class Build { Static, Dynamic, Refit };
     OptixTraversableHandle build(OptixBuildInput& input,Buffer& output,Build mode=Build::Static,CUdeviceptr compact=0);
     OptixTraversableHandle triangles(unsigned count,unsigned stride,CUdeviceptr indexBuffer,
-                                     unsigned flags,Buffer& output,Build mode=Build::Static,CUdeviceptr compact=0);
+                                     unsigned flags,Buffer& output,Build mode=Build::Static,CUdeviceptr compact=0,
+                                     CUdeviceptr offsets=0);
     void rebuildScene();
     void rebuildDiffusion();
     void gatherEmitter(Section& section, const Key& key, const Quad& q, unsigned index, unsigned& seen) const;

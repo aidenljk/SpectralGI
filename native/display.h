@@ -1,6 +1,7 @@
 #pragma once
 #include "shared.h"
 #include "live/reconstruction.cuh"
+#include "atmosphere/lunar_print.h"
 
 // One kernel argument layout for driver-side launches and CUDA. The host only needs device addresses.
 #if defined(__CUDACC__) || defined(__CUDACC_RTC__)
@@ -19,6 +20,15 @@ struct LookArgs {
     const BloomPixel* bloomSum;              // summed bloom pyramid at half display size (display-relative), or null
     int gw, gh;
     const unsigned* bloomAny;            // != 0: some pixel of this frame is above the bloom threshold
+};
+struct LunarDisplay {
+    lunar::Print region;
+    float camera[14];
+    LunarDisc disc;
+    CloudShadow shadow;
+    const F4* key;
+    const F4* returns;
+    lunar::Print reflected;
 };
 struct DisplayArgs {
     unsigned long long dlssTex;          // display-size DLSS output (texture object), or 0
@@ -48,6 +58,7 @@ struct DisplayArgs {
     reconstruction::Space colorSpace;
     graphics::PostView view;
     const float* waterPath;
+    LunarDisplay moon;
 };
 
 // The camera block prefix ends at the sun direction (inclusive). Only used

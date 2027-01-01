@@ -107,29 +107,35 @@ extern "C" __global__ void __raygen__tileFold() {
 #endif
 
 // Adaptive: guide tables from the training sums (one thread per slot), between iterations.
-#if !defined(SG_SPLIT) || defined(SG_ADAPTIVE)
+#if !defined(SG_SPLIT) || defined(SG_ADAPTIVE) || defined(SG_CAMERA_TILES)
 extern "C" __global__ void __raygen__guideBuild() {
     const unsigned s=unsigned(BI.tileX)+optixGetLaunchIndex().x;
     if (s>BI.guideMask || BI.guideKeys[s]==0u) return;
     // radiance guide: photons (mean flux per bin) and path-traced estimates (square root of the second moment per bin:
     // variance-aware), each normalised, weighted by their record counts
-    const float* ph=BI.guideAccC+size_t(s)*GUIDE_STRIDE; const float* pt2=BI.guideAccP+size_t(s)*GUIDE_STRIDE;
-    const float* im=BI.guideAccL+size_t(s)*GUIDE_STRIDE;
+    const float* pt2=BI.guideAccP+size_t(s)*GUIDE_STRIDE;
+    const bool light=BI.guideAccC!=nullptr;
+    const float* ph=light?BI.guideAccC+size_t(s)*GUIDE_STRIDE:nullptr;
+    const float* im=light?BI.guideAccL+size_t(s)*GUIDE_STRIDE:nullptr;
     float pt[GUIDE_BINS];
     for (int b=0;b<GUIDE_BINS;++b) pt[b]=pt2[b]>0.f && isfinite(pt2[b])?(BI.guideSecondMoment?sqrtf(pt2[b]):pt2[b]):0.f;
     float tPh=0.f, tPt=0.f, tIm=0.f;
-    for (int b=0;b<GUIDE_BINS;++b) { tPh+=ph[b]; tPt+=pt[b]; tIm+=im[b]; }
-    const float size=BI.guideAccC[size_t(s)*GUIDE_STRIDE+65];
-    const float imp=tIm+im[65];                     // importons + first camera vertices (importance totals only)
-    BI.guideImp[s]=size>0.f && isfinite(imp)?imp/(size*size):0.f;           // importance per cell area
-    const float nPh=tPh>0.f && isfinite(tPh)?ph[64]:0.f, nPt=tPt>0.f && isfinite(tPt)?pt2[64]:0.f;
+    for (int b=0;b<GUIDE_BINS;++b) {
+        tPt+=pt[b];
+        if(light) { tPh+=ph[b]; tIm+=im[b]; }
+    }
+    if(light) {
+        const float size=ph[65],imp=tIm+im[65];
+        BI.guideImp[s]=size>0.f && isfinite(imp)?imp/(size*size):0.f;
+    }
+    const float nPh=light && tPh>0.f && isfinite(tPh)?ph[64]:0.f, nPt=tPt>0.f && isfinite(tPt)?pt2[64]:0.f;
     if (nPh+nPt>=GUIDE_MIN_RECORDS) {
         float* p=BI.guideProbC+size_t(s)*GUIDE_BINS;
         const float wPh=nPh>0.f?nPh/((nPh+nPt)*tPh):0.f, wPt=nPt>0.f?nPt/((nPh+nPt)*tPt):0.f;
-        for (int b=0;b<GUIDE_BINS;++b) p[b]=(1.f-GUIDE_FLOOR)*(ph[b]*wPh+pt[b]*wPt)+GUIDE_FLOOR/GUIDE_BINS;
+        for (int b=0;b<GUIDE_BINS;++b) p[b]=(1.f-GUIDE_FLOOR)*((light?ph[b]*wPh:0.f)+pt[b]*wPt)+GUIDE_FLOOR/GUIDE_BINS;
         BI.guideAlphaC[s]=.5f;
     }
-    if (im[64]>=GUIDE_MIN_RECORDS && tIm>0.f && isfinite(tIm)) {
+    if (light && im[64]>=GUIDE_MIN_RECORDS && tIm>0.f && isfinite(tIm)) {
         float* p=BI.guideProbL+size_t(s)*GUIDE_BINS;
         for (int b=0;b<GUIDE_BINS;++b) p[b]=(1.f-GUIDE_FLOOR)*im[b]/tIm+GUIDE_FLOOR/GUIDE_BINS;
         BI.guideAlphaL[s]=.5f;
@@ -143,8 +149,12 @@ extern "C" __global__ void __raygen__guideBuild() {
 SG bool tilePixel(int& x,int& y,int& tile) {
     const uint3 id=optixGetLaunchIndex();
     tile=int(BI.tileList[id.z]);
-    x=(tile%BI.tilesX)*ADAPT_TILE+int(id.x); y=(tile/BI.tilesX)*ADAPT_TILE+int(id.y)%ADAPT_TILE;
-    return x<params.width && y<params.height;
+    const int shift=BI.measureOnly?BI.probeShift:0;
+    x=(tile%BI.tilesX)*ADAPT_TILE+int(id.x);
+    y=(tile/BI.tilesX)*ADAPT_TILE+((int(id.y)<<shift)%ADAPT_TILE);
+    if (x>=params.width || y>=params.height) return false;
+    if(shift) y=adaptiveProbes::sample(x,y,params.height,shift,BI.seed);
+    return true;
 }
 #if !defined(SG_SPLIT) || defined(SG_VCM)
 extern "C" __global__ void __raygen__tileBidir() {
@@ -207,7 +217,7 @@ extern "C" __global__ void __raygen__reconFold() {
         BI.photonStats[CAND_STRIDE*size_t(at)+CS_MAX]=luminance(vec(prior[CS_R],prior[CS_G],prior[CS_B]));
     }
     const int k=int(tileSamples(x,y));
-    const F4* run=BI.ptScratch+4*size_t(at);
+    const F4* run=BI.ptScratch?BI.ptScratch+4*size_t(at):nullptr;
     F4 he{},ho{};
     if(BI.ptSample<0) {
         const auto sum=reconBatch::finish(run,k);
@@ -246,6 +256,11 @@ extern "C" __global__ void __raygen__reconFold() {
 // covers the prefix for its first sample and uses separate rows for
 // the remaining samples. Each row tests the individual tile's k before
 // consuming any random numbers. The seed always uses the absolute j.
+SG detector::Sampler cameraSequence(int at) {
+    const unsigned first=BI.cameraBlock-1u;
+    return detector::Sampler(unsigned(at),BI.seed^(BI.cameraBlock*0xa83573fbu),unsigned(BI.iteration)-first);
+}
+
 template<bool RC> SG void tilePT() {
     int x,y,tile;
     if (!tilePixel(x,y,tile)) return;
@@ -254,10 +269,18 @@ template<bool RC> SG void tilePT() {
     const int j=batch?reconBatch::index(BI.ptSample,int(optixGetLaunchIndex().y)/ADAPT_TILE):BI.ptSample;
     if (j>=k) return;
     PtCausticsT<RC> cm;
+#ifdef SG_CAMERA_RECONNECT
+    // The host routes only the reconnected prefix here. Folding these
+    // predicates before generating PTX removes all photon estimators
+    // from this module, including those reached inside a medium.
+    cm.active=false;
+    cm.recon=RC;
+#else
     cm.active=BI.ptCaustics!=0 && BI.causticHead!=nullptr;
+    cm.recon=RC && BI.reconnect!=0 && BI.reconImage!=nullptr;
+#endif
     cm.rel=BI.tileRel?BI.tileRel[tile]:1.f;
     cm.k=float(k);
-    cm.recon=RC && BI.reconnect!=0 && BI.reconImage!=nullptr;
     cm.recOn=0;
     // the reconnection state in local memory: indexed at run time, the compiler cannot keep it in registers
     ReconMem store[2];
@@ -266,10 +289,19 @@ template<bool RC> SG void tilePT() {
     // this iteration's light-tracing splats for the pixel (pure caustic medium photons seen straight by the camera):
     // one estimate per iteration, added to each of the k samples (their mean = PT mean + splats)
     const V traced=cm.active?finite3(vec(BI.image[at].x,BI.image[at].y,BI.image[at].z)):gray(0.f);
+#ifdef SG_AUDIT_PATH
+    if (!j) pathAudit::report(traced,pathAudit::LightTrace,BI.iteration);
+#endif
     unsigned seed=hash32(unsigned(at)*0x9e3779b9u^hash32(BI.seed*0x85ebca6bu+unsigned(BI.iteration)*0x2c1b3c6du+unsigned(j)*0x297a2d39u));
     SeedRng sr{seed};
-    const auto pp=bidir::pixelSample(sr,x,y);
-    const auto ray=bidir::primaryRay(bidir::samplePupil(sr),pp.x,pp.y);
+    // A guide distribution stays frozen inside each independently
+    // scrambled block. Keep the other estimators on their IID streams.
+    const bool fixedCamera=!RC && BI.cameraBlock!=0u;
+    auto net=cameraSequence(at);
+    const auto pp=fixedCamera?bidir::pixelSample(net,x,y):bidir::pixelSample(sr,x,y);
+    const auto pupil=fixedCamera?bidir::samplePupil(net):bidir::samplePupil(sr);
+    const auto ray=bidir::primaryRay(pupil,pp.x,pp.y);
+    if(fixedCamera) seed=detector::pathSeed(unsigned(at),BI.seed,unsigned(BI.iteration),BI.lens.invFocus>0.f);
     const Media medium={cameraMediumOf(),0u};
     // Preserve the camera RNG dimension used by pathWavelengths. Only the
     // rank within a packet is shared across j, never its quadrature rule.
@@ -289,9 +321,9 @@ template<bool RC> SG void tilePT() {
         if(!j) BI.image[at].w=keyImages::encode(keyImages::choose(x,y,2));
         probes=keyImages::decode(BI.image[at].w);
     }
-    V c=finite3(offlineSample(OptixTracer{},ray.origin,ray.direction,medium,seed,nullptr,nullptr,&cm,
+    V c=finite3(offlineSample(OptixTracer{},ray.origin,ray.direction,medium,seed,nullptr,fixedCamera?&net:nullptr,&cm,
                              probes.direct>0,probes.water>0))+traced;
-    F4* run=BI.ptScratch+4*size_t(at);
+    F4* run=BI.ptScratch?BI.ptScratch+4*size_t(at):nullptr;
     if(!RC && cm.primary==2) {
         // Do not test for a successful transmission, collapse or nonzero
         // path. Those outcomes depend on the very hero we integrate over.
@@ -329,6 +361,14 @@ template<bool RC> SG void tilePT() {
         if (BI.reconTileCount) atomicAdd(BI.reconTileCount+tile,1u);
     }
     if (BI.clampRadiance>0.f && !BI.strict) { const float m=maximum(c); if (m>BI.clampRadiance) c=c*(BI.clampRadiance/m); }
+    // An independent k=1 camera path has no siblings, variance
+    // candidate or hero covariance. Splat validation above and the
+    // reconnection fold still own their respective parts of the film.
+    if(!run) {
+        if(RC) BI.reconOwn[at]=four(c,1.f);
+        else addPtEstimate(at,tile,c);
+        return;
+    }
     const float l=luminance(c)+lanesL;
     if(batch) {
         // Each active row exclusively owns one slot. Candidate moments
@@ -356,7 +396,9 @@ template<bool RC> SG void tilePT() {
     if (RC) { BI.reconOwn[at]=F4{mean.x,mean.y,mean.z,1.f}; run[1]=b; run[2]=e; }
     else addPtEstimate(at,tile,mean);
     if (BI.candStats) {
-        float* m=BI.candStats+CAND_STRIDE*size_t(at);
+        const int slot=candidateSlot(x,y);
+        if(slot<0) return;
+        float* m=BI.candStats+CAND_STRIDE*size_t(slot);
         m[CS_MAX]=fmaxf(m[CS_MAX],b.w);
         // sum over the samples of sum_c Y_c (c - their mean)^2 (with RC: reconFold, from the two half-estimates)
         if (!RC) {
@@ -369,13 +411,31 @@ template<bool RC> SG void tilePT() {
         if (BI.photonStats && cm.active) {
             const V P=finite3(vec(ph.x,ph.y,ph.z)*(1.f/float(k))+traced);
             const float N=float(BI.lightPaths)*(1.f/65536.f);   // N in units of 65536
-            float* ps=BI.photonStats+PHOTON_STATS*size_t(at);
+            float* ps=BI.photonStats+PHOTON_STATS*size_t(slot);
             photonAdd(ps,P,N);
         }
     }
 }
 #if !defined(SG_SPLIT) || defined(SG_ADAPTIVE)
 extern "C" __global__ void __raygen__tilePT() { tilePT<false>(); }
+#elif defined(SG_CAMERA_TILES)
+// Single camera estimate with the same sampler, guide lookup, training
+// trail and film deposit as tilePT<false>. A non-null NoPtMerge keeps
+// the Adaptive lighting proposals and folds out all photon kernels.
+extern "C" __global__ void __raygen__tilePT() {
+    int x,y,tile;
+    if(!tilePixel(x,y,tile)) return;
+    const int at=y*params.width+x;
+    auto net=cameraSequence(at);
+    unsigned seed=detector::pathSeed(unsigned(at),BI.seed,unsigned(BI.iteration),BI.lens.invFocus>0.f);
+    const auto pp=bidir::pixelSample(net,x,y);
+    const auto ray=bidir::primaryRay(bidir::samplePupil(net),pp.x,pp.y);
+    const Media medium={cameraMediumOf(),0u};
+    NoPtMerge cm;
+    cm.rel=BI.tileRel?BI.tileRel[tile]:1.f;
+    const V c=finite3(offlineSample(OptixTracer{},ray.origin,ray.direction,medium,seed,nullptr,&net,&cm));
+    addPtEstimate(at,tile,c);
+}
 #endif
 #if !defined(SG_SPLIT) || defined(SG_RECONNECT)
 extern "C" __global__ void __raygen__tilePTRecon() { tilePT<true>(); }
@@ -395,28 +455,31 @@ extern "C" __global__ void __raygen__tilePTRecon() { tilePT<true>(); }
 extern "C" __global__ void __raygen__tileStats() {
     const int tile=int(optixGetLaunchIndex().x);
     if (tile>=BI.tilesX*BI.tilesY) return;
-    const int x0=(tile%BI.tilesX)*ADAPT_TILE, y0=(tile/BI.tilesX)*ADAPT_TILE, pixels=params.width*params.height;
+    const int x0=(tile%BI.tilesX)*ADAPT_TILE, y0=(tile/BI.tilesX)*ADAPT_TILE, pixels=candidateSlots();
+    const int shift=BI.probeShift;
     double mean[2]={0,0}, dom[2]={0,0}, caustic=0, bdLight=0; int count=0, domN[2]={0,0};
     double priorMean=0.;
     const double Y[3]={.2126,.7152,.0722};
     auto lumOf=[&](const float* m) { return Y[0]*m[CS_R]+Y[1]*m[CS_G]+Y[2]*m[CS_B]; };
-    for (int y=y0;y<min(params.height,y0+ADAPT_TILE);++y) for (int x=x0;x<min(params.width,x0+ADAPT_TILE);++x) {
-        const float* m[2]={BI.candStats+CAND_STRIDE*size_t(y*params.width+x),BI.candStats+CAND_STRIDE*(size_t(pixels)+size_t(y*params.width+x))};
+    for (int y=y0;y<min(params.height,y0+ADAPT_TILE);y+=1<<shift) for (int x=x0;x<min(params.width,x0+ADAPT_TILE);++x) {
+        const int weight=adaptiveProbes::span(y,params.height,shift);
+        const size_t slot=size_t((y>>shift)*params.width+x);
+        const float* m[2]={BI.candStats+CAND_STRIDE*slot,BI.candStats+CAND_STRIDE*(size_t(pixels)+slot)};
         for (int c=0;c<2;++c) {
             const double n=m[c][CS_N];
             if (!(n>0.)) continue;
             const double mu=lumOf(m[c]);
-            mean[c]+=mu;
-            if (c==1) { caustic+=m[1][CS_W]; bdLight+=n*fmax(0.,mu); }
+            mean[c]+=weight*mu;
+            if (c==1) { caustic+=weight*m[1][CS_W]; bdLight+=weight*n*fmax(0.,mu); }
             if (n>=4.) {
                 double energy=m[c][CS_M2];
                 for (int ch=0;ch<3;++ch) energy+=n*Y[ch]*m[c][CS_R+ch]*m[c][CS_R+ch];
-                if (energy>0.) { dom[c]+=double(m[c][CS_MAX])*m[c][CS_MAX]/energy; ++domN[c]; }
+                if (energy>0.) { dom[c]+=weight*double(m[c][CS_MAX])*m[c][CS_MAX]/energy; domN[c]+=weight; }
             }
         }
         if(BI.reconPilot==RECON_PAIRED)
             priorMean+=BI.photonStats[CAND_STRIDE*size_t(y*params.width+x)+CS_MAX];
-        ++count;
+        count+=weight;
     }
     const double P=fmax(1.,double(count));
     priorMean*=.05/P;
@@ -424,24 +487,26 @@ extern "C" __global__ void __raygen__tileStats() {
     const double tileMean=.5*(mean[0]+mean[1]);
     const double floor2=(.05*tileMean)*(.05*tileMean)+1e-12;
     double rel[2]={0,0}, n[2]={0,0}, within=0, samples=0, photonA=0, paired[2]={0,0};
-    for (int y=y0;y<min(params.height,y0+ADAPT_TILE);++y) for (int x=x0;x<min(params.width,x0+ADAPT_TILE);++x) {
-        const float* m[2]={BI.candStats+CAND_STRIDE*size_t(y*params.width+x),BI.candStats+CAND_STRIDE*(size_t(pixels)+size_t(y*params.width+x))};
+    for (int y=y0;y<min(params.height,y0+ADAPT_TILE);y+=1<<shift) for (int x=x0;x<min(params.width,x0+ADAPT_TILE);++x) {
+        const int weight=adaptiveProbes::span(y,params.height,shift);
+        const size_t slot=size_t((y>>shift)*params.width+x);
+        const float* m[2]={BI.candStats+CAND_STRIDE*slot,BI.candStats+CAND_STRIDE*(size_t(pixels)+slot)};
         // reference per channel: the two modes' means with equal weight
         double ref[3]={0,0,0}; int modes=0;
         for (int c=0;c<2;++c) if (m[c][CS_N]>0.f) { for (int ch=0;ch<3;++ch) ref[ch]+=m[c][CS_R+ch]; ++modes; }
         if (!modes) continue;
         for (double& r : ref) r/=modes;
         const double refL=Y[0]*ref[0]+Y[1]*ref[1]+Y[2]*ref[2];
-        const double scale=1./(refL*refL+floor2);
+        const double scale=double(weight)/(refL*refL+floor2);
         for (int c=0;c<2;++c) {
             const double nc=m[c][CS_N];
             if (!(nc>0.)) continue;
-            rel[c]+=candidateMse(m[c],ref)*scale; n[c]+=nc;
+            rel[c]+=candidateMse(m[c],ref)*scale; n[c]+=weight*nc;
         }
         if (m[0][CS_DOF]>0.f) within+=double(m[0][CS_W])/m[0][CS_DOF]*scale;
-        samples+=m[0][CS_N]+m[0][CS_DOF];
+        samples+=weight*(m[0][CS_N]+m[0][CS_DOF]);
         if (BI.photonStats) {        // photon part: N x its per-iteration variance (relative), see __raygen__tilePT
-            const float* ps=BI.photonStats+PHOTON_STATS*size_t(y*params.width+x);
+            const float* ps=BI.photonStats+PHOTON_STATS*slot;
             if(BI.reconPilot==RECON_PAIRED) {
                 const float* trial=BI.photonStats+CAND_STRIDE*size_t(y*params.width+x);
                 const double ref=trial[CS_MAX], plain=trial[CS_W], recon=trial[CS_M2];

@@ -75,8 +75,8 @@ final class WeatherLayout {
     }
 
     static void checkDiameter(float diameter) {
-        if (!(diameter >= .1f && diameter <= 4))
-            throw new IllegalArgumentException("Expected a lunar diameter of 0.1 to 4 degrees");
+        if (!(diameter >= .1f && diameter <= Environment.MAX_MOON_DIAMETER))
+            throw new IllegalArgumentException("Expected a lunar diameter of 0.1 to 6.5 degrees");
     }
 
     static float[] replace(float[] v, boolean local, HeightFog fog, SnowCoating snow, float diameter,

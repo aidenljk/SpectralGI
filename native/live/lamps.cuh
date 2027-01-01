@@ -50,11 +50,15 @@ SG bool projectLamp(const Emitter& e,V p,bool wet,LampPoint& s) {
 }
 SG bool onLamp(const Emitter& e,V p,bool wet,float r0,float r1,float r2,LampPoint& s) {
     const auto coord=emitterPoint(e,r0,r1,r2,s.point,s.normal);
+    // Both legs of a mean-plane water connection have the same component signs as the
+    // displacement. A face pointing away on all axes has zero projected area for either
+    // proposal. Test before reading the emission texture and solving Snell's equation.
+    const V signs=s.normal*(s.point-p);
+    if(signs.x>=0.f && signs.y>=0.f && signs.z>=0.f) return false;
     s.L=emitterRadiance(e,coord);
     return maximum(s.L)>0.f && projectLamp(e,p,wet,s);
 }
-SG bool sampleEmitter(V p,bool wet,unsigned& seed,LampPoint& s,float& pdf) {
-    const int cell=lightCellOf(p);
+SG bool sampleEmitter(int cell,V p,bool wet,unsigned& seed,LampPoint& s,float& pdf) {
     if(cell<0) return false;
     const LightSlot* slots=params.lightCells+cell*LIGHT_SLOTS;
     const float u=random01(seed);

@@ -3,8 +3,9 @@
 #include "../resampling.cuh"
 #include "../shore_sun.cuh"
 
-// For long RGB reference accumulations. Reconstructed play uses the
-// original phase stream to avoid frequent one-frame highlights.
+// Reference and interactive RGB walks use different proposals. The
+// surface mixture below applies only to interactive play. Volumetric
+// and underwater reference proposals keep their own densities.
 // Sample the reflected solar disk after scattering in air. This compact
 // guide shares the survey and elliptical slope distribution with the
 // spectral walk. The actual water normal, visibility and Fresnel factor
@@ -16,6 +17,51 @@ struct Guide {
     float broad, narrow, blend;
     unsigned char images;
 };
+// A specular wall can reflect an image of the sun in a lake. In
+// axis-aligned worlds either horizontal component can change sign.
+// Fold each *direction* before evaluating the original anisotropic
+// density. The Jacobian of each reflection is one.
+struct SurfaceGuide { V sun; float primary,x,z,back; };
+SG SurfaceGuide surface(const KeyLight& k,V p,V normal,float importance) {
+    const auto& grid=params.waves.surface;
+    if(!k.sun || !(k.dir.y>.02f) || !grid.columns || grid.levels==SurfaceGrid::Dry ||
+       !(p.y>grid.pool-.28f && p.y<grid.pool+160.f)) return {};
+    const V d=shore::axis(k.dir);
+    const float facing=dot3(normal,d);
+    const float main=k.dir.y<.30f?.195f:k.dir.y<.55f?.055f:.015f;
+    const float primary=facing<-.12f?0.f:main;
+    const float q=k.dir.y<.32f?(importance<.25f?.024f:.015f):.0035f;
+    const float x=2.f*d.x*normal.x,z=2.f*d.z*normal.z;
+    return {k.dir,primary,facing-x<-.12f?0.f:q,facing-z<-.12f?0.f:q,
+            facing-x-z<-.12f?0.f:.5f*q};
+}
+SG shore::Image lobe(V sun) {
+    const float width=shore::bandwidth();
+    return shore::image(Guide{sun,SUN_1MC,SUN_1MC+.5f*width*width,0.f,0});
+}
+SG float share(const SurfaceGuide& g) { return g.primary+g.x+g.z+g.back; }
+SG bool draw(const SurfaceGuide& g,unsigned seed,V& wi) {
+    if(!(share(g)>0.f)) return false;
+    unsigned branch=hash32(seed^0x71ae84d3u);
+    const float u=random01(branch);
+    if(u>=share(g)) return false;
+    const float radius=random01(branch);
+    wi=shore::sample(lobe(g.sun),radius,random01(branch));
+    if((u>=g.primary && u<g.primary+g.x) || u>=g.primary+g.x+g.z) wi.x=-wi.x;
+    if(u>=g.primary+g.x) wi.z=-wi.z;
+    return true;
+}
+SG float surfacePdf(const SurfaceGuide& g,V wi,float base) {
+    if(!(share(g)>0.f)) return base;
+    auto a=lobe(g.sun);
+    float result=base*(1.f-share(g));
+    if(g.primary>0.f) result+=g.primary*shore::density(a,wi);
+    if(g.x>0.f) result+=g.x*shore::density(a,vec(-wi.x,wi.y,wi.z));
+    if(g.z>0.f) result+=g.z*shore::density(a,vec(wi.x,wi.y,-wi.z));
+    if(g.back>0.f) result+=g.back*shore::density(a,vec(-wi.x,wi.y,-wi.z));
+    return result;
+}
+
 SG float sample(const KeyLight& k,V p,const Scatter& v,V& w,unsigned& seed,bool& chosen) {
     Guide g{k.dir,k.oneMinusCos,0.f,0.f,0};
     shore::add(g,p,gray(0.f));

@@ -68,7 +68,10 @@ SG void cameraTile() {
     }
     if constexpr (!Guides) { off.sum[at]=sum; off.sumSq[at]=sq; }
     off.albedo[at]=alb; off.normal[at]=nor;
-    if(off.motion && off.pass==0) {
+    // A sky sample is provisional. Keep the first positive depth across
+    // launches, even when a CPU film with guides resumes at GPU pass zero.
+    // The guide count is local to the pixel and independent of the PT budget.
+    if(off.motion && (first>=0 || alb.w==float(off.samplesPerLaunch)) && off.motion[at].z==0.f) {
         // Cinema: where the first surface of this pixel was in the previous frame (OptiX flow input); a pixel that sees
         // the sky: where its direction was (the sky moves with the camera's rotation).
         float px=0.f, py=0.f; bool ok=false;
@@ -125,6 +128,7 @@ extern "C" __global__ void __raygen__accumulate() {
     const float probes=img.w;
     img=F4{0.f,0.f,0.f,0.f};
     const int mode=pixelMode(int(id.x),int(id.y));
+    if(BI.measureOnly && BI.probeShift && candidateSlot(int(id.x),int(id.y))<0) return;
     if ((mode==1 || mode==0) && keyImages::enabled(mode==1?1:2) && probes>0.f) {
         const auto n=keyImages::decode(probes);
         // A fresh scramble per iteration. Earlier detector samples may
@@ -147,9 +151,15 @@ extern "C" __global__ void __raygen__accumulate() {
         F4& q=BI.sumSq[at]; q.x+=c.x*c.x; q.y+=c.y*c.y; q.z+=c.z*c.z; q.w+=1.f;
     }
     if (BI.candStats) {                             // Adaptive: moments (and largest sample) of the bidirectional samples
+        const int slot=candidateSlot(int(id.x),int(id.y));
+        if(slot<0) return;
         const float l=luminance(c);
-        candAdd(BI.candStats+CAND_STRIDE*(size_t(params.width*params.height)+size_t(at)),c);
-        if (BI.tileMoments) { float* t=BI.tileMoments+ADAPT_MOMENTS*(2*size_t(tileOfPixel(int(id.x),int(id.y)))+1); atomicAdd(t,l); atomicAdd(t+1,1.f); }
+        candAdd(BI.candStats+CAND_STRIDE*(size_t(candidateSlots())+size_t(slot)),c);
+        if (BI.tileMoments) {
+            const float span=float(adaptiveProbes::span(int(id.y),params.height,BI.probeShift));
+            float* t=BI.tileMoments+ADAPT_MOMENTS*(2*size_t(tileOfPixel(int(id.x),int(id.y)))+1);
+            atomicAdd(t,span*l); atomicAdd(t+1,span);
+        }
     }
 }
 

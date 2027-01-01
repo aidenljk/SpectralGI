@@ -51,7 +51,7 @@ survival once. Camera rays through a cave or overhang still test visibility.
 The offline walk and the full budget keep their original schedules.
 
 ```powershell
-java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.5.0.jar dev.spectralgi.Headless preview harbour.sgscene test.png --transport spectral --sampling balanced --frames 180 --dlss quality
+java --enable-native-access=ALL-UNNAMED -cp build/libs/spectralgi-0.6.0.jar dev.spectralgi.Headless preview harbour.sgscene test.png --transport spectral --sampling balanced --frames 180 --dlss quality
 ```
 
 Without either option a preview uses RGB. `--transport spectral` alone
@@ -161,7 +161,7 @@ Use a new in-game snapshot and try the following commands. Keep
 resolution, denoiser, transport and bounce settings matched to the shot.
 
 ```powershell
-$jar = 'build/libs/spectralgi-0.5.0.jar'
+$jar = 'build/libs/spectralgi-0.6.0.jar'
 $main = 'dev.spectralgi.Headless'
 $opts = @('--size','1600x900','--dlss','quality','--sampling','full','--bounces','5','--warmup','24','--frames','48')
 java -cp $jar $main inspect boat.sgscene
@@ -204,7 +204,7 @@ Choose `--output both` for the matching images. A `sequence` writes
 the PNG path when saving both.
 
 ```powershell
-$jar = 'build/libs/spectralgi-0.5.0.jar'
+$jar = 'build/libs/spectralgi-0.6.0.jar'
 $main = 'dev.spectralgi.Headless'
 java --enable-native-access=ALL-UNNAMED -cp $jar $main sequence recording walk-1 --size 1600x900 --dlss quality --sampling balanced --fps 30 --warmup 48 --passes 1 --output timings
 python tools/bench/live.py --phase advance walk-1

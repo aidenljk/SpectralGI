@@ -147,8 +147,13 @@ def take_bytes(scene: Path, opts: dict) -> int:
     # Five float4 arrays, plus gzip framing and incompressible blocks.
     # Two copies coexist only while publishing the new checkpoint.
     film = 81 * pixels
-    # Six RGB and one RGBA float EXRs at most, including precipitation.
-    exr = 0 if mode == "png" else 88 * pixels + 7 * 16 * height
+    if opts.get("color-exr", "off") not in ("on", "off") or (
+            mode == "png" and opts.get("color-exr") == "on"):
+        raise ValueError("color-exr must be on or off and needs full or exr output when enabled")
+    # Six RGB layers (beauty, guides, depth, denoised and composite),
+    # RGBA precipitation, scalar water path and an optional RGB export.
+    color = int(opts.get("color-exr", "on") == "on")
+    exr = 0 if mode == "png" else (92 + 12 * color) * pixels + (8 + color) * 16 * height
     # Both clean and pack output, with scanline filters and container overhead.
     png = 0 if mode == "exr" else 10 * pixels + 2 * height
     return max(2 * film, film + exr + png) + (16 << 20)
@@ -171,6 +176,12 @@ def read_report(folder: Path, opts: dict) -> dict | None:
             required.append("denoised.exr")
         if "precipitation" in info:
             required.extend(["weather.exr", "composite.exr"])
+        # Legacy receipts predate the RGB export. An explicit request or
+        # a declaration on a new receipt must be backed by a complete file.
+        if opts.get("color-exr") == "on" or "color" in info:
+            if info.get("color") != "color.exr":
+                return None
+            required.append("color.exr")
     # Recent reports list exact sizes, including optional depth and star guides.
     # Restrict receipt keys to local file names. Older reports only list roles.
     sizes = {k[6:]: v for k, v in info.items() if k.startswith("bytes.")}

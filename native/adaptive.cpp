@@ -1,5 +1,6 @@
 // Adaptive tile scheduling, estimator selection, timing and error statistics.
 #include "renderer.h"
+#include "adaptive_probes.h"
 #include "sun_guide.h"
 #include "recon_batch.h"
 #include "recon_storage.h"
@@ -25,6 +26,17 @@ namespace sgi {
 // estimators of the shared light pass (offline.cu PtCaustics, offline.cuh NoPtMerge): a partition by the path's last
 // non-delta vertex, so no MIS between the two tile types is needed.
 static constexpr unsigned Slots=1u<<17;
+
+int Renderer::cameraTileSamples() {
+    static const int samples=std::clamp(hostOption::integer("SPECTRALGI_ADAPT_KFORCE",1),1,ADAPT_MAX_K);
+    return samples;
+}
+
+bool Renderer::cameraSequence(int samples) const {
+    static const bool enabled=hostOption::integer("SPECTRALGI_CAMERA_NET",1)!=0;
+    return enabled && offline.adaptiveMerging==5 && !offline.reconnect && offline.strict &&
+           !offline.heroControl && !(offline.adaptiveImages&2) && samples==1;
+}
 void Renderer::startAdaptive() {
     const int W=offlineW, H=offlineH, pixels=W*H, it=bidirIterations;
     const size_t f4=size_t(pixels)*sizeof(F4);
@@ -63,22 +75,43 @@ void Renderer::startAdaptive() {
         // keeps shrinking across pauses, so the estimate stays consistent; restarting it put large-radius blur into
         // every resumed segment).
         A.vcmIterations=it;
+        // Four BD iterations plus eight PT pairs give every pixel the 16 measured PT
+        // samples needed by the heavy-tail guard. Keep matched studies at 20.
+        if (!hostOption::integer("SPECTRALGI_RECON_PILOT",0)) {
+            A.trials=std::clamp(hostOption::integer("SPECTRALGI_ADAPT_TRIALS",20),12,20);
+            A.nextMeasure=A.trials+A.period;
+        }
         // tests: 2 all PT (with caustic merging), 5 all PT without it, 3 / 4 all bidirectional (BPT-style / VCM)
         if (offline.adaptiveMerging>=2) A.forced=offline.adaptiveMerging==2 || offline.adaptiveMerging==5?0:1;
         A.tilesX=(W+15)/16; A.tilesY=(H+15)/16;
         const int T=A.tilesX*A.tilesY;
-        const int forcedSamples=A.forced==0?
-            std::clamp(hostOption::integer("SPECTRALGI_ADAPT_KFORCE",1),1,ADAPT_MAX_K):1;
+        const int forcedSamples=A.forced==0?cameraTileSamples():1;
         A.mode.assign(size_t(T),A.forced==0?0:1);
         A.k.assign(size_t(T),static_cast<unsigned char>(forcedSamples));
+        // Camera-only path tracing never emits photons or importons.
+        // Allocate the directional radiance histogram and its proposal
+        // alone. Switching technique re-enters this allocation path.
+        const bool cameraOnly=offline.adaptiveMerging==5;
         if (!keepGuides) {
-            gKeys.reserve(gpu,Slots*4); CU(cuMemsetD32Async(gKeys.get(),0,Slots,gpu.stream));
-            for (Buffer* b : {&gAccC,&gAccL,&gAccP}) { b->reserve(gpu,size_t(Slots)*GUIDE_STRIDE*4); CU(cuMemsetD32Async(b->get(),0,size_t(Slots)*GUIDE_STRIDE,gpu.stream)); }
-            for (Buffer* b : {&gProbC,&gProbL}) { b->reserve(gpu,size_t(Slots)*GUIDE_BINS*4); CU(cuMemsetD32Async(b->get(),0,size_t(Slots)*GUIDE_BINS,gpu.stream)); }
+            auto initialize=[&](Buffer& b,size_t count,unsigned value=0u) {
+                b.reserve(gpu,count*4);
+                CU(cuMemsetD32Async(b.get(),value,count,gpu.stream));
+            };
             const float one=1.f; unsigned oneBits; std::memcpy(&oneBits,&one,4);
-            for (Buffer* b : {&gAlphaC,&gAlphaL}) { b->reserve(gpu,Slots*4); CU(cuMemsetD32Async(b->get(),oneBits,Slots,gpu.stream)); }
-            gImp.reserve(gpu,Slots*4); CU(cuMemsetD32Async(gImp.get(),0,Slots,gpu.stream));
-            gDiscAcc.reserve(gpu,GUIDE_DISC*GUIDE_DISC*4); CU(cuMemsetD32Async(gDiscAcc.get(),0,GUIDE_DISC*GUIDE_DISC,gpu.stream));
+            initialize(gKeys,Slots);
+            initialize(gAccP,size_t(Slots)*GUIDE_STRIDE);
+            initialize(gProbC,size_t(Slots)*GUIDE_BINS);
+            initialize(gAlphaC,Slots,oneBits);
+            if(cameraOnly) {
+                for(Buffer* b:{&gAccC,&gAccL,&gProbL,&gAlphaL,&gImp,&gDiscAcc,&gDiscProb}) b->clear();
+            } else {
+                initialize(gAccC,size_t(Slots)*GUIDE_STRIDE);
+                initialize(gAccL,size_t(Slots)*GUIDE_STRIDE);
+                initialize(gProbL,size_t(Slots)*GUIDE_BINS);
+                initialize(gAlphaL,Slots,oneBits);
+                initialize(gImp,Slots);
+                initialize(gDiscAcc,GUIDE_DISC*GUIDE_DISC);
+            }
         }
         A.discAlpha=keepGuides?keptDisc:1.f;
     }
@@ -90,19 +123,43 @@ void Renderer::startAdaptive() {
         b.reserve(gpu,floats*sizeof(float));
         CU(cuMemsetD32Async(b.get(),0,floats,gpu.stream));
     };
-    // A warm frame needs fresh pixel statistics even when reusing its
-    // light guides. Reserve before clearing in both paths.
-    reset(gCand,2*size_t(pixels)*CAND_STRIDE);
-    reset(gPhot,size_t(pixels)*PHOTON_STATS);
-    reset(gTileMom,tiles*2*ADAPT_MOMENTS);
-    reset(bImage,4*size_t(pixels));
+    // A frozen map never participates in another decision. In particular
+    // warm cinema frames still need their guides, not a pair of full
+    // candidate images. A later cold start zeros fresh counters here.
+    const bool learning=!A.warm && A.forced<0;
+    if(learning) {
+        // A reconnected lane deposits on neighbours. It needs the dense
+        // set of source pixels in every measuring iteration.
+        if(!offline.reconnect && !hostOption::integer("SPECTRALGI_RECON_PILOT",0)) {
+            const int rows=hostOption::integer("SPECTRALGI_PILOT_ROWS",1);
+            A.probeShift=rows==4?2:rows==2?1:0;
+        }
+        const size_t slots=size_t(W)*adaptiveProbes::rows(H,A.probeShift);
+        reset(gCand,2*slots*CAND_STRIDE);
+        if(offline.adaptiveMerging || hostOption::integer("SPECTRALGI_RECON_PILOT",0))
+            reset(gPhot,slots*PHOTON_STATS);
+        else gPhot.clear();
+        reset(gTileMom,tiles*2*ADAPT_MOMENTS);
+    } else {
+        gCand.clear(); gPhot.clear(); gTileMom.clear();
+    }
+    // Only the merging and connection techniques write light splats.
+    // A pure camera iteration writes both film moments directly, unless
+    // a separate key-image integration needs to join that estimate.
+    const bool cameraOnly=A.forced==0 && A.merging==5;
+    if(cameraOnly && !(offline.adaptiveImages&2)) bImage.clear();
+    else reset(bImage,4*size_t(pixels));
     // Independent PT can use the dormant photon sum to hold the signed
     // hero covariance. Start fresh even on a warm cinema frame.
-    if(offline.heroControl>=5 && offline.waterDispersion &&
+    // k is fixed for the entire job here. A single estimate needs no
+    // per-pixel partial sums. Reconnection has its own splat images.
+    const bool single=cameraOnly && A.k.front()==1 && offline.heroControl<5;
+    if(A.forced==1 || single) gPtScratch.clear();
+    else if(offline.heroControl>=5 && offline.waterDispersion &&
        (offline.adaptiveMerging==0 || offline.adaptiveMerging==5))
         reset(gPtScratch,16*size_t(pixels));
-    else gPtScratch.reserve(gpu,4*f4);
-    gDiscProb.reserve(gpu,GUIDE_DISC*GUIDE_DISC*sizeof(float));
+    else gPtScratch.scratch(gpu,4*f4);
+    if(!cameraOnly) gDiscProb.reserve(gpu,GUIDE_DISC*GUIDE_DISC*sizeof(float));
     gTileMode.reserve(gpu,tiles);
     gTileK.reserve(gpu,tiles);
     gTileList.reserve(gpu,tiles*sizeof(unsigned));
@@ -125,6 +182,7 @@ void Renderer::adaptiveIteration() {
     offline.discAcc=gDiscAcc.as<float>(); offline.discProb=offline.discAlpha<1.f?gDiscProb.as<float>():nullptr;
     offline.candStats=gCand.as<float>(); offline.tileStats=gTileStats.as<float>(); offline.tileMoments=gTileMom.as<float>();
     offline.photonStats=gPhot.as<float>(); offline.ptScratch=gPtScratch.as<F4>();
+    offline.probeShift=A.probeShift;
     offline.tileRel=A.decisions>0?gTileRel.as<float>():nullptr;      // relMSE weights once tile brightness is known
     // diagnostics (SPECTRALGI_ADAPT_DIAG): 1 no directional guides, 2 no sun-disc guiding
     static const int adaptDiag=hostOption::integer("SPECTRALGI_ADAPT_DIAG",0);
@@ -150,6 +208,13 @@ void Renderer::adaptiveIteration() {
     // estimators the guide only sees smooth indirect light, which the square root flattens.
     static const int guideMode=hostOption::integer("SPECTRALGI_GUIDE_MODE",0);
     offline.guideSecondMoment=guideMode;
+    // A reconnection pilot can switch that strategy off mid-film.
+    // Keep the sampler selected at the start of the entire schedule.
+    const bool fixedCamera=A.reconSetting<=0 && cameraSequence(A.k.front());
+    const bool compact=fixedCamera && bank->compiled[CameraTiles] && !bank->compiled[AdaptiveTiles];
+    const auto block=AdaptiveDispatch::cameraBlock(unsigned(A.start),unsigned(local));
+    offline.cameraBlock=fixedCamera?block.id:0u;
+    if(fixedCamera) offline.guideTrain=block.train && offline.guide;
     static const int ptcOff=hostOption::integer("SPECTRALGI_PTC_OFF",0);
     offline.ptcOff=ptcOff;
     offline.image=bImage.as<F4>();
@@ -161,7 +226,7 @@ void Renderer::adaptiveIteration() {
     static const bool halo=hostOption::integer("SPECTRALGI_RECON_HALO",0)!=0;
     static const double reconPerTile=hostOption::real("SPECTRALGI_RECON_TILE",halo?0.0:-1.0);
     if (A.reconSetting<0) A.reconSetting=offline.reconnect;
-    offline.reconnect=A.reconOff || water.count || reconOutsideFilm?0:A.reconSetting;
+    offline.reconnect=A.reconOff || water.count || reconOutsideFilm || reconSmallView?0:A.reconSetting;
     // Only the initial, non-film PT pilots have the same k=2 on the
     // whole image. Keep forced techniques, tile diagnostics, warm starts
     // and the (consistent) photon estimators on their own schedules.
@@ -213,23 +278,23 @@ void Renderer::adaptiveIteration() {
     }
     // Probe iterations inform the model but add no image samples. Keep the
     // selected map intact so the next image iteration can use it directly.
-    const bool measuring=A.forced<0 && !A.warm && (local<20 || local>=A.nextMeasure);
+    const bool measuring=A.forced<0 && !A.warm && (local<A.trials || local>=A.nextMeasure);
     bool decideAfter=false;
     if(measuring) {
         A.probeMode.resize(size_t(T));
         A.probeK.resize(size_t(T));
-        // Start with four bidirectional trials and sixteen PT trials.
+        // Start with four bidirectional trials followed by the PT census.
         // Two PT samples measure the spread within a single iteration.
         for(int t=0;t<T;++t) {
             int m=local<4?1:0;
-            if(local>=20) {
+            if(local>=A.trials) {
                 const int parity=((t%A.tilesX)+(t/A.tilesX))&1;
                 m=parity==A.parity?1-A.mode[t]:2;
             }
             A.probeMode[t]=static_cast<unsigned char>(m);
             A.probeK[t]=m==0?2:1;
         }
-        if(local<20) decideAfter=local==19;
+        if(local<A.trials) decideAfter=local==A.trials-1;
         else {
             A.nextMeasure=local+1+A.period;
             decideAfter=A.parity==1;
@@ -246,17 +311,31 @@ void Renderer::adaptiveIteration() {
         plan.commit();
     }
     const size_t ptTiles=plan.ptTiles,bdTiles=plan.bdTiles,nRecon=plan.reconTiles;
-    const double ptPixels=plan.ptPixels,bdPixels=plan.bdPixels,ptSamples=plan.ptSamples;
-    for(int t=0;t<T;++t) if(mode[t]==0) {
-        A.ptIters[t]+=1.;
-        A.ptInvK[t]+=1./k[t];
-        if(offline.reconTileCount) A.reconTileSamples[t]+=k[t]*plan.pixels(unsigned(t));
+    const double ptPixels=plan.ptPixels,bdPixels=plan.bdPixels;
+    const int shift=measuring?A.probeShift:0;
+    const unsigned launchRows=16u>>shift;
+    // The full light pass is shared even by sparse probes. Count its
+    // ordinary coverage for the MIS and budget. Charge only the camera
+    // samples actually launched when estimating *per-ray* timings.
+    double ptSamples=shift?0.:plan.ptSamples, bdRays=shift?0.:bdPixels;
+    for(int t=0;t<T;++t) {
+        if(shift && mode[t]!=2) {
+            const int w=std::min(16,W-16*(t%A.tilesX)), h=std::min(16,H-16*(t/A.tilesX));
+            const int rays=w*adaptiveProbes::rows(h,shift);
+            if(mode[t]==1) bdRays+=rays;
+            else ptSamples+=rays*k[t];
+        }
+        if(mode[t]==0) {
+            A.ptIters[t]+=1.;
+            A.ptInvK[t]+=1./k[t];
+            if(offline.reconTileCount) A.reconTileSamples[t]+=k[t]*plan.pixels(unsigned(t));
+        }
     }
     offline.tileMode=gTileMode.as<unsigned char>(); offline.tileK=gTileK.as<unsigned char>();
     offline.measureOnly=measuring?1:0;
     // ---- caustic merging in path-traced tiles (consistent setting; forced 2 = all PT with it, 5 = all PT without)
     const bool consistent=offline.adaptiveMerging==1 || offline.adaptiveMerging==2 || offline.adaptiveMerging==4;
-    const bool causticAllowed=offline.adaptiveMerging==1 || offline.adaptiveMerging==2;
+    const bool causticAllowed=allowsCameraMerging();
     if (causticAllowed && (local==0 || (!A.caustics && local%64==0))) { A.caustics=true; A.causticEmpty=0; }
     const bool ptCaustics=causticAllowed && A.caustics && ptTiles!=0;
     offline.ptCaustics=ptCaustics?1:0;
@@ -324,6 +403,9 @@ void Renderer::adaptiveIteration() {
         // existing fold can instead reduce four disjoint rows of samples.
         // The other estimators need their scratch or their per-j barriers.
         static const bool enableBatch=hostOption::integer("SPECTRALGI_RECON_BATCH",1)!=0;
+        const bool connectedCamera=bank->compiled[CameraReconnect] && reconnectFamily()==CameraReconnect;
+        const auto connect=connectedCamera?OCameraConnect:OTilePTRecon;
+        const auto fold=connectedCamera?OCameraFold:OReconFold;
         const bool batch=enableBatch && plan.launches[0][1] && offline.strict &&
                          !offline.ptCaustics && !offline.heroControl && !offline.reconPilot &&
                          !(offline.adaptiveImages&2) &&
@@ -334,11 +416,11 @@ void Renderer::adaptiveIteration() {
                 const auto& prefix=plan.launches[0];
                 for(int j=0;j<ADAPT_MAX_K && prefix[j];j+=reconBatch::slots) {
                     offline.ptSample=-(j+1);
-                    launchOffline(OTilePTRecon,16,16u*reconBatch::rows(prefix.data(),j),prefix[j]);
+                    launchOffline(connect,16,16u*reconBatch::rows(prefix.data(),j),prefix[j]);
                 }
             } else for (size_t j=0;j<ADAPT_MAX_K && plan.launches[g][j];++j) {
                 offline.ptSample=int(j);
-                launchOffline(g==0?OTilePTRecon:OTilePT,16,16,plan.launches[g][j]);
+                launchOffline(g==0?connect:compact?OCameraPT:OTilePT,16,launchRows,plan.launches[g][j]);
             }
             if (g==0) CU(cuEventRecord(evGroup,gpu.stream));
         }
@@ -348,19 +430,19 @@ void Renderer::adaptiveIteration() {
                 // Both splats and own estimates are written only on this
                 // prefix, and all are consumed before the list can change.
                 offline.tileList=gTileList.as<unsigned>();
-                launchOffline(OReconFold,16,16,unsigned(nRecon));
-            } else launchOffline(OReconFold,unsigned(W),unsigned(H));
+                launchOffline(fold,16,16,unsigned(nRecon));
+            } else launchOffline(fold,unsigned(W),unsigned(H));
         }
         offline.ptSample=0;
     }
     CU(cuEventRecord(ev[2],gpu.stream));
     if (bdTiles!=0) {
         offline.tileList=gTileList.as<unsigned>()+ptTiles;
-        launchOffline(OTileBidir,16,16,unsigned(bdTiles));
+        launchOffline(OTileBidir,16,launchRows,unsigned(bdTiles));
     }
     CU(cuEventRecord(ev[3],gpu.stream));
-    launchOffline(OAccumulate,unsigned(W),unsigned(H));
-    launchOffline(OTileFold,unsigned(T),1);            // per-iteration tile means -> their moments
+    if(offline.image) launchOffline(OAccumulate,unsigned(W),unsigned(H));
+    if(offline.tileMoments) launchOffline(OTileFold,unsigned(T),1);
     std::vector<float> preview;
     if(paired) {
         launchOffline(OTileStats,unsigned(T),1);
@@ -381,6 +463,17 @@ void Renderer::adaptiveIteration() {
     A.msGpu=msAll;
     if (measuring) { A.sumMeasureGpu+=msAll; ++A.timedMeasure; }
     else { A.sumLight+=msLight; A.sumPT+=msPT; A.sumBD+=msBD; A.sumGpu+=msAll; A.sumRecon+=msRecon; ++A.timedImage; }
+    // Decide once from the cost of four BD and four PT iterations. Keep all
+    // probes separate from the image, even on a short render. Neither pixel
+    // brightness nor an early variance estimate controls this decision.
+    if (measuring && local==7 && !usePilot && !hostOption::value("SPECTRALGI_ADAPT_TRIALS")) {
+        const double expectedMs=A.sumMeasureGpu*(20./8.);
+        if ((adaptiveSeconds>0 && expectedMs>=.15*1000.*adaptiveSeconds) ||
+            (adaptiveSamples>0 && adaptiveSamples<=64)) {
+            A.trials=12;
+            A.nextMeasure=A.trials+A.period;
+        }
+    }
     A.sumOverhead+=A.cOverhead;
     offline.ptCaustics=0;
     auto ema=[](double& v,double x) { v=v>0?.8*v+.2*x:x; };
@@ -452,19 +545,22 @@ void Renderer::adaptiveIteration() {
                      local,measuring?" (measuring)":"",msLight,passPaths,msPT,ptTiles,ptSamples,ptSamples>0?1e3*msPT/ptSamples:0.0,
                      msRecon,nRecon,reconSamples,reconSamples>0?1e3*msRecon/reconSamples:0.0,msBD,bdTiles,msAll,A.cPT*1e3);
     if (bdTiles>=minTiles) {
-        ema(A.cBD,(msBD+msLight*bdShare)/bdPixels);
-        ema(A.cBDcam,msBD/bdPixels);
+        ema(A.cBD,msBD/bdRays+msLight*bdShare/bdPixels);
+        ema(A.cBDcam,msBD/bdRays);
     }
     if (bdTiles!=0 && msLight>0) { ema(A.msFullPass,msLight); A.fullPaths=passPaths; }
     offline.measureOnly=0; offline.tileList=nullptr;
     if (!measuring) A.imageIterations++;
     // ---- guides for the next iterations (frozen until then)
-    if (offline.guideTrain && it+1>=A.nextBuild) {
+    if (offline.guideTrain && (fixedCamera?block.publish:it+1>=A.nextBuild)) {
         A.nextBuild=local<16?it+2:it+9;
         const unsigned chunk=1u<<16;
-        for (unsigned base=0;base<Slots;base+=chunk) { offline.tileX=int(base); launchOffline(OGuideBuild,chunk,1); }
+        for (unsigned base=0;base<Slots;base+=chunk) {
+            offline.tileX=int(base);
+            launchOffline(compact?OCameraBuild:OGuideBuild,chunk,1);
+        }
         // Keep the previous CDF until enough distinct bins have evidence.
-        if(offline.guide && !(adaptDiag&2)) {
+        if(offline.guide && A.merging!=5 && !(adaptDiag&2)) {
             sunGuide::Grid acc,cdf;
             CU(cuMemcpyDtoHAsync(acc.data(),gDiscAcc.get(),sizeof(acc),gpu.stream));
             CU(cuStreamSynchronize(gpu.stream));
@@ -509,12 +605,14 @@ std::string Renderer::adaptiveSummary() const {
     if (A.timedImage>0) {
         const double n=A.timedImage, all=A.timedImage+A.timedMeasure;
         std::snprintf(times,sizeof(times),"; per image iteration GPU %.1f ms (light pass %.1f, PT %.1f of which reconnection tiles %.1f, bidirectional %.1f), host %.1f ms;"
-                      " %d measuring iterations, %.1f ms GPU each (%.1f%% of GPU time)",
+                      " %d measuring iterations, %.1f ms GPU each (%.1f%% of GPU time), %d initial trials",
                       A.sumGpu/n,A.sumLight/n,A.sumPT/n,A.sumRecon/n,A.sumBD/n,all>0?A.sumOverhead/all:0.0,A.timedMeasure,
-                      A.timedMeasure?A.sumMeasureGpu/A.timedMeasure:0.0,100.0*A.sumMeasureGpu/std::max(1e-9,A.sumMeasureGpu+A.sumGpu));
+                      A.timedMeasure?A.sumMeasureGpu/A.timedMeasure:0.0,100.0*A.sumMeasureGpu/std::max(1e-9,A.sumMeasureGpu+A.sumGpu),
+                      A.forced>=0 || A.warm?0:A.trials);
     }
     char recon[160]="";
     if (reconOutsideFilm) std::snprintf(recon,sizeof(recon),"; wavelength reconnection skipped (no water in primary cone)");
+    else if (reconSmallView) std::snprintf(recon,sizeof(recon),"; wavelength reconnection skipped (%.1f%% air-to-water guide coverage)",100.f*reconWaterShare);
     else if (A.reconSetting>0) {
         if (A.reconShare<0) std::snprintf(recon,sizeof(recon),"; wavelength reconnection on (share not measured yet)");
         else if (A.reconOff) std::snprintf(recon,sizeof(recon),"; wavelength reconnection off (%.1f%% of path-traced samples reconnected)",100.0*A.reconShare);
@@ -526,7 +624,23 @@ std::string Renderer::adaptiveSummary() const {
     if(p.choice>=0)
         std::snprintf(pilot,sizeof(pilot),"; reconnection pilot on/off: variance %.4g, time %.4g, work %.4g",
                       p.loss[1]/p.loss[0],p.cost[1]/p.cost[0],p.loss[1]*p.cost[1]/(p.loss[0]*p.cost[0]));
-    return std::string(line)+(A.log.empty()?"no decision yet":A.log)+times+recon+pilot;
+    char survey[80]="";
+    if (reconWaterShare>=0.f && !reconSmallView)
+        std::snprintf(survey,sizeof(survey),"; air-to-water guide coverage %.1f%%",100.f*reconWaterShare);
+    const size_t bytes=gCand.size()+gPhot.size()+gTileMom.size();
+    const size_t lightBytes=gAccC.size()+gAccL.size()+gProbL.size()+gAlphaL.size()+gImp.size();
+    char probes[240];
+    std::snprintf(probes,sizeof(probes),"; pilot rows 1/%d, %zu decision bytes, %zu path scratch bytes, %zu iteration image bytes,"
+                  " %zu light guide bytes%s",1<<A.probeShift,bytes,gPtScratch.size(),bImage.size(),
+                  lightBytes,offline.cameraBlock?", scrambled camera blocks":"");
+    char policy[120]="";
+    if(waterCameraShare>=0.f)
+        std::snprintf(policy,sizeof(policy),"camera paths (water guide %.2f%%)",waterCameraShare*100.f);
+    else if(canopyCameraShare>=0.f)
+        std::snprintf(policy,sizeof(policy),"camera paths (daylit canopy %.2f%%)",canopyCameraShare*100.f);
+    else if(A.forced>=0)
+        std::snprintf(policy,sizeof(policy),"fixed technique %d",offline.adaptiveMerging);
+    return std::string(line)+(*policy?policy:A.log.empty()?"no decision yet":A.log)+times+recon+survey+pilot+probes;
 }
 
 } // namespace sgi

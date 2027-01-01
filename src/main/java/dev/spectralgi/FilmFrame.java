@@ -70,7 +70,8 @@ public record FilmFrame(int w, int h, float exposure, float[] beauty, float[] al
     private float[] develop(float[] linear, int width, int height, float gain, boolean look, FilmImage guide) {
         if (width <= 0 || height <= 0 || (long)width * height != linear.length / 3 || linear.length % 3 != 0
                 || !Float.isFinite(gain) || gain < 0) throw new IllegalArgumentException("Invalid display film");
-        return RenderQueue.displayLinear(linear, width, height, gain, look, camera, WaterPath.resample(guide, width, height));
+        return RenderQueue.displayLinear(linear, width, height, gain, look, camera, WaterPath.resample(guide, width, height),
+                Look.surfaces(width, height, look, camera, albedo, normal, w, h));
     }
 
     /** Denoise the frame without changing its planes. Load NativeBridge first. */

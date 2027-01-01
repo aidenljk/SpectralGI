@@ -26,29 +26,34 @@ public final class ReferenceDeltaTest {
         return sum / (W*H);
     }
 
-    private static void check(int flags) {
+    private static void check(int flags, boolean large) {
         NativeBridge.reset();
-        ByteBuffer atlas = buffer(36), patch = buffer(16), plane = buffer(200);
-        for (int i = 0; i < 9; i++) atlas.putInt(-1);
-        for (int i = 0; i < 4; i++) patch.putInt(-1);
-        NativeBridge.atlas(3,3,atlas.flip());
+        final int width=large?1031:3, height=large?1152:3, w=width-1, h=height-1;
+        ByteBuffer atlas = buffer(4*width*height), patch = buffer(4*w*h), plane = buffer(200);
+        while (atlas.hasRemaining()) atlas.putInt(-1);
+        while (patch.hasRemaining()) patch.putInt(-1);
+        NativeBridge.atlas(width,height,atlas.flip());
         for (int face = 0; face < 2; ++face) {
             float e = face == 0 ? 8 : 2;
             for (int i = 0; i < 4; ++i)
                 plane.putFloat(i >= 2 ? e : -e).putFloat(3 * face).putFloat((i == 0 || i == 3) == (face == 0) ? -e : e)
-                     .putFloat(face == 0 ? .5f : .15f).putFloat(.5f).putInt(-1);
+                     .putFloat(face == 0 ? .5f : .15f).putFloat(large ? .95f : .5f).putInt(-1);
             plane.putInt(face == 0 ? 0 : 5 | (24 << 8));
         }
         NativeBridge.section(0,0,0,plane.flip(),2);
         draw(flags,1,0);
-        NativeBridge.atlasRegion(1,0,2,2,patch.flip());
+        NativeBridge.atlasRegion(1,0,w,h,patch.flip());
         NativeBridge.section(0,0,0,plane.rewind(),2);
         double light = draw(flags,2,0);
-        // Deliberately change only the second row of a non-contiguous region.
-        patch.putInt(8,0xff303030);
-        NativeBridge.atlasRegion(1,0,2,2,patch);
+        // Test trimming a single changed row and sampling the last of five large DMA slabs.
+        if (large) {
+            for (int i=0;i<patch.capacity();i+=4) patch.putInt(i,0xff303030);
+        } else patch.putInt(8,0xff303030);
+        NativeBridge.atlasRegion(1,0,w,h,patch);
+        if (large) for (int i=0;i<patch.capacity();i+=4) patch.putInt(i,-1);
         double dark = draw(flags,1,0);
-        NativeBridge.atlasRegion(1,0,2,2,patch);
+        if (large) for (int i=0;i<patch.capacity();i+=4) patch.putInt(i,0xff303030);
+        NativeBridge.atlasRegion(1,0,w,h,patch);
         draw(flags,2,0);
         draw(flags,1,.05f);
         System.out.printf(Locale.ROOT, "flags %d white %.6f gray %.6f%n",flags,light,dark);
@@ -58,8 +63,10 @@ public final class ReferenceDeltaTest {
     public static void main(String[] args) {
         NativeBridge.load();
         try {
-            check(37);
-            check(37 | NativeBridge.SPECTRAL_WALK);
+            for (int flags : new int[]{37,37 | NativeBridge.SPECTRAL_WALK}) {
+                check(flags,false);
+                check(flags,true);
+            }
         } finally { NativeBridge.close(); }
         System.out.println("PASS reference atlas invalidation and duplicate uploads");
     }

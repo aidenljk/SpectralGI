@@ -4,7 +4,8 @@
 // Collect small crops only. Device printf is bounded. No random draws,
 // ray queries, material changes or estimator decisions are made here.
 namespace pathAudit {
-enum Source { Escape, Disc, Emission, Manifold, KeySample, SkySample, LampSample, WaterImage, DirectImage };
+enum Source { Escape, Disc, Emission, Manifold, KeySample, SkySample, LampSample, WaterImage, DirectImage,
+              Beam, SurfaceMerge, PhotonConnection, VolumeMerge, LightTrace, EquiAngular };
 #ifdef SG_AUDIT_PATH
 // One record after the lane splats, visibility checks and reconstruction.
 // This separates a large camera term from a large *film* contribution,
@@ -19,7 +20,7 @@ SG void report(V c,int source,unsigned pass,const PathState* path=nullptr,
     if(fmaxf(maximum(c),maximum(-c))<float(SG_AUDIT_PATH)) return;
     const uint3 launch=optixGetLaunchIndex();
     int x=int(launch.x)+OFF.tileX, y=int(launch.y)+OFF.tileY;
-#if defined(SG_ADAPTIVE) || defined(SG_RECONNECT)
+#if defined(SG_ADAPTIVE) || defined(SG_RECONNECT) || defined(SG_CAMERA_TILES)
     if(OFF.measureOnly) return;
     const int tile=int(OFF.tileList[launch.z]);
     const auto shape=optixGetLaunchDimensions();
